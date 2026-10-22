@@ -82,6 +82,7 @@
  * The vision tower is declared through arch/common/rad_block_vit.h, only when the container
  * carries one and the deployment asked for media; rad-convert writes only declared weights.
  */
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -991,6 +992,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * its collective a second time at `overlap` 1, for the rows that leave the CUs to that work
      * (the lane rows of libr4d/r4d_rows.cpp). */
     const int pipe_overlap = m.pipe_on ? 1 : 0;
+    /* MAINLOBE --fused-hc-ar: the fused op's band, a decode or verify step's rows (the kernel's
+     * tile serves at most 64), and how many connections took it. */
+    const int64_t fuse_rows = std::min<int64_t>(
+        64, std::max<int64_t>(1, g.max_seqs * (1 + (g.max_spec > 0 ? g.max_spec : 0))));
+    int n_fused = 0;
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
@@ -1095,6 +1101,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.attn.ar_out_take = lay.hc_mix.ar_take();
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
                                           false, false, kArNone, lay.hc_mix.op_ar_write != 0));
+            /* MAINLOBE --fused-hc-ar: the out projection inside the connection's reducing write.
+             * Not where some rank holds no heads (its block is a fill): every rank must fuse
+             * alike. */
+            if (ctx->fused_hc_ar && g.attn_world == g.world) {
+                RAD_ARCH_TRY(lay.hc_mix.declare_proj(b, lay.attn.o, lay.attn.w.attn, fuse_rows,
+                                                     ctx->fused_hc_ar == 2 ? "f32" : "bf16"));
+                lay.attn.fused_out_rows = lay.hc_mix.proj_rows;
+                n_fused += lay.hc_mix.proj_rows > 0;
+            }
             /* The indexer, after the attention block so its ops sit where the sparse attention
              * reads them. It reads the same normed fp8 input as the projections
              * (arch/common/rad_qsa.h, docs/QSA.md). */
@@ -1128,6 +1143,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.gdn.ar_out_take = lay.hc_mix.ar_take();
             RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, m.gcfg, (int)l, m.kv_state, m.kv_conv, gw, gs,
                                          false, false, kArNone, lay.hc_mix.op_ar_write != 0));
+            if (ctx->fused_hc_ar) {
+                RAD_ARCH_TRY(lay.hc_mix.declare_proj(b, lay.gdn.out, lay.gdn.w.o, fuse_rows,
+                                                     ctx->fused_hc_ar == 2 ? "f32" : "bf16"));
+                lay.gdn.fused_out_rows = lay.hc_mix.proj_rows;
+                n_fused += lay.hc_mix.proj_rows > 0;
+            }
         }
 
         HyperConn::Src ffns{};
@@ -1174,6 +1195,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.mlp.gather_out_rows6 = lay.hc_ffn.gather_rows6;
         }
     }
+
+    if (ctx->fused_hc_ar && g.rank == 0)
+        fprintf(stderr, "radiance: qwen4exp: --fused-hc-ar %s: %d of %lld blocks run their out "
+                        "projection inside the gated residual's all-reduce write on exact-wire "
+                        "steps of up to %lld rows%s\n",
+                ctx->fused_hc_ar == 2 ? "f32" : "bf16", n_fused, (long long)g.n_layer,
+                (long long)fuse_rows,
+                n_fused ? "" : " (none: two ranks, an int8 trunk and a library serving "
+                               "ar_gemm_hc_write are needed)");
 
     /* Each routed layer predicts the next one's experts at its router input (MoeFP8::xp_next). */
     for (size_t l = 0; l + 1 < m.layers.size(); ++l) m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;

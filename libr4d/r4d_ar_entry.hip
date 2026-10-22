@@ -20,6 +20,7 @@
 
 #include "r4d_args.h"
 #include "r4d.h"
+#include "r4d_fp8_args.h"   // MAINLOBE ar_gemm_hc_write: the GEMM half's operands
 #include "r4d_ar_shards.h"
 #include "r4d_ar_links.h"
 
@@ -627,6 +628,47 @@ extern "C" int r4d_rad_ar_hc_wide_init(const RadParam* p, int n_p, int rank, int
 extern "C" int r4d_rad_ar_hc_wide_host_init(const RadParam* p, int n_p, int rank, int world,
                                             void** out) {
     return ar_hc_wide_init(p, n_p, rank, world, 1, out);
+}
+
+/* MAINLOBE ar_gemm_hc_write: the out projection with the two-rank all-reduce and the gated
+ * residual's write as its epilogue (r4d_gemm_fp8a8.hip, ARHC). Its own instance, keyed like the
+ * standalone collectives' but sized for the tile's mailbox at the band's top (the lanes' layout,
+ * f32 or bf16 per `sum`), so it never shares slots with an op of another layout. Exactly two
+ * ranks. */
+static int ar_gemm_init(const RadParam* p, int n_p, int rank, int world, int host, void** out) {
+    if (!out) return RAD_E_INVAL;
+    *out = nullptr;
+    const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
+    if (ws_param != world) return RAD_E_SHAPE;
+    if (world != 2) return RAD_E_SHAPE;
+    const long long M = pgeti_hi(p, n_p, "M", 0), N = pgeti_hi(p, n_p, "N", 0),
+                    K = pgeti_hi(p, n_p, "K", 0);
+    const char* sum = r4d_pgets(p, n_p, "sum");
+    const int wire32 = (sum && std::strcmp(sum, "f32") == 0) ? 1 : 0;
+    if (M <= 0 || N <= 0 || K <= 0) return RAD_E_INVAL;
+    /* The largest message any M of the band carries; the tile's need grows with M. */
+    long need = 0;
+    for (long long m = 1; m <= M && m <= 64; ++m) {
+        const long b = r4d_ar_gemm_hc_mailbox_bytes((int)m, (int)K, (int)N, wire32);
+        if (b < 0) return RAD_E_SHAPE;
+        if (b > need) need = b;
+    }
+    if (need <= 0) return RAD_E_SHAPE;
+    /* In bf16 elements, as the family sizes a slot (build); the numel names the key apart from
+     * every standalone all-reduce of a different bound. */
+    const long long numel = (need + 1) / 2;
+    ArInst* in = nullptr;
+    int rc = acquire(CacheKey{ rank, world, 0 /* bf16 */, numel, host }, &in);
+    if (rc != RAD_OK) return rc;
+    *out = in;
+    return RAD_OK;
+}
+extern "C" int r4d_rad_ar_gemm_hc_init(const RadParam* p, int n_p, int rank, int world, void** out) {
+    return ar_gemm_init(p, n_p, rank, world, 0, out);
+}
+extern "C" int r4d_rad_ar_gemm_hc_host_init(const RadParam* p, int n_p, int rank, int world,
+                                            void** out) {
+    return ar_gemm_init(p, n_p, rank, world, 1, out);
 }
 
 extern "C" void r4d_rad_ar_fini(void* instance) {
@@ -1663,6 +1705,43 @@ extern "C" int r4d_rad_ar_hc_write(const RadArgs* a, RadStream s) {
                         nblocks, cfgv.nthreads, cfgv.drain, cfgv.acq, early,
                         early ? in->gate_ctr : 0L));
     return early ? RAD_LINK_ENDED : RAD_OK;
+}
+
+/* MAINLOBE ar_gemm_hc_write: gemm_nt_q's five operands (a, a_scale, b, b_scale, y; int8 codes,
+ * the weight's scale per row) then ar_hc_write's `inj` and `h`. `y` receives the reduced sum. */
+enum { AGH_INJ = 5, AGH_H = 6 };   /* operands 0-4 are fp8_ops' (F_A..F_Y) */
+
+extern "C" int r4d_rad_ar_gemm_hc_write(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 2) return RAD_E_SHAPE;
+    Fp8Ops g;
+    int rc = fp8_ops(a, &g, 1, FP8_OPS_ROW_SCALE);
+    if (rc != RAD_OK) return rc;
+    if (g.a->dtype != RAD_I8 || g.y->dtype != RAD_BF16) return RAD_E_DTYPE;
+    const RadTensor* inj = r4d_opt(a, AGH_INJ);
+    const RadTensor* h   = r4d_opt(a, AGH_H);
+    if (!inj || !h || inj->rank != 2 || h->rank != 2) return RAD_E_SHAPE;
+    const long long hc = r4d_geti_or(a, "hc", 0);
+    if (hc < 1 || hc > 8) return RAD_E_SHAPE;
+    if (inj->shape[0] < g.M || inj->shape[1] != hc) return RAD_E_SHAPE;
+    if (h->shape[0] < g.M || h->shape[1] != hc * g.N) return RAD_E_SHAPE;
+    if (inj->dtype != RAD_BF16 || h->dtype != RAD_BF16) return RAD_E_DTYPE;
+    const long long irow = r4d_row_pitch(inj), hrow = r4d_row_pitch(h);
+    if (irow < 0 || hrow < 0) return RAD_E_STRIDE;
+    const char* sum = r4d_gets(a, "sum");
+    const int wire32 = (sum && std::strcmp(sum, "f32") == 0) ? 1 : 0;
+
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
+    const int e = r4d_ar_gemm_hc_write(
+        r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
+        r4d_addr(inj), r4d_addr(h), (int)g.M, (int)g.K, (int)g.N, (int)hc, (long)irow,
+        (long)hrow, (int)g.a_ld, (int)g.sa_ld, in->peer_scratch[0], in->my_scratch,
+        in->peer_flags[0], in->my_flags, in->my_seq, in->slot16,
+        (unsigned)r4d_ar_max_blocks(), in->max_blocks, wire32, cfgv.drain, cfgv.acq,
+        (long)(uintptr_t)s);
+    return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
 /* Four ranks, exact wire only: the wide one-shot with the write as its epilogue. The four-rank

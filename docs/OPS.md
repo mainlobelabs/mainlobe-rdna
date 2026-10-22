@@ -2100,6 +2100,7 @@ device code.
 | `ar_rmsnorm_quant_i8` | `M` `n` `eps`:f64 `world_size` `dtype` `wadd`:f64/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`?; `w_post`w?, `scalar`w? |
 | `ar_hc_write` | `M`(range) `n` `hc` `world_size` `dtype` `wire`/opt | `y`:inout, `inj`, `h`:inout |
 | `ar_gather_hc_write` | `M`(range) `n` `hc` `top_k` `world_size` `dtype` `act`/opt `wire`/opt | `y_expert`, `expert_w`, `sorted_tok`, `shared`?, `shared_gate`?, `y`:inout, `inj`, `h`:inout |
+| `ar_gemm_hc_write` | `M`(range) `N` `K` `group` `dtype` `hc` `world_size` `sum`/opt | `a`, `a_scale`, `b`w, `b_scale`w → `y`; `inj`, `h`:inout |
 | `ar_ln_had_quant_i8` | `M` `n` `eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
 | `gdn_gated_norm_had_quant_i8` | `M` `n` `head_dim` `group` `eps`:f64 `dtype` `zgrp`/opt `zblk`/opt | `x`, `z`, `w`w → `q`, `scale` |
 
@@ -2116,6 +2117,12 @@ wires, one op per wire: a caller declares the rotated form beside the exact one 
 the step's message goes out on, and `wire` 6 is 6 at every size. A caller states `wire` 0 on the
 exact form rather than omitting it: a row that serves one wire says so with a constraint on `wire`,
 and a constraint on an absent key does not hold.
+
+`ar_gemm_hc_write` (MAINLOBE, decode only) is `gemm_nt_q` at `i8a8` followed by `ar_hc_write` of its
+output: the GEMM's `y` is the message, and it receives the reduced sum. `sum` `bf16` (the default)
+rounds each rank's partial as `gemm_nt_q` stores it and is byte-identical to the pair; `f32` adds the
+f32 partials and rounds once, which differs from the pair only at bf16 rounding. Exact wire only;
+a caller keeps the pair on a step whose message goes out on the rotated wire.
 
 `ar_gather_hc_write` is `moe_gather` followed by `ar_hc_write`: the gather's output is the message,
 so the gather half writes `y` before it is reduced in place, and the five gather operands and `act`

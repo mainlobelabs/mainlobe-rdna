@@ -132,6 +132,10 @@ struct AttnGatedFP8 {
      * residual's own (HyperConn::ar_take). Set before declare; both sides then ask
      * ar_taken(g, T, ar_out, ar_out_take). */
     int  ar_out_take = kArOutNorm;
+    /* MAINLOBE --fused-hc-ar: the gated residual's write runs this block's out projection on the
+     * steps out_fused accepts (HyperConn::declare_proj sets the band; 0 = never). */
+    int64_t fused_out_rows = 0;
+    bool out_fused(int64_t T) const { return out_fused_takes(g, T, fused_out_rows); }
 
     /* `fold`: the previous block left its delta in `w.h.x` for this norm to add. `add_out`: the
      * next block will not add, so this one issues the trailing add. See rad_fp8.h. */
@@ -618,7 +622,9 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     brows(w.attn.cq(), T), brows(w.attn.cs(), T), brows(w.attn.x, T));
     }
 
-    o.step(c, w.attn, w.h.x, T);
+    /* MAINLOBE --fused-hc-ar: the connection's write runs this GEMM (HyperConn::write_proj). */
+    if (out_fused(T)) o.step_codes(c, w.attn, T);
+    else              o.step(c, w.attn, w.h.x, T);
     if (own_ar && op_ar && !ar_taken(g, T, ar_out, ar_out_take))
         RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
     if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));

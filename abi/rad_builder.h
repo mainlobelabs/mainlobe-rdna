@@ -181,6 +181,14 @@ typedef struct RadBuildCtx {
      *
      * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
     int64_t  draft_support;
+
+    /* MAINLOBE --fused-hc-ar: a model whose blocks feed a gated residual may run each block's out
+     * projection inside the residual's reducing write at decode (`ar_gemm_hc_write`). 0 off (the
+     * default), 1 with bf16-rounded partials (the unfused chain's bytes), 2 with f32 partials and
+     * one rounding. A plugin with no such op ignores it.
+     *
+     * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
+    int      fused_hc_ar;
 } RadBuildCtx;
 
 /* ================================================================== weights */

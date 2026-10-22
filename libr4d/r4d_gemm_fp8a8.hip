@@ -29,6 +29,7 @@
 #include "r4d_fp8_args.h"
 #include "r4d_emit.h"
 #include "r4d_fp8_wmma.h"
+#include "r4d_ar_seq.h"     // MAINLOBE ar_gemm_hc_write: the two-rank handshake's sequence step
 
 #include <algorithm>
 #include <atomic>
@@ -174,10 +175,58 @@ constexpr uint32_t f8_waves(bool full, uint32_t nt, uint32_t mw, uint32_t fk, bo
 // before its one rounding, libref's order, and writes C at row pitch `c_ld`, so C may be a column
 // slice of a wider buffer (a modulation table's block of columns).
 //
+// ---- ARHC: the two-rank all-reduce and the gated residual's write as the epilogue (MAINLOBE) ----
+//
+// `ar_gemm_hc_write`: the decode out projection of a block whose output feeds a gated residual
+// (hyper-connections), its tensor-parallel all-reduce and the residual write, in one launch. The
+// unfused chain is this kernel's own bf16 store of the partial, `ar_hc_write`'s exchange and
+// bf16 sum, and its write h[c] += inj[c] * y in hc_write's arithmetic. Here, behind the K loop, each
+// block pushes its tile of partial sums into the peer's mailbox, raises its flag, waits for the
+// peer's, adds the peer's tile and runs the write on its own channels: the dependent launch (about
+// 3 us on this part) and the re-read of y go, and a block's push starts as soon as its K loop ends
+// instead of after the slowest block's.
+//
+// Two sums (`wire32`):
+//   0  each partial rounded to bf16 as this kernel stores it, summed in f32, rounded once more:
+//      byte-identical to the unfused chain.
+//   1  the f32 partials exchanged and summed, rounded to bf16 once: one rounding instead of two,
+//      twice the bytes on the link. f32 addition commutes, so both ranks hold identical sums.
+//
+// The mailbox layout is the lanes' own (block, wave, token tile, lane, eight channels), so a push is
+// one 16- or 32-byte store a lane and the peer's lane with the same coordinates holds the same
+// elements. Slots alternate per launch exactly as every two-rank collective's do (r4d_ar_seq.h),
+// on an instance of this op's own (r4d_ar_entry.hip, ar_gemm_init).
+//
+// Every block spins until its twin on the peer card has pushed, so the grid (N / (MW * 16) blocks,
+// 20 to 40 at Flash-Next's N = 2560) must be resident at once on both cards, as every collective's.
+// Never split-K: the launcher refuses a shape that would split.
+struct ArHcEpi {
+    int4*               peer;        /* the peer's mailbox, slot 0, 16-byte words */
+    const int4*         mine;        /* this rank's mailbox, slot 0 */
+    unsigned int*       peer_flags;
+    unsigned int*       my_flags;
+    unsigned int*       seq;         /* the instance's handshake and parity counters */
+    const uint16_t*     inj;         /* [M, irow] bf16 write gains */
+    uint16_t*           h;           /* [M, hrow] the wide stream, hc * N wide, updated in place */
+    long long           irow, hrow;  /* elements */
+    long long           slot16;      /* a slot's size in 16-byte words */
+    int                 hc, wire32, drain, acq;
+    unsigned int        nbw;         /* the counters' block capacity (r4d_ar_seq.h) */
+    int                 pad;
+};
+#define R4D_ARHC_SPIN_MAX 4000000000ULL
+__device__ __forceinline__ void arhc_store_drain() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#else
+    __threadfence_system();
+#endif
+}
+
 // The narrow tile: MW waves a block, a wave one 16-row weight tile (A, fragments straight from the
 // plane into registers) against NT 16-token tiles (B, staged through LDS).
 template <bool Full, uint32_t NT, uint32_t MW, uint32_t FK,
-          bool GATED = false, bool I8 = false, bool BIAS = false>
+          bool GATED = false, bool I8 = false, bool BIAS = false, bool ARHC = false>
 __global__ __launch_bounds__(MW * kWave) R4D_WAVES(f8_waves(Full, NT, MW, FK, I8))
 void gemm_fp8a8_kernel(
     const uint8_t* __restrict__ Ap, const void* __restrict__ Sa,
@@ -188,7 +237,8 @@ void gemm_fp8a8_kernel(
     uint8_t* __restrict__ Q = nullptr, float* __restrict__ Sc = nullptr,
     uint16_t* __restrict__ Yb = nullptr,
     uint32_t q_ld = 0, uint32_t s_ld = 0, uint32_t y_ld = 0,
-    const uint16_t* __restrict__ Bias = nullptr, uint32_t c_ld = 0) {
+    const uint16_t* __restrict__ Bias = nullptr, uint32_t c_ld = 0,
+    ArHcEpi epi = ArHcEpi{}) {
     constexpr uint32_t FN = NT * 16;              // B rows a block
     constexpr uint32_t FM = MW * 16;              // A rows a block
     // The weight scale is folded as one scalar per wave, indexed at `(m0 + wm) / kBlock`, so a
@@ -206,6 +256,11 @@ void gemm_fp8a8_kernel(
     const uint32_t kbeg = ck ? blockIdx.z * ck : 0u;
     const uint32_t kend = ck ? min(cols, kbeg + ck) : cols;
     if (kbeg >= kend) return;
+    static_assert(!ARHC || (I8 && !GATED && !BIAS), "the all-reduce epilogue is the int8 tile's");
+    /* ARHC: the launch's handshake value and slot, taken first so the counters' round trips
+     * overlap the K loop. Every block reaches this (never split, so nothing returned above). */
+    __shared__ unsigned int s_arhc_seq, s_arhc_slot;
+    if constexpr (ARHC) r4d_ar_seq_take(epi.seq, epi.nbw, s_arhc_seq, s_arhc_slot);
 
     const uint32_t m0 = blockIdx.x * FM;
     const uint32_t n0 = blockIdx.y * FN;
@@ -473,6 +528,109 @@ void gemm_fp8a8_kernel(
                                              bf16x2_rne(v[j][4], v[j][5]), bf16x2_rne(v[j][6], v[j][7]));
                 }
 
+            }
+        }
+        return;
+    }
+
+    if constexpr (ARHC) {
+        /* C is [nb][rows] bf16, here the reduced y. A lane holds eight consecutive weight rows
+         * (channels) r0..r0+7 of one token per token tile, and rows is a multiple of the block's
+         * FM (the launcher's guard), so every channel is live and only tokens are guarded. */
+        const uint32_t c = frag_c(lane);
+        const unsigned int sq = s_arhc_seq;
+        const long long slot = (long long)s_arhc_slot;
+        const size_t lane0 = ((size_t)(blockIdx.x * MW + wave) * NT) * kWave + lane;
+        float*    const p32 = (float*)(epi.peer + slot * epi.slot16);
+        uint16_t* const p16 = (uint16_t*)(epi.peer + slot * epi.slot16);
+        const float*    const m32 = (const float*)(epi.mine + slot * epi.slot16);
+        const uint16_t* const m16 = (const uint16_t*)(epi.mine + slot * epi.slot16);
+        /* ---- push: this block's partial tile into the peer's mailbox */
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j) {
+            const uint32_t tok = n0 + wn + j * 16 + c;
+            if (!Full && tok >= nb) continue;
+            const size_t e = (lane0 + (size_t)j * kWave) * 8u;
+            const f8v ov = out[j];
+            if (epi.wire32) {
+                __attribute__((aligned(16))) float pv[8];
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t) pv[t] = ov[t];
+                *(uint4*)(p32 + e)     = *(const uint4*)pv;
+                *(uint4*)(p32 + e + 4) = *(const uint4*)(pv + 4);
+            } else {
+                /* Rounded exactly as the unfused store rounds C. */
+                *(uint4*)(p16 + e) = make_uint4(bf16x2_rne(ov[0], ov[1]), bf16x2_rne(ov[2], ov[3]),
+                                                bf16x2_rne(ov[4], ov[5]), bf16x2_rne(ov[6], ov[7]));
+            }
+        }
+        /* ---- the handshake, as r4d_ar_hc_write_kernel's: drain, flag, wait */
+        if (epi.drain == 1) __threadfence_system();
+        else if (epi.drain == 3) arhc_store_drain();
+        __syncthreads();
+        if (tid == 0) {
+            if (epi.drain == 2) __threadfence_system();
+            __hip_atomic_store(&epi.peer_flags[blockIdx.x], sq, __ATOMIC_RELEASE,
+                               __HIP_MEMORY_SCOPE_SYSTEM);
+            unsigned long long z = 0;
+            while (r4d_ar_seq_behind(__hip_atomic_load(&epi.my_flags[blockIdx.x], __ATOMIC_ACQUIRE,
+                                                       __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
+                if (++z > R4D_ARHC_SPIN_MAX) __builtin_trap();
+            }
+        }
+        __syncthreads();
+        if (epi.acq) __threadfence_system();
+        /* ---- the sum, y, and the write over the block's own channels */
+        uint16_t* const y16 = (uint16_t*)Y;
+        const uint32_t r0 = m0 + wm + acc_row(lane, 0);
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j) {
+            const uint32_t tok = n0 + wn + j * 16 + c;
+            if (!Full && tok >= nb) continue;
+            const size_t e = (lane0 + (size_t)j * kWave) * 8u;
+            const f8v ov = out[j];
+            float v[8];
+            if (epi.wire32) {
+                __attribute__((aligned(16))) float pv[8];
+                *(uint4*)pv       = *(const uint4*)(m32 + e);
+                *(uint4*)(pv + 4) = *(const uint4*)(m32 + e + 4);
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t) v[t] = ov[t] + pv[t];
+            } else {
+                const uint4 pw = *(const uint4*)(m16 + e);
+                const uint32_t pd[4] = { pw.x, pw.y, pw.z, pw.w };
+                const uint32_t md[4] = { bf16x2_rne(ov[0], ov[1]), bf16x2_rne(ov[2], ov[3]),
+                                         bf16x2_rne(ov[4], ov[5]), bf16x2_rne(ov[6], ov[7]) };
+#pragma unroll
+                for (uint32_t t = 0; t < 4; ++t) {
+                    v[2 * t]     = bf16w_lo(md[t]) + bf16w_lo(pd[t]);
+                    v[2 * t + 1] = bf16w_hi(md[t]) + bf16w_hi(pd[t]);
+                }
+            }
+            /* The reduced word as the standalone all-reduce stores it ((__hip_bfloat16) rounding),
+             * then hc_write's arithmetic over that bf16 value (r4d_ar_hc_write_word): the gain
+             * times y rounded to f32, added, packed round-half-away. */
+            const uint32_t yd[4] = { bf16x2_rne_nan(v[0], v[1]), bf16x2_rne_nan(v[2], v[3]),
+                                     bf16x2_rne_nan(v[4], v[5]), bf16x2_rne_nan(v[6], v[7]) };
+            *(uint4*)(y16 + (size_t)tok * rows + r0) = make_uint4(yd[0], yd[1], yd[2], yd[3]);
+            float yv[8];
+#pragma unroll
+            for (uint32_t t = 0; t < 4; ++t) { yv[2 * t] = bf16w_lo(yd[t]); yv[2 * t + 1] = bf16w_hi(yd[t]); }
+            for (int cc = 0; cc < epi.hc; ++cc) {
+                const float g = bf16_to_f32(epi.inj[(size_t)tok * epi.irow + cc]);
+                uint4* const hp = (uint4*)(epi.h + (size_t)tok * epi.hrow + (size_t)cc * rows + r0);
+                const uint4 hv = *hp;
+                const uint32_t hd[4] = { hv.x, hv.y, hv.z, hv.w };
+                uint32_t od[4];
+#pragma unroll
+                for (uint32_t t = 0; t < 4; ++t) {
+                    const float lo = bf16w_lo(hd[t]) + g * yv[2 * t];
+                    const float hi = bf16w_hi(hd[t]) + g * yv[2 * t + 1];
+                    /* f2bf (r4d_gdn_wmma.h): round half away from zero, one add. */
+                    od[t] = ((__float_as_uint(lo) + 0x8000u) >> 16) |
+                            ((__float_as_uint(hi) + 0x8000u) & 0xffff0000u);
+                }
+                *hp = make_uint4(od[0], od[1], od[2], od[3]);
             }
         }
         return;
@@ -1031,7 +1189,7 @@ static int gemm_fp8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
                         * arity. */                                                              \
                        (uint8_t*)nullptr, (float*)nullptr, (uint16_t*)nullptr,                  \
                        (uint32_t)0, (uint32_t)0, (uint32_t)0, (const uint16_t*)nullptr,          \
-                       (uint32_t)0)
+                       (uint32_t)0, ArHcEpi{})
 #define R4D_F8D_NT(f, mw_, fk_, i8_)                                                           \
     do { if (nt == 4u)      R4D_F8D(f, mw_, 4u, fk_, i8_);                                     \
          else if (nt == 3u) R4D_F8D(f, mw_, 3u, fk_, i8_);                                     \
@@ -1110,7 +1268,8 @@ extern "C" int r4d_gemm_fp8a8_bias_nt_m16(long a, long ascale, long wq, long ws,
                        (unsigned int*)nullptr, (uint32_t)N, (uint32_t)K, (uint32_t)M,           \
                        (uint32_t)w_ld, (uint32_t)a_ld, (uint32_t)sw_ld, (uint32_t)sa_ld, 0u,    \
                        (uint8_t*)nullptr, (float*)nullptr, (uint16_t*)nullptr, (uint32_t)0,     \
-                       (uint32_t)0, (uint32_t)0, (const uint16_t*)bias, (uint32_t)c_ld)
+                       (uint32_t)0, (uint32_t)0, (const uint16_t*)bias, (uint32_t)c_ld,         \
+                       ArHcEpi{})
 #define R4D_F8B_NT(mw_, fk_)                                                                   \
     do { if (nt == 4u)      R4D_F8B(mw_, 4u, fk_);                                             \
          else if (nt == 3u) R4D_F8B(mw_, 3u, fk_);                                             \
@@ -1186,7 +1345,8 @@ extern "C" int r4d_gemm_fp8a8_gated_nt_m16(long a, long ascale, long wq, long ws
                        (uint32_t)N, (uint32_t)K,                                                \
                        (uint32_t)M, (uint32_t)w_ld, (uint32_t)a_ld, (uint32_t)sw_ld,            \
                        (uint32_t)sa_ld, 0u, (uint8_t*)q, (float*)s, (uint16_t*)y,               \
-                       (uint32_t)q_ld, (uint32_t)s_ld, (uint32_t)y_ld)
+                       (uint32_t)q_ld, (uint32_t)s_ld, (uint32_t)y_ld, (const uint16_t*)nullptr, \
+                       (uint32_t)0, ArHcEpi{})
 #define R4D_F8G(f)                                                                             \
     do { if (nt == 4u)      R4D_F8G_NT(f, 4u);                                                 \
          else if (nt == 3u) R4D_F8G_NT(f, 3u);                                                 \
@@ -1224,6 +1384,95 @@ extern "C" int r4d_gemm_i8a8_nt_m16(long a, long ascale, long wq, long ws, long 
                                     long scratch, long scratch_bytes, long stream) {
     return gemm_fp8a8_nt_m16_emit(a, ascale, wq, ws, c, M, K, N, a_ld, sa_ld, w_ld, sw_ld,
                                   scratch, scratch_bytes, (RadStream)(uintptr_t)stream, true);
+}
+
+// ---- MAINLOBE ar_gemm_hc_write: the narrow int8 tile with the all-reduce + hc write epilogue ---
+//
+// The tile is the one gemm_i8a8_nt_m16 launches for the same M, K and N (narrow_mw, the token
+// tiles, narrow_fk), so its accumulators, and with `wire32` 0 every byte it writes, are the unfused
+// pair's. Only the reachable (MW, NT) pairs are instantiated, at the 256-byte K step.
+static int arhc_tile(int M, int K, int N, uint32_t* mw, uint32_t* nt, uint32_t* gx, bool* full) {
+    if (M <= 0 || M > 64 || K <= 0 || N <= 0) return -2;
+    if (K % (int)kFKNarrow) return -4;            // the 256-byte K step only
+    if (N % 256) return -5;                       // every block's channels live, for every MW
+    *mw = narrow_mw((uint32_t)N, (uint32_t)M);
+    *nt = (M > 48) ? 4u : ((M > 32) ? 3u : ((M > 16) ? 2u : 1u));
+    const bool ok = (*mw == 4u && *nt == 1u) || (*mw == 8u && *nt == 2u) ||
+                    (*mw == 16u && (*nt == 3u || *nt == 4u)) || (*mw == 8u && (*nt == 3u || *nt == 4u));
+    if (!ok) return -5;                            // a selftest pin outside the rule
+    uint32_t ck = 0;
+    if (narrow_ksplit((uint32_t)N, (uint32_t)K, (uint32_t)M, &ck) > 1) return -7;
+    const uint32_t fm = *mw * 16u;
+    *gx = (uint32_t)N / fm;
+    *full = ((uint32_t)M % (*nt * 16u)) == 0;
+    return 0;
+}
+
+extern "C" long r4d_ar_gemm_hc_mailbox_bytes(int M, int K, int N, int wire32) {
+    uint32_t mw = 0, nt = 0, gx = 0;
+    bool full = false;
+    const int rc = arhc_tile(M, K, N, &mw, &nt, &gx, &full);
+    if (rc < 0) return rc;
+    /* (block, wave, token tile, lane) x 8 channels; gx * mw waves is N / 16. */
+    return (long)gx * mw * nt * kWave * 8L * (wire32 ? 4L : 2L);
+}
+
+extern "C" int r4d_ar_gemm_hc_write(long a, long ascale, long wq, long ws, long y, long inj, long h,
+                                    int M, int K, int N, int hc, long irow, long hrow, int a_ld,
+                                    int sa_ld, long peer_scratch, long my_scratch, long peer_flags,
+                                    long my_flags, long seq_ctrs, long slot16, unsigned nbw,
+                                    int max_blocks, int wire32, int drain, int acq, long stream_i) {
+    if (!a || !ascale || !wq || !ws || !y || !inj || !h) return -1;
+    if (!peer_scratch || !my_scratch || !peer_flags || !my_flags || !seq_ctrs) return -1;
+    if (hc < 1 || hc > 8 || irow < hc || hrow < (long)hc * N || hrow % 8) return -3;
+    if (((uintptr_t)y & 15u) || ((uintptr_t)h & 15u)) return -3;
+    uint32_t mw = 0, nt = 0, gx = 0;
+    bool full = false;
+    const int rc = arhc_tile(M, K, N, &mw, &nt, &gx, &full);
+    if (rc < 0) return rc;
+    if (gx > nbw || (int)gx > max_blocks) return -8;
+    const long need = r4d_ar_gemm_hc_mailbox_bytes(M, K, N, wire32);
+    if (need < 0 || need > slot16 * 16) return -9;
+    if (!a_ld) a_ld = K;
+    const int nkb = (K + (int)kBlock - 1) / (int)kBlock;
+    if (!sa_ld) sa_ld = nkb;
+
+    ArHcEpi e{};
+    e.peer = (int4*)peer_scratch;
+    e.mine = (const int4*)my_scratch;
+    e.peer_flags = (unsigned int*)peer_flags;
+    e.my_flags = (unsigned int*)my_flags;
+    e.seq = (unsigned int*)seq_ctrs;
+    e.inj = (const uint16_t*)inj;
+    e.h = (uint16_t*)h;
+    e.irow = irow; e.hrow = hrow; e.slot16 = slot16;
+    e.hc = hc; e.wire32 = wire32 ? 1 : 0; e.drain = drain; e.acq = acq; e.nbw = nbw;
+
+    const RadStream stream = (RadStream)(uintptr_t)stream_i;
+    const dim3 grid(gx, 1, 1);
+    int emit_rc = RAD_OK;
+#define R4D_ARHC(f, mw_, nt_)                                                                    \
+    emit_rc = R4D_EMIT(stream,                                                                   \
+                       (gemm_fp8a8_kernel<f, nt_, mw_, kFKNarrow, false, true, false, true>),     \
+                       grid, dim3(mw_ * kWave), 0, (const uint8_t*)wq, (const void*)ws,          \
+                       (const uint8_t*)a, (const void*)ascale, (void*)y, (void*)y,                \
+                       (unsigned int*)nullptr, (uint32_t)N, (uint32_t)K, (uint32_t)M, (uint32_t)K, \
+                       (uint32_t)a_ld, (uint32_t)0, (uint32_t)sa_ld, (uint32_t)0,                 \
+                       (uint8_t*)nullptr, (float*)nullptr, (uint16_t*)nullptr,                   \
+                       (uint32_t)0, (uint32_t)0, (uint32_t)0, (const uint16_t*)nullptr,           \
+                       (uint32_t)0, e)
+#define R4D_ARHC_F(mw_, nt_) do { if (full) R4D_ARHC(true, mw_, nt_); else R4D_ARHC(false, mw_, nt_); } while (0)
+    if (mw == 4u)                    R4D_ARHC_F(4u, 1u);
+    else if (mw == 8u && nt == 2u)   R4D_ARHC_F(8u, 2u);
+    else if (mw == 8u && nt == 3u)   R4D_ARHC_F(8u, 3u);
+    else if (mw == 8u)               R4D_ARHC_F(8u, 4u);
+    else if (nt == 3u)               R4D_ARHC_F(16u, 3u);
+    else                             R4D_ARHC_F(16u, 4u);
+#undef R4D_ARHC_F
+#undef R4D_ARHC
+    if (emit_rc != RAD_OK) return -6;
+    if (hipGetLastError() != hipSuccess) return -6;
+    return 0;
 }
 
 template <bool I8>

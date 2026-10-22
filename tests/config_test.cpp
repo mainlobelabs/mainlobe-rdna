@@ -436,6 +436,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--checkpoint-slots", { "4" } }, { "--checkpoint-policy", { "tip-only" } },
         { "--num-speculative-tokens", { "2" } }, { "--draft-window", { "fixed" } },
         { "--draft-sampling", { "sampled" } }, { "--draft-support", { "48" } },
+        { "--fused-hc-ar", { "f32" } },
         { "--draft-support-margin", { "3" } },
         { "--host", { "127.0.0.1" } }, { "--port", { "8001" } }, { "--api-key", { "k" } },
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
@@ -709,6 +710,25 @@ TEST(draft_sampling_is_greedy_unless_asked) {
     CHECK_EQ(parse({ "--draft-support-margin", "0.5" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--draft-support-margin", "x" }, &c), RAD_E_INVAL);
     CHECK_EQ(std::string(draft_sampling_name(DraftSampling::Sampled)), std::string("sampled"));
+}
+
+/* MAINLOBE: --fused-hc-ar is off unless asked; `on` is the f32 sum, `bf16` the byte-identical one. */
+TEST(fused_hc_ar_is_off_unless_asked) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.fused_hc_ar, 0);
+    Config c;
+    CHECK_EQ(parse({ "--fused-hc-ar", "on" }, &c), RAD_OK);
+    CHECK_EQ(c.fused_hc_ar, 2);
+    CHECK_EQ(parse({ "--fused-hc-ar", "f32" }, &c), RAD_OK);
+    CHECK_EQ(c.fused_hc_ar, 2);
+    CHECK_EQ(parse({ "--fused-hc-ar", "bf16" }, &c), RAD_OK);
+    CHECK_EQ(c.fused_hc_ar, 1);
+    CHECK_EQ(parse({ "--fused-hc-ar", "off" }, &c), RAD_OK);
+    CHECK_EQ(c.fused_hc_ar, 0);
+    for (const char* bad : { "On", "1", "fp32", "" })
+        CHECK_EQ(parse({ "--fused-hc-ar", bad }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--fused-hc-ar" }, &c), RAD_E_INVAL);
 }
 
 /* --draft-window takes exactly two names; the default is kDraftWindowDefault, which the help text

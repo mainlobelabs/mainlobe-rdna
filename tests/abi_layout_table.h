@@ -80,7 +80,7 @@
 { "RadBufDecl", "domain", 60, 4 },
 { "RadBufDecl", "derive", 64, 8 },
 { "RadBufDecl", "kv", 72, 4 },
-{ "RadBuildCtx", "", 0, 120 },
+{ "RadBuildCtx", "", 0, 128 },
 { "RadBuildCtx", "rank", 0, 4 },
 { "RadBuildCtx", "world_size", 4, 4 },
 { "RadBuildCtx", "max_tok", 8, 8 },
@@ -100,6 +100,8 @@
 { "RadBuildCtx", "kv_quant", 104, 4 },
 /* MAINLOBE: trailing, zero-defaulted (sampled drafts). */
 { "RadBuildCtx", "draft_support", 112, 8 },
+/* MAINLOBE: trailing, zero-defaulted (--fused-hc-ar). */
+{ "RadBuildCtx", "fused_hc_ar", 120, 4 },
 { "RadAudioGenBatch", "", 0, 264 },
 { "RadAudioGenBatch", "n_lane", 0, 8 },
 { "RadAudioGenBatch", "lane", 8, 8 },

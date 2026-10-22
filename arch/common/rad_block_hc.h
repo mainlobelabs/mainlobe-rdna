@@ -134,6 +134,21 @@ struct HyperConn {
     rad_op     op_ar_gather_write = 0, op_ar_gather_write6 = 0;
     int64_t    gather_rows = 0, gather_rows6 = 0;
 
+    /* MAINLOBE --fused-hc-ar: the preceding block's out projection folded in front of the reducing
+     * write (`ar_gemm_hc_write`): the GEMM's partial sums ARE the all-reduce's message. Declared
+     * by declare_proj() after the block, whose linear and input codes it reads; `proj_rows` is its
+     * bound, 0 when not declared or not served. The block asks takes_proj(T) of the same T before
+     * skipping its own GEMM (out_fused, rad_fp8.h), so both halves always agree. Exact wire only:
+     * a step whose message ar_exact_write_takes declines keeps the pair. */
+    struct ProjSrc {
+        rad_weight w = 0, ws = 0;     /* the linear's int8 codes and their per-row scale */
+        rad_buf    q8 = 0, s8 = 0;    /* its input codes */
+        int64_t    K = 0;
+    };
+    ProjSrc    psrc{};
+    rad_op     op_ar_gemm_write = 0;
+    int64_t    proj_rows = 0;
+
     int64_t hn() const { return c.hc * g.n_embd; }
     /* The reducing write for this step's wire, or 0 when that wire has no fused form (then the
      * block's own collective runs before the plain write). At four ranks there is no rotated
@@ -156,6 +171,14 @@ struct HyperConn {
                 const Config& cfg, const Wire& wire, const Src& src);
 
     int  declare_gather(RadBuilder* b, const GatherSrc& src);
+    /* MAINLOBE: `lin` an int8 linear over `a`'s codes writing this connection's `w.x.x`; `rows`
+     * the decode band (at most 64), `sum` "bf16" or "f32". A no-op unless the reducing write is
+     * declared at two ranks and the shapes are the kernel's. */
+    int  declare_proj(RadBuilder* b, const LinearFP8& lin, const ActFP8& a, int64_t rows,
+                      const char* sum);
+    bool takes_proj(int64_t T) const {
+        return out_fused_takes(g, T, proj_rows);
+    }
 
     void read (RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
     void write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
@@ -350,6 +373,31 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
     return RAD_OK;
 }
 
+inline int HyperConn::declare_proj(RadBuilder* b, const LinearFP8& lin, const ActFP8& a,
+                                   int64_t rows, const char* sum) {
+    if (!op_ar_write || g.world != 2 || rows < 1) return RAD_OK;
+    if (!lin.i8 || !lin.w || !lin.ws || !a.q8 || !a.s8) return RAD_OK;
+    /* The kernel's tile: N in 256s, K in 256-byte steps, never split; N is the stream width. */
+    if (lin.N != g.n_embd || lin.N % 256 || lin.K % 256) return RAD_OK;
+    if (rows > 64) rows = 64;
+    psrc.w = lin.w; psrc.ws = lin.ws; psrc.q8 = a.q8; psrc.s8 = a.s8; psrc.K = lin.K;
+    op_ar_gemm_write = RAD_OP(b, "ar_gemm_hc_write",
+                              RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", lin.N),
+                                         RAD_INT("K", lin.K), RAD_INT("group", RAD_FP8_BLOCK),
+                                         RAD_STR("dtype", lin.i8h ? "i8a8h" : "i8a8"),
+                                         RAD_INT("hc", c.hc), RAD_INT("world_size", g.world),
+                                         RAD_STR("sum", sum ? sum : "bf16")),
+                              RAD_WEIGHTS(lin.w, lin.ws));
+    /* An unresolved handle is 0, not an error: the block keeps its GEMM and the pair runs. */
+    if (!op_ar_gemm_write) return RAD_OK;
+    const rad_buf rd[4] = { a.q8, a.s8, w.inj, w.h };
+    const rad_buf wr[2] = { w.x.x, w.h };
+    RAD_ARCH_TRY(rad_op_reads (b, op_ar_gemm_write, rd, 4));
+    RAD_ARCH_TRY(rad_op_writes(b, op_ar_gemm_write, wr, 2));
+    proj_rows = rows;
+    return RAD_OK;
+}
+
 inline void HyperConn::read(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const {
     (void)T;
     const int64_t HN = hn();
@@ -370,6 +418,15 @@ inline void HyperConn::read(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) con
  * then. */
 inline void HyperConn::write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const {
     if (!op_write) return;
+    /* MAINLOBE --fused-hc-ar: the block left its GEMM to this write (takes_proj). Whole steps
+     * only; a step cut into pieces is wider than the band. */
+    if (r0 == 0 && rows == T && takes_proj(T)) {
+        RAD_ISSUE_N(c_, op_ar_gemm_write, T,
+                    brows(psrc.q8, T), brows(psrc.s8, T),
+                    RAD_W(psrc.w), RAD_W(psrc.ws),
+                    brows(w.x.x, T), brows(w.inj, T), brows(w.h, T));
+        return;
+    }
     if (takes_gather(T)) {
         const int64_t k = gsrc.top_k;
         const bool shared = gsrc.sh && gsrc.sg;

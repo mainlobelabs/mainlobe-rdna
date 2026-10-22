@@ -885,6 +885,8 @@ struct Config {
      * to spare. 64 / 4 = 16 at --tp 2. */
     DraftSampling draft_sampling = DraftSampling::Greedy;   /* --draft-sampling */
     int64_t draft_support = 64;                             /* --draft-support */
+    /* MAINLOBE --fused-hc-ar off|bf16|f32 (`on` = f32): RadBuildCtx::fused_hc_ar. */
+    int     fused_hc_ar = 0;
     double  draft_support_margin = 4.0;                     /* --draft-support-margin */
 
     /* ---------------- KL DIVERGENCE AGAINST A REFERENCE (core/kld.h) ----------------

@@ -8001,6 +8001,102 @@ TEST(flashnext_steps_lint_clean_at_one_two_and_four_ranks) {
         }
 }
 
+/* MAINLOBE --fused-hc-ar: at two ranks with an int8 trunk each mixer block's out projection is
+ * declared a second time inside its connection's reducing write (`ar_gemm_hc_write`, one a layer,
+ * over the decode band of max_seqs * (1 + max_spec) rows). On an exact-wire step the block issues
+ * no GEMM of its own and the connection issues the fused op instead of `ar_hc_write`; on a step
+ * whose message goes out on the lossy wire (32 rows of 2560 at a 128 KiB floor) both keep the
+ * pair. Off, at one rank, or with the op refused, nothing changes. Every pass lints clean. */
+TEST(flashnext_fused_hc_ar_takes_the_out_projection_on_exact_wire_steps) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    auto encs = [&](RadBuilder& b) {
+        b.encs = { { "draft_head", u2_head() } };
+        for (const char* t : { "attn_qg.weight", "attn_k.weight", "attn_v.weight",
+                               "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                               "ffn_gate_up_shexp.weight", "ffn_down_shexp.weight" })
+            b.encs.push_back({ t, i8 });
+    };
+    auto declared = [](const RadBuilder& b, const char* name, std::string* sum, int64_t* hi) {
+        int n = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op != name) continue;
+            ++n;
+            for (const RecParam& p : o.p) {
+                if (p.key == "sum" && sum) *sum = p.sval;
+                if (p.key == "M" && hi) *hi = p.ihi;
+            }
+        }
+        return n;
+    };
+    for (int mode : { 0, 1, 2 })
+        for (int world : { 1, 2 })
+            for (int rank = 0; rank < world; ++rank) {
+                RadBuilder b;
+                encs(b);
+                RadBuildCtx ctx = q4_ctx(rank, world);
+                ctx.tp_wire_lossy = 1;
+                ctx.tp_wire_min_bytes = 128 << 10;
+                ctx.fused_hc_ar = mode;
+                REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+                const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+                REQUIRE(m.trunk_i8);
+                const bool on = mode != 0 && world == 2;
+                std::string sum;
+                int64_t hi = 0;
+                CHECK_EQ(declared(b, "ar_gemm_hc_write", &sum, &hi), on ? (int)meta.n_layers : 0);
+                if (on) {
+                    CHECK_EQ(sum, std::string(mode == 2 ? "f32" : "bf16"));
+                    CHECK_EQ(hi, (int64_t)32);
+                }
+                /* A verify of four sequences (16 rows, exact) and of eight (32 rows, lossy). */
+                for (int seqs : { 4, 8 }) {
+                    const auto k = kit(b, std::vector<int>((size_t)seqs, 4), {});
+                    const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, rank, world);
+                    CHECK_PASSES(b, v);
+                    const bool fused = on && seqs == 4;
+                    const size_t L = (size_t)meta.n_layers;
+                    CHECK_EQ(issues_of(b, *v[0], "ar_gemm_hc_write").size(), fused ? L : (size_t)0);
+                    /* The mixer side's reducing write (the feed-forward's is the gather form). */
+                    if (world == 2)
+                        CHECK_EQ(issues_of(b, *v[0], "ar_hc_write").size(), fused ? (size_t)0 : L);
+                    /* The out projections the blocks still issue as GEMMs: K is a block's output
+                     * width, N the stream's. */
+                    size_t outs = 0;
+                    for (const RecIssue* i : issues_of(b, *v[0], "gemm_nt_q")) {
+                        const RecOp* o = b.op_of(i->op);
+                        for (rad_weight wh : o->w)
+                            if (wh) {
+                                const std::string& n = b.weights[wh - 1].name;
+                                outs += n.find("ssm_out.weight") != std::string::npos ||
+                                        n.find("attn_output.weight") != std::string::npos;
+                            }
+                    }
+                    CHECK_EQ(outs, fused ? (size_t)0 : L);
+                    for (const RecIssue* i : issues_of(b, *v[0], "ar_gemm_hc_write")) {
+                        CHECK_EQ(i->n, (int64_t)(seqs * 4));
+                        REQUIRE_EQ(i->opd.size(), (size_t)7);
+                        CHECK_EQ(i->opd[0].rows, (int64_t)(seqs * 4));
+                        CHECK_EQ((int)i->opd[2].kind, (int)RAD_OPK_WEIGHT);
+                        CHECK_EQ((int)i->opd[3].kind, (int)RAD_OPK_WEIGHT);
+                    }
+                }
+            }
+    /* A library that does not serve the op: the pair stays. */
+    RadBuilder b;
+    encs(b);
+    b.refuse.insert("ar_gemm_hc_write");
+    RadBuildCtx ctx = q4_ctx(0, 2);
+    ctx.fused_hc_ar = 2;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+    const auto k = kit(b, std::vector<int>(4, 4), {});
+    const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, 0, 2);
+    CHECK_PASSES(b, v);
+    CHECK_EQ(issues_of(b, *v[0], "ar_gemm_hc_write").size(), (size_t)0);
+    CHECK_EQ(issues_of(b, *v[0], "ar_hc_write").size(), (size_t)meta.n_layers);
+}
+
 /* Sparse attention issues one row per query, chunked by the split-KV scratch it declared, never
  * by `max_seqs`: with four sequences allowed, a 1024-token chunk after a long history is one
  * launch of the gated form, or four of 256 rows where only the plain form resolves. Rows of four

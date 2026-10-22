@@ -889,6 +889,8 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     /* MAINLOBE: a head asked for its exactly-scored candidates only under sampled drafts. */
     bc.draft_support = cfg_.draft_sampling == DraftSampling::Sampled && cfg_.n_spec > 0
                            ? cfg_.draft_support : 0;
+    /* MAINLOBE: the out projection inside the gated residual's reducing write, two ranks only. */
+    bc.fused_hc_ar = cfg_.tp == 2 ? cfg_.fused_hc_ar : 0;
     bc.scope      = "";
     bc.max_enc_patches = cfg_.mm_max_patches > 0 ? cfg_.mm_max_patches : 0;
     bc.max_audio_frames = cfg_.mm_audio_frames > 0 ? cfg_.mm_audio_frames : 0;

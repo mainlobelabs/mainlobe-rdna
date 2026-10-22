@@ -382,6 +382,11 @@ int  r4d_rad_ar_ln_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  r4d_rad_ar_hc_write(const RadArgs*, RadStream);
+/* MAINLOBE ar_gemm_hc_write: the out projection, the all-reduce and the hc write in one kernel, on
+ * an instance of its own (sized for the tile's mailbox). */
+int  r4d_rad_ar_gemm_hc_init(const RadParam*, int, int rank, int world, void** out);
+int  r4d_rad_ar_gemm_hc_host_init(const RadParam*, int, int rank, int world, void** out);
+int  r4d_rad_ar_gemm_hc_write(const RadArgs*, RadStream);
 /* ar_hc_write at four ranks, exact wire only, on an instance of the wide family keyed by its own
  * M bound. */
 int  r4d_rad_ar_hc_wide_init(const RadParam*, int, int rank, int world, void** out);

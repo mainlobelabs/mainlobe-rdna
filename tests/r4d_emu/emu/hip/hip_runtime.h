@@ -145,7 +145,9 @@ emu_v8f emu_wmma_f16(emu_v8h a, emu_v8h b, emu_v8f c);
 typedef int emu_v2i __attribute__((ext_vector_type(2)));
 emu_v8f emu_wmma_fp8(emu_v2i a, emu_v2i b, emu_v8f c);
 #define __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c) emu_wmma_fp8((a), (b), (c))
-/* v_wmma_i32_16x16x16_iu8: not emulated; reported when reached */
+/* v_wmma_i32_16x16x16_iu8 (gfx12, wave32): the fp8 form's layout, the bytes as int8 (both signed;
+ * an unsigned operand or clamping is reported when reached), each output c plus its 16 integer
+ * products. Exact: float holds every partial a 128-K block reaches (|sum| < 2^24). */
 typedef int emu_v8i __attribute__((ext_vector_type(8)));
 emu_v8i emu_wmma_iu8(bool sa, emu_v2i a, bool sb, emu_v2i b, emu_v8i c, bool clamp);
 #define __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(sa, a, sb, b, c, cl) \
@@ -167,9 +169,19 @@ inline void __threadfence() {}
 #define __HIP_MEMORY_SCOPE_AGENT 3
 #define __hip_atomic_fetch_add(p, v, order, scope) emu_atomic_fetch_add((p), (v))
 template <typename T> inline T emu_atomic_fetch_add(T* p, T v) { const T o = *p; *p = o + v; return o; }
+/* The two-rank collectives' handshake (r4d_ar_seq.h and the kernels behind it): system-scope
+ * loads and stores are plain accesses and the fence orders nothing, as above. A test runs the
+ * ranks one after another and seeds the flags a waiting rank reads (tests/r4d_emu/test_argemm.cpp),
+ * so a spin finds its flag already raised. */
+#define __HIP_MEMORY_SCOPE_SYSTEM 4
+#define __hip_atomic_load(p, order, scope) (*(p))
+#define __hip_atomic_store(p, v, order, scope) ((void)(*(p) = (v)))
+inline void __threadfence_system() {}
 /* The device allocations a unit makes for itself (counter blocks): host memory here. */
 inline hipError_t hipMalloc(void** p, size_t n) { *p = std::calloc(n ? n : 1, 1); return *p ? 0 : 2; }
 inline hipError_t hipMemsetAsync(void* p, int v, size_t n, hipStream_t) { std::memset(p, v, n); return 0; }
+inline hipError_t hipMemset(void* p, int v, size_t n) { std::memset(p, v, n); return 0; }
+inline hipError_t hipFree(void* p) { std::free(p); return 0; }
 
 struct alignas(8)  uint2  { unsigned x, y; };
 struct alignas(16) uint4  { unsigned x, y, z, w; };

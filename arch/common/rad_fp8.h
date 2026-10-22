@@ -245,6 +245,15 @@ inline bool ar_exact_write_takes(const Geom& g, int64_t T) {
     return g.world == 2 ? ar_wire_is_exact(g, T) : ar_wide_write_exact(g, T);
 }
 
+/* MAINLOBE --fused-hc-ar: whether a step of T rows runs a block's out projection inside the gated
+ * residual's reducing write (`ar_gemm_hc_write`, HyperConn::declare_proj) instead of as its own
+ * GEMM. `rows` is the fused op's declared band, 0 when it is not declared. The block and the
+ * connection both ask this of the same T, and every rank has the same answer (the band and the
+ * wire rule are the deployment's), which the two-rank handshake requires. */
+inline bool out_fused_takes(const Geom& g, int64_t T, int64_t rows) {
+    return rows > 0 && g.world == 2 && T >= 1 && T <= rows && ar_exact_write_takes(g, T);
+}
+
 /* Which wires the consumer of a block's all-reduce takes; a block is declared without knowing what
  * follows, so the architecture tells it:
  *
@@ -683,6 +692,8 @@ struct LinearFP8 {
      * `op_q` (quant_act_i8g) writes the activation codes from the bf16 plane when the producer
      * writes E4M3. Read from the weight's encoding. */
     bool       i8 = false;
+    /* The int8 weight is the Hadamard-rotated form (gemm_nt_q dtype i8a8h). */
+    bool       i8h = false;
     rad_op     op_q = 0;
     /* OCP-MXFP4 weight read by `gemm_nt_q` at dtype mxfp4a8 against the usual E4M3 activation pair:
      * e2m1 codes with one E8M0 exponent per 32 of K (libquant `codes=fp4_e2m1 group=32
@@ -783,6 +794,13 @@ struct LinearFP8 {
                           RadWeightGroup grp);
     void step(RadCtx* c, const ActFP8& a, rad_buf y, int64_t T, int64_t r0 = 0,
               int64_t rows = 0) const;
+    /* MAINLOBE --fused-hc-ar: an int8 linear's own quantiser only (when its producer does not
+     * feed the codes), for a step whose GEMM a gated residual's fused write runs
+     * (HyperConn::write_proj). */
+    void step_codes(RadCtx* c, const ActFP8& a, int64_t T) const {
+        if (i8 && op_q)
+            RAD_ISSUE_N(c, op_q, T, brows(a.x, T), brows(a.q8, T), brows(a.s8, T));
+    }
     /* A span per stacked row part (rad_weight_shard_span_parts), in weight rows; the scale plane
      * gets the same spans in its rows. Call after declare(). With a 1/128 plane every span and
      * total must be whole scale blocks. */
@@ -1068,6 +1086,7 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
      * input: a producer's codes are unrotated. */
     const bool rot8 = known && linear_is_w8h(enc);
     i8 = known && (linear_is_w8(enc) || rot8);
+    i8h = i8 && rot8;
     if (i8) {
         if (rot8 && a.q8_fed) {
             fprintf(stderr, "radiance: '%s' is a rotated int8 weight and its input is fed codes "

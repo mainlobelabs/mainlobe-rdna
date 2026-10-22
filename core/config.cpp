@@ -159,6 +159,11 @@ static const Flag g_flags[] = {
     "                                    N / --tp a rank, at most 32 a rank. Default 64" },
     { "--draft-support-margin", "X",    "sampled drafts: q keeps at most support / X candidates (the cache\n"
     "                                    width; >= 1). Default 4" },
+    { "--fused-hc-ar",        "MODE",   "off (default) | on | f32 | bf16: run a block's decode out\n"
+    "                                    projection inside its gated residual's all-reduce write\n"
+    "                                    (MAINLOBE, ar_gemm_hc_write; two ranks, exact-wire steps).\n"
+    "                                    on = f32: the partials summed in f32 and rounded once;\n"
+    "                                    bf16: byte-identical to the unfused pair" },
     { "--draft-model",        "PATH",   "NOT IMPLEMENTED -- merge the drafter at convert time" },
 
     { "--host",               "ADDR",   "listen address" },
@@ -658,6 +663,16 @@ int config_parse(int argc, char** argv, Config* c) {
             }
             c->draft_support_margin = x;
         }
+        else if (S("--fused-hc-ar")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "off"))                          c->fused_hc_ar = 0;
+            else if (!std::strcmp(v, "bf16"))                         c->fused_hc_ar = 1;
+            else if (!std::strcmp(v, "on") || !std::strcmp(v, "f32")) c->fused_hc_ar = 2;
+            else {
+                RAD_ERR("--fused-hc-ar takes off, on, f32 or bf16, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
         else if (S("--draft-model")) {
             /* Refused, not ignored: separate draft models are not supported (spec §10), and the
              * drafter comes from the container (rad-convert --draft-model merges one in; an MTP
@@ -1083,6 +1098,7 @@ const ShowRow kShow[] = {
     { "--draft-sampling",     [](const Config& c) { return std::string(draft_sampling_name(c.draft_sampling)); } },
     { "--draft-support",      [](const Config& c) { return num(c.draft_support); } },
     { "--draft-support-margin", [](const Config& c) { return fnum(c.draft_support_margin); } },
+    { "--fused-hc-ar",        [](const Config& c) { return std::string(c.fused_hc_ar == 2 ? "f32" : c.fused_hc_ar == 1 ? "bf16" : "off"); } },
     { "--draft-model",        [](const Config&) { return std::string("not implemented (the container's own drafter)"); } },
     { "--host",               [](const Config& c) { return c.host; } },
     { "--port",               [](const Config& c) { return num(c.port); } },

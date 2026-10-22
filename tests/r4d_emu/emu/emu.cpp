@@ -191,9 +191,22 @@ emu_v8f emu_wmma_fp8(emu_v2i a, emu_v2i b, emu_v8f c) {
     std::memcpy(pb.v, &b, 8);
     return emu_wmma(g_qa, g_qb, pa, pb, c, [](uint8_t v) { return rad_fp8e4m3_to_f32(v); });
 }
-emu_v8i emu_wmma_iu8(bool, emu_v2i, bool, emu_v2i, emu_v8i, bool) {
-    std::fprintf(stderr, "emu: v_wmma_i32_16x16x16_iu8 is not emulated\n");
-    std::abort();
+emu_v8i emu_wmma_iu8(bool sa, emu_v2i a, bool sb, emu_v2i b, emu_v8i c, bool clamp) {
+    if (!sa || !sb || clamp) {
+        std::fprintf(stderr, "emu: v_wmma_i32_16x16x16_iu8 is emulated only signed x signed, "
+                             "unclamped\n");
+        std::abort();
+    }
+    Bytes8 pa, pb;
+    std::memcpy(pa.v, &a, 8);
+    std::memcpy(pb.v, &b, 8);
+    emu_v8f cf;
+    for (int e = 0; e < 8; ++e) cf[e] = (float)c[e];
+    const emu_v8f d = emu_wmma(g_qa, g_qb, pa, pb, cf,
+                               [](uint8_t v) { return (float)(int8_t)v; });
+    emu_v8i r;
+    for (int e = 0; e < 8; ++e) r[e] = (int)d[e];
+    return r;
 }
 unsigned emu_ballot(bool p) {
     int l;

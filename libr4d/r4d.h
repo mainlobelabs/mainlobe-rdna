@@ -693,6 +693,22 @@ int  r4d_gemm_i8a8_tiled(long a, long ascale, long wq, long ws, long c,
                          int M, int K, int N, int a_ld, int sa_ld, int w_ld, int sw_ld,
                          long stream);
 int  r4d_gemm_fp8a8_block(void);
+// MAINLOBE ar_gemm_hc_write (r4d_gemm_fp8a8.hip, ARHC): r4d_gemm_i8a8_nt_m16's tile with the
+// two-rank all-reduce of C and the gated residual's write as its epilogue. `y` is C [M][N] bf16
+// (tight), the reduced sum; `inj` [M][irow] bf16 and `h` [M][hrow] bf16 (hc streams of N) as
+// r4d_ar_hc_write's. The mailbox and flags are an ar instance's (slot 0 bases, `slot16` words a
+// slot, `nbw` the counters' capacity). `wire32` 0 sums bf16-rounded partials (the unfused chain's
+// bytes), 1 sums the f32 partials and rounds once. M <= 64, K a multiple of 256, N a multiple of
+// the tile's weight rows (256 covers every M) and never split; `mailbox_bytes` is checked against
+// the tile's need. Returns 0, or a negative code for a shape it does not serve (nothing launched).
+int  r4d_ar_gemm_hc_write(long a, long ascale, long wq, long ws, long y, long inj, long h,
+                          int M, int K, int N, int hc, long irow, long hrow, int a_ld, int sa_ld,
+                          long peer_scratch, long my_scratch, long peer_flags, long my_flags,
+                          long seq_ctrs, long slot16, unsigned nbw, int max_blocks, int wire32,
+                          int drain, int acq, long stream);
+// The mailbox bytes one r4d_ar_gemm_hc_write launch needs, or a negative code for a shape it does
+// not serve; for the instance's sizing and the launcher's check.
+long r4d_ar_gemm_hc_mailbox_bytes(int M, int K, int N, int wire32);
 
 // Per-(row, 128-column) symmetric E4M3 quantisation of a bf16 activation, read by the fp8a8 GEMMs.
 // Plain row-major output, unlike r4d_quant_act_i8's fragment order: the fp8a8 GEMMs stage both

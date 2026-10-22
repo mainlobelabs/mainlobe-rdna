@@ -542,6 +542,18 @@ static const RadParamSpec pArHcWrite[] = {
 static const RadOperandSpec oArHcWrite[] = {
     { "y", RAD_OPD_INOUT, 0 }, { "inj", RAD_OPD_IN, 0 }, { "h", RAD_OPD_INOUT, 0 },
 };
+/* MAINLOBE: gemm_nt_q's parameters and operands, then ar_hc_write's. `y` is the GEMM's output and
+ * the reduction's message at once; it receives the reduced sum. `sum` is how the partials add:
+ * "bf16" (rounded as the GEMM stores them, the unfused chain's bytes) or "f32" (one rounding). */
+static const RadParamSpec pArGemmHcWrite[] = {
+    P_INT("M"), P_INT("N"), P_INT("K"), P_INT("group"), P_STR("dtype"), P_INT("hc"),
+    P_INT("world_size"), P_STRO("sum"),
+};
+static const RadOperandSpec oArGemmHcWrite[] = {
+    { "a", RAD_OPD_IN, 0 }, { "a_scale", RAD_OPD_IN, 0 }, { "b", RAD_OPD_WEIGHT, 0 },
+    { "b_scale", RAD_OPD_WEIGHT, 0 }, { "y", RAD_OPD_OUT, 0 }, { "inj", RAD_OPD_IN, 0 },
+    { "h", RAD_OPD_INOUT, 0 },
+};
 /* moe_gather's parameters and operands, then ar_hc_write's. The gather's output is the
  * reduction's message, one operand written by the gather and reduced in place. */
 static const RadParamSpec pArGatherHcWrite[] = {
@@ -3244,6 +3256,11 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("ar_hc_write", pArHcWrite, oArHcWrite,
            "the all-reduce and the gated residual's write that follows it, in one kernel. Both "
            "wires at two ranks, the exact one at four."),
+    SCHEMA("ar_gemm_hc_write", pArGemmHcWrite, oArGemmHcWrite,
+           "MAINLOBE: gemm_nt_q (int8 codes) of a block's out projection, the two-rank all-reduce "
+           "of its output and the gated residual's write that follows, in one kernel. `sum` bf16 "
+           "is byte-identical to gemm_nt_q + ar_hc_write; f32 adds the f32 partials and rounds "
+           "once."),
     SCHEMA("ar_gather_hc_write", pArGatherHcWrite, oArGatherHcWrite,
            "moe_gather, then ar_hc_write, in one kernel: the routed experts' rows summed back to "
            "token order (with the shared arm folded when present) ARE the all-reduce's message, "
@@ -4410,6 +4427,14 @@ static const RadConstraint cArHcWrite[] = {
     C_EQ("world_size", 2),
     C_P2P,
 };
+/* MAINLOBE ar_gemm_hc_write: the narrow int8 tile's decode band at its 256-byte K step, with every
+ * block's channels live (N DIV 256 covers every wave count it picks), and ar_hc_write's bounds. */
+static const RadConstraint cArGemmHcWrite[] = {
+    C_GE("M", 1), C_LE("M", 64), C_DIV("K", 256), C_DIV("N", 256),
+    C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "i8a8"),
+    C_GE("hc", 2), C_LE("hc", 8), C_EQ("world_size", 2),
+    C_P2P,
+};
 /* The same at four ranks, with the wide family's handshake (r4d_ar_wide.h). Exact wire only: the
  * four-rank lossy wire is the ti8 two-shot, which has no fused form, so `wire` 6 misses selection
  * and the caller keeps the unfused pair. Callers must state `wire` 0, since a constraint on an
@@ -4715,6 +4740,12 @@ static const int64_t kArAcq[]      = { 0, 1 };
 static const RadTunable tAr[] = {
   { "nblocks",  kArNblocks,  NELEM(kArNblocks),  0, "blocks in the grid. 0 = scale with the message and clamp" },
   { "nthreads", kArNthreads, NELEM(kArNthreads), 1024, "threads per block; the fused fp8 row overrides this for bit-exactness" },
+  { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_wait_storecnt, 1 = vmcnt" },
+  { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
+};
+/* MAINLOBE ar_gemm_hc_write: its grid and block are the GEMM tile's, so only the handshake's
+ * fences are axes. */
+static const RadTunable tArGemmHc[] = {
   { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_wait_storecnt, 1 = vmcnt" },
   { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
 };
@@ -7703,6 +7734,24 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_hc_write, nullptr, nullptr, nullptr,
   r4d_shape_ar_hc_write },
 
+{ "ar_gemm_hc_write", "ar_gemm_hc_write", "ar",
+  "MAINLOBE: a block's out projection (gemm_i8a8_nt_m16's narrow tile), the two-rank all-reduce "
+  "of its output and the gated residual's write h[s] += inj[s] * y, in one kernel: each block "
+  "pushes its tile of partial sums to the peer as soon as its K loop ends, waits for the peer's "
+  "tile and writes its own channels",
+  "exactly 2 ranks; M <= 64 (decode and verify); K a multiple of 256, N of 256, never split-K; "
+  "y unpitched; hc 2..8; the grid (N / (16 * waves) blocks) resident on both cards, as every "
+  "collective's",
+  "i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per row per 128 K, bf16 y, inj "
+  "and h. sum bf16: each partial rounded as gemm_i8a8_nt_m16 stores it, the f32 sum rounded as "
+  "ar_hc_write rounds it, hc_write's write -- byte-identical to the pair. sum f32: the f32 partials "
+  "added and rounded once, then the same write",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cArGemmHcWrite), ROW(tArGemmHc), nullptr,
+  r4d_rad_ar_gemm_hc_init, r4d_rad_ar_fini, r4d_rad_ar_gemm_hc_write, nullptr,
+  r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block,
+  nullptr, r4d_rad_unrelayout_i8_block },
+
 { "ar_hc_write_4rank", "ar_hc_write", "norm",
   "the four-rank exact all-reduce and the gated residual's write that follows it, in one kernel: "
   "h[s] += inj[s] * y over the reduced y",
@@ -8724,6 +8773,7 @@ RadInitFn host_init_for(RadInitFn f) {
     if (f == r4d_rad_ar_init)         return r4d_rad_ar_host_init;
     if (f == r4d_rad_ar_ln_init)      return r4d_rad_ar_ln_host_init;
     if (f == r4d_rad_ar_hc_wide_init) return r4d_rad_ar_hc_wide_host_init;
+    if (f == r4d_rad_ar_gemm_hc_init) return r4d_rad_ar_gemm_hc_host_init;   /* MAINLOBE */
     return nullptr;
 }
 
@@ -8824,7 +8874,8 @@ extern "C" int rad_kernel_collective(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k || !k->init) return 0;
     const bool coll = host_init_for(k->init) != nullptr || k->init == r4d_rad_ar_host_init ||
-                      k->init == r4d_rad_ar_ln_host_init || k->init == r4d_rad_ar_hc_wide_host_init;
+                      k->init == r4d_rad_ar_ln_host_init || k->init == r4d_rad_ar_hc_wide_host_init ||
+                      k->init == r4d_rad_ar_gemm_hc_host_init;
     if (!coll) return 0;
     /* The rows that end the engine's link hold themselves, through `link_gate`, as soon as the
      * peers' pushes have landed over P2P (RAD_LINK_ENDED); through the host mailbox they leave it
