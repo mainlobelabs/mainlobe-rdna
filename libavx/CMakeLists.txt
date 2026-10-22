@@ -50,6 +50,7 @@ set(AVX_KERNEL_SRC
   avx_moe.cpp
   avx_gdn.cpp
   avx_sample.cpp
+  avx_spec.cpp
   avx_misc.cpp
   avx_gen.cpp
   avx_gen_attn.cpp

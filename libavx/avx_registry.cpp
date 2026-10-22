@@ -780,6 +780,13 @@ static const RadOperandSpec oLogprobs[]  = { OPD("logits"), OPD("params"), OUT("
 static const RadOperandSpec oNarrow[]    = { INOUT("cand_idx"), INOUT("cand_val"), OPD("params") };
 static const RadOperandSpec oPick[]      = { OPD("cand_idx"), OPD("cand_val"), OPD("params"),
                                              OUT("token") };
+/* MAINLOBE sampled drafts: libref's schemas (ref_registry.cpp). */
+static const RadParamSpec pDraftSample[]   = { P_INT("M"), P_INT("n"), P_INT("kq") };
+static const RadOperandSpec oDraftSample[] = { OPD("pairs"), OPD("rows"), INOUT("proposal"),
+                                               INOUT("cache") };
+static const RadParamSpec pPickSpec[]      = { P_INT("M"), P_INT("n_cand"), P_INT("kq") };
+static const RadOperandSpec oPickSpec[]    = { OPD("cand_idx"), OPD("cand_val"), OPD("params"),
+                                               OPD("spec"), OPD("cache"), INOUT("token") };
 static const RadOperandSpec oMerge[]     = { OPD("gathered"), OPD("params"),
                                              OUT("cand_idx"), OUT("cand_val") };
 
@@ -1224,6 +1231,11 @@ static const RadOpSchema kSchemas[] = {
   "top 24 bits as a float in [0,1), so a host reference, a device kernel and a rerun draw the "
   "same stream." },
 { "sample_merge_topk", ARR(pMCand), ARR(oMerge), "the vocab-parallel candidate merge." },
+{ "draft_sample", ARR(pDraftSample), ARR(oDraftSample),
+  "a sampled draft (MAINLOBE): q over the row's pairs, a draw in RAD_SAMPLE_KEY_DRAFT, the "
+  "proposal and the q-cache row." },
+{ "sample_pick_spec", ARR(pPickSpec), ARR(oPickSpec),
+  "speculative sampling's accept-or-residual verify behind sample_pick (MAINLOBE)." },
 { "sample_argmax", ARR(pMVocab), ARR(oArgmax), "greedy, ties to the lower token id." },
 { "sample_logprobs", ARR(pLogprobs), ARR(oLogprobs),
   "the raw logits' max, sum of exp(l - max) and k largest (id, logit) pairs, for a row with "
@@ -1770,6 +1782,10 @@ SIMPLE("avx_sample_xtc", "sample_xtc", "sample", "exclude-top-choices narrowing 
        DT_FLOAT, L(sample_xtc)),
 SIMPLE("avx_sample_merge_topk", "sample_merge_topk", "sample", "vocab-parallel candidate merge",
        DT_FLOAT, L(sample_merge_topk)),
+SIMPLE("avx_draft_sample", "draft_sample", "sample", "a sampled draft and its q, cached",
+       DT_FLOAT, L(draft_sample)),
+SIMPLE("avx_sample_pick_spec", "sample_pick_spec", "sample",
+       "speculative sampling's accept-or-residual verify", DT_FLOAT, L(sample_pick_spec)),
 SIMPLE("avx_sample_mask", "sample_mask", "sample", "grammar bitmask application", DT_FLOAT,
        L(sample_mask)),
 SIMPLE("avx_sample_pick", "sample_pick", "sample", "seeded inverse-CDF draw", DT_FLOAT,
