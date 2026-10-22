@@ -2423,6 +2423,12 @@ int ref_sample_merge_topk_shape(const RadParam*, int, int, RadOpdDesc*) {
     return RAD_E_UNSUPPORTED;
 }
 
+/* draft_sample and sample_pick_spec are declined for merge_topk's reason: their rows, spec and
+ * q-cache operands are word blobs (seeds, stamps, ids by bit pattern) that no fill domain draws
+ * sensibly. tests/spec_sample_test.cpp and tests/r4d_emu/test_spec.cpp hold them instead. */
+int ref_draft_sample_shape(const RadParam*, int, int, RadOpdDesc*) { return RAD_E_UNSUPPORTED; }
+int ref_sample_pick_spec_shape(const RadParam*, int, int, RadOpdDesc*) { return RAD_E_UNSUPPORTED; }
+
 /* ================================================================== image generation (ref_gen.cpp)
  *
  * Lane ops are described over REF_LANES lanes and image ops at a chosen picture shape (below);

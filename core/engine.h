@@ -19,6 +19,7 @@
  */
 #pragma once
 #include "rad_core.h"
+#include "rad_sample.h"
 #include <map>
 #include <set>
 #include "build/startup.h"
@@ -371,6 +372,15 @@ private:
      * asked for, and the rounds that ran. */
     std::vector<Scheduler::SerialRow> serial_row_;
     int  serial_rounds_ = 0, serial_rows_ = 0, serial_done_ = 0;
+    /* MAINLOBE sampled drafts (--draft-sampling sampled, core/sample/spec_ref.h): on when every
+     * rank's sampler resolved draft_sample and sample_pick_spec against a head exposing its
+     * candidates. Per drafting row of the step: whether its request draws from q, and the
+     * committed length at issue, the base of its draws' coordinates and stamps. */
+    bool sampled_drafts_ = false;
+    std::vector<uint8_t>     serial_sampled_;
+    std::vector<uint64_t>    serial_base_;
+    std::vector<RadDraftRow> draft_tmpl_;   /* a drafting row's round-independent fields */
+    std::vector<RadDraftRow> draft_rows_;   /* one pass's rows, as staged */
     /* The StepSlots and end-of-generation ids on every rank, and the pinned host copy of rank 0's
      * slots the step reads back (sched/advance.h). */
     int  step_state_init();

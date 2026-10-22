@@ -695,6 +695,16 @@ static const RadOperandSpec oPick[]      = { OPD("cand_idx"), OPD("cand_val"), O
  * having added its vocab offset before the gather. */
 static const RadOperandSpec oMerge[]     = { OPD("gathered"), OPD("params"),
                                              OUT("cand_idx"), OUT("cand_val") };
+/* MAINLOBE sampled drafts (ref_spec.cpp, abi/rad_sample.h). `kq` is the q-cache width, geometry
+ * fixed at declare. `rows`, `spec` and `cache` are word blobs ([M, 12], [M, 4], [rows, 4 + 2 kq]
+ * u32); `proposal` is the draft head's column of picks, rewritten only on sampled rows, and
+ * `token` sample_pick's draws, rewritten only on rows with a valid cached q. */
+static const RadParamSpec pDraftSample[]   = { P_INT("M"), P_INT("n"), P_INT("kq") };
+static const RadOperandSpec oDraftSample[] = { OPD("pairs"), OPD("rows"), INOUT("proposal"),
+                                               INOUT("cache") };
+static const RadParamSpec pPickSpec[]      = { P_INT("M"), P_INT("n_cand"), P_INT("kq") };
+static const RadOperandSpec oPickSpec[]    = { OPD("cand_idx"), OPD("cand_val"), OPD("params"),
+                                               OPD("spec"), OPD("cache"), INOUT("token") };
 
 /* ---- image generation (ref_gen.cpp) --------------------------------------------------------- */
 static const RadParamSpec pLnMod[]   = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype") };
@@ -1535,6 +1545,18 @@ static const RadOpSchema kSchemas[] = {
   "same descending form the single-rank path produces. Token ids in `gathered` are already "
   "global." },
 { "sample_argmax", ARR(pMVocab), ARR(oArgmax), "Greedy, ties to the lower token id." },
+{ "draft_sample", ARR(pDraftSample), ARR(oDraftSample),
+  "A sampled draft (MAINLOBE): q over the row's n (id, exact logit) pairs -- logits times "
+  "1/temp, the min(top_k, kq) largest (ties to the lower id), softmax, top_p's prefix, "
+  "renormalised -- then an inverse-CDF draw in the RAD_SAMPLE_KEY_DRAFT stream at the row's pos. "
+  "The token replaces the row's proposal and (token, count, stamp, the (id, q) pairs) is written "
+  "at its cache_row. A row with temp <= 0 is left alone." },
+{ "sample_pick_spec", ARR(pPickSpec), ARR(oPickSpec),
+  "Speculative sampling's verify (MAINLOBE), behind sample_pick: on a row whose cache row holds "
+  "exactly its draft and stamp, accept the draft when u * q(d) < p(d) (u from "
+  "RAD_SAMPLE_KEY_ACCEPT), else draw from normalise(max(p - q, 0)) (RAD_SAMPLE_KEY_RESID), p being "
+  "the candidate plane's softmax. Every other row keeps sample_pick's token, which agreement then "
+  "verifies; both rules emit tokens distributed as p." },
 { "sample_logprobs", ARR(pLogprobs), ARR(oLogprobs),
   "For a row with RAD_SP_LOGPROBS: the raw logits' max, sum of exp(l - max) and k largest as (id, "
   "logit) pairs, descending, ties to the lower id. Other rows are not written." },
@@ -2227,6 +2249,10 @@ SIMPLE("ref_sample_xtc", "sample_xtc", "sample", "exclude-top-choices narrowing 
        DT_FLOAT, ref_sample_xtc),
 SIMPLE("ref_sample_merge_topk", "sample_merge_topk", "sample",
        "vocab-parallel candidate merge", DT_FLOAT, ref_sample_merge_topk),
+SIMPLE("ref_draft_sample", "draft_sample", "sample",
+       "a sampled draft and its q, cached for the verify", DT_FLOAT, ref_draft_sample),
+SIMPLE("ref_sample_pick_spec", "sample_pick_spec", "sample",
+       "speculative sampling's accept-or-residual verify", DT_FLOAT, ref_sample_pick_spec),
 SIMPLE("ref_ln_mod", "ln_mod", "norm", "gainless layer norm times (1 + a sequence's scale row)",
        DT_FLOAT, ref_ln_mod),
 SIMPLE("ref_gate_add", "gate_add", "elem", "x += act(gate row) * y, act tanh or none", DT_FLOAT,

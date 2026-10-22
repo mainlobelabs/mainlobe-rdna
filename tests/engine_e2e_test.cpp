@@ -1534,6 +1534,33 @@ TEST(seeded_sampling_repeats_and_is_unchanged_by_speculation) {
     }
 }
 
+/* MAINLOBE: --draft-sampling sampled acts only on a serial head that exposes its candidates. With
+ * prompt lookup alone (these checkpoints have no head) the engine says so, drafts as before and
+ * returns exactly the default's tokens, sampled and greedy. The head path itself is held by
+ * spec_sample_test and r4d_emu_spec, and on a card by mainlobe/gpu-tests.sh. */
+TEST(sampled_draft_mode_without_a_head_changes_nothing) {
+    REQUIRE(world().ok);
+    for (const Family& f : kSpecFamilies) {
+        if (std::strcmp(f.name, "qwen35")) continue;
+        std::vector<std::string> sampled = kSpec;
+        sampled.insert(sampled.end(), { "--draft-sampling", "sampled" });
+        Server spec, samp;
+        REQUIRE(spec.start(world().*f.model, kSpec));
+        REQUIRE(samp.start(world().*f.model, sampled));
+        for (const json& req : { completion(repetitive_prompt(), 48, 0.5, 4321),
+                                 completion(repetitive_prompt(), 48) }) {
+            int status = 0;
+            const json a = post(spec.port, "/completion", req);
+            const json b = post(samp.port, "/completion", req, &status);
+            CHECK_EQ(status, 200);
+            CHECK(tokens_of(a) == tokens_of(b));
+            CHECK(timing(b, "draft_n") > 0);
+        }
+        CHECK_EQ(spec.stop(), 0);
+        CHECK_EQ(samp.stop(), 0);
+    }
+}
+
 /* Four distinct prompts in flight at once, each against its reply alone on a fresh server: every
  * step batches them in other slots and other rows, and with speculation each row's window differs
  * as well. */

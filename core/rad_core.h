@@ -144,6 +144,17 @@ const char* table_placement_name(TablePlacement p);
  * (23.3 vs 22.3). The cost model's prior puts depth 5 at 1.10x depth 3, and a depth not yet timed
  * at a load is priced on the prior. */
 enum class DraftWindow { Fixed = 0, Adaptive = 1 };
+/* --draft-sampling (MAINLOBE; core/sample/spec_ref.h): how a serial draft head picks its proposal.
+ *   Greedy   the head's argmax, verified by agreement with the target's own draw (accept.h).
+ *   Sampled  above temperature 0, a draw from q over the head's exactly-rescored candidates with
+ *            the request's temperature, top_k and top_p, verified by min(1, p/q) and a residual
+ *            draw; greedy requests keep greedy drafts and exact match.
+ * Both emit tokens distributed as the target; sampled accepts sum min(p, q) of a position instead
+ * of p(argmax q). Greedy is the default: it is what 1.10.0 shipped. */
+enum class DraftSampling { Greedy = 0, Sampled = 1 };
+inline const char* draft_sampling_name(DraftSampling d) {
+    return d == DraftSampling::Sampled ? "sampled" : "greedy";
+}
 constexpr DraftWindow kDraftWindowDefault = DraftWindow::Fixed;
 inline const char* draft_window_name(DraftWindow w) {
     return w == DraftWindow::Adaptive ? "adaptive" : "fixed";
@@ -387,6 +398,10 @@ public:
      * for drafters that did not ask. */
     bool           drafter_shared_kv = false;
     int32_t        drafter_pos_offset = 0;
+    /* MAINLOBE: the head's exactly-scored candidate pairs for sampled drafts
+     * (rad_drafter_candidates), [max_logit_rows, drafter_cand_width, 2] f32; 0 when none. */
+    rad_buf        drafter_cand = 0;
+    int64_t        drafter_cand_width = 0;
 
     /* The declared media encoder (rad_declare_encoder). `modalities == 0` when none: every
      * text-only program, and every deployment with RadBuildCtx::max_enc_patches 0.
@@ -863,6 +878,14 @@ struct Config {
      * VRAM and still decode one token a step. */
     int     n_spec = -1;                /* --num-speculative-tokens; -1 = auto, 0 = off */
     DraftWindow draft_window = kDraftWindowDefault;   /* --draft-window */
+    /* MAINLOBE sampled drafts. `draft_support` is the exactly-rescored candidates a draft row over
+     * all ranks (RadBuildCtx::draft_support): the coarse 2-bit head's top support/tp a rank,
+     * <= 32 by row_topk and logit_rerank. q keeps at most support / margin of them (the q-cache
+     * width): the margin rule, so the candidates the coarse head ranks cover q's top_k with room
+     * to spare. 64 / 4 = 16 at --tp 2. */
+    DraftSampling draft_sampling = DraftSampling::Greedy;   /* --draft-sampling */
+    int64_t draft_support = 64;                             /* --draft-support */
+    double  draft_support_margin = 4.0;                     /* --draft-support-margin */
 
     /* ---------------- KL DIVERGENCE AGAINST A REFERENCE (core/kld.h) ----------------
      *

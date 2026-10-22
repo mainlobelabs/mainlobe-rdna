@@ -1815,6 +1815,37 @@ int Builder::drafter_shared_kv(int pos_offset) {
     return RAD_OK;
 }
 
+/* MAINLOBE: the head's candidate plane for sampled drafts (rad_builder.h). Validated here, so a
+ * plugin that names a plane the core cannot read is refused at declare, not at the first draw. */
+int Builder::drafter_candidates(rad_buf pairs, int64_t width) {
+    if (finished_) {
+        err(RAD_E_STATE, "drafter_candidates after declare finished");
+        return RAD_E_STATE;
+    }
+    if (prog_.drafter.kind != RAD_DRAFT_SERIAL || !prog_.drafter.proposal) {
+        err(RAD_E_STATE, "drafter_candidates: sampled drafts replace a SERIAL head's own proposal; "
+                         "declare it with rad_declare_drafter and a proposal buffer first");
+        return RAD_E_STATE;
+    }
+    if (!pairs || (size_t)pairs >= prog_.buffers.size() || width < 1) {
+        err(RAD_E_INVAL, "drafter_candidates '%s': buffer %u, width %lld",
+            prog_.drafter_name.c_str(), (unsigned)pairs, (long long)width);
+        return RAD_E_INVAL;
+    }
+    const RadBufDecl& d = prog_.buffers[pairs].decl;
+    int64_t per_row = 1;
+    for (uint32_t i = 1; i < d.rank; ++i) per_row *= d.shape[i];
+    if (d.dtype != RAD_F32 || d.rank < 2 || per_row != 2 * width || d.kind != RAD_BUF_PERSIST) {
+        err(RAD_E_INVAL, "drafter_candidates '%s': `%s` must be a PERSIST f32 plane of %lld "
+                         "(id, logit) pairs a row", prog_.drafter_name.c_str(),
+            prog_.buffers[pairs].name.c_str(), (long long)width);
+        return RAD_E_INVAL;
+    }
+    prog_.drafter_cand       = pairs;
+    prog_.drafter_cand_width = width;
+    return RAD_OK;
+}
+
 int Builder::lora_root(const char* native, const char* spellings) {
     if (finished_) {
         err(RAD_E_STATE, "lora_root after declare finished");
@@ -2340,6 +2371,11 @@ int rad_declare_drafter(RadBuilder* b, const RadDrafterDecl* d) {
 int rad_drafter_shared_kv(RadBuilder* b, int pos_offset) {
     if (!b) return RAD_E_INVAL;
     return B(b)->drafter_shared_kv(pos_offset);
+}
+
+int rad_drafter_candidates(RadBuilder* b, rad_buf pairs, int64_t width) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->drafter_candidates(pairs, width);
 }
 
 int rad_lora_root(RadBuilder* b, const char* native, const char* spellings) {

@@ -158,6 +158,8 @@ set(R4D_UNITS
   "r4d_sample_chain_f32|"
   "r4d_model_bf16|"
   "r4d_sample_stages_f32|"
+  # MAINLOBE sampled drafts: draft_sample and sample_pick_spec.
+  "r4d_spec_sample_f32|"
   "r4d_quant_act_i8|"
   "r4d_rmsnorm_quant_i8|"
   "r4d_qkv_norm_rope|"

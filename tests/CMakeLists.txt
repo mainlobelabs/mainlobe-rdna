@@ -48,6 +48,10 @@ set(RAD_TESTS_WITH_LEGACY chatparse_test chatparse_gemma4_test)
 # r4d_ar_links_test checks libr4d's header-only link reader, so it needs only the include path.
 set(RAD_TESTS_WITH_R4D_HOST relayout_parity_test r4d_ar_links_test)
 
+# spec_sample_test (MAINLOBE sampled drafts) holds libref's draft_sample and sample_pick_spec to
+# core/sample/spec_ref.cpp bit for bit, so libref's source is compiled in, as libref builds it.
+set(RAD_TESTS_WITH_REF_SPEC spec_sample_test)
+
 # Chat templates (copied from the model repositories) and media samples, passed by absolute path so
 # test binaries can run from anywhere.
 set(RAD_CHAT_FIXTURES ${CMAKE_CURRENT_SOURCE_DIR}/data/chat)
@@ -166,6 +170,12 @@ foreach(t ${RAD_TESTS})
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/tools/iface.cpp)
     target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE})
     target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/tools)
+  elseif(n IN_LIST RAD_TESTS_WITH_REF_SPEC)
+    add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libref/ref_spec.cpp)
+    target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE})
+    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libref)
+    target_compile_options(${n} PRIVATE -ffp-contract=off -Wno-unknown-pragmas)
+    target_compile_definitions(${n} PRIVATE RAD_SPEC_WITH_LIBREF=1)
   elseif(n IN_LIST RAD_TESTS_WITH_R4D_HOST)
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr4d/r4d_layout.cpp
                             ${CMAKE_SOURCE_DIR}/libr4d/r4d_fp8_layout.cpp)
@@ -380,8 +390,10 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
                 ${R4D_DIR}/r4d_norm_join_bf16.hip ${R4D_DIR}/r4d_expert_scale_bf16.hip
                 ${R4D_DIR}/r4d_qsa_select_bf16.hip ${R4D_DIR}/r4d_lora_bf16.hip ${R4D_DIR}/r4d_glm.hip
                 ${R4D_DIR}/r4d_mhc.hip ${R4D_DIR}/r4d_fp8_f32scale.hip ${R4D_DIR}/r4d_kda.hip
-                ${R4D_DIR}/r4d_moe_mxfp4.hip ${R4D_DIR}/r4d_mla.hip ${R4D_DIR}/r4d_quant_act_fp8.hip)
-set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse)
+                ${R4D_DIR}/r4d_moe_mxfp4.hip ${R4D_DIR}/r4d_mla.hip ${R4D_DIR}/r4d_quant_act_fp8.hip
+                ${R4D_DIR}/r4d_spec_sample_f32.hip)
+# spec: MAINLOBE's sampled drafts (draft_sample, sample_pick_spec) against core/sample/spec_ref.cpp.
+set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec)
 set(R4D_EMU_BUILT OFF)
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   # No fiber switch for this ISA.
@@ -420,7 +432,7 @@ else()
                 ${R4D_EMU}/test_escale.cpp ${R4D_EMU}/test_qsa.cpp ${R4D_EMU}/test_lora.cpp
                 ${R4D_EMU}/test_f32.cpp ${R4D_EMU}/test_mhc.cpp ${R4D_EMU}/test_fp8f32.cpp
                 ${R4D_EMU}/test_kda.cpp ${R4D_EMU}/test_moemx.cpp ${R4D_EMU}/test_mla.cpp
-                ${R4D_EMU}/test_moefuse.cpp)
+                ${R4D_EMU}/test_moefuse.cpp ${R4D_EMU}/test_spec.cpp)
       get_filename_component(stem ${src} NAME_WE)
       set(lang "")
       if(src MATCHES "\\.hip$")
@@ -457,7 +469,7 @@ else()
   endif()
 endif()
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse)
+  foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The attention cases take about 11 s, 7 of them in the two long prefills on the WMMA kernel,
@@ -468,6 +480,7 @@ if(R4D_EMU_BUILT)
   endforeach()
   set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
+                       r4d_emu_spec
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can
   # load one -- expand bit for bit, shrink to its bound. kda_update is held to libref's within

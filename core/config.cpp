@@ -150,6 +150,15 @@ static const Flag g_flags[] = {
     "                                    own operating point, which the plugin states. A container\n"
     "                                    with no draft head is unaffected -- auto resolves to 0." },
     { "--draft-window",       "MODE",   g_draft_window_help.c_str() },
+    { "--draft-sampling",     "MODE",   "greedy | sampled: how a serial draft head proposes (MAINLOBE). greedy\n"
+    "                                    drafts its argmax and accepts on agreement with the target's draw;\n"
+    "                                    sampled draws drafts from q (the request's temperature, top_k and\n"
+    "                                    top_p over the head's rescored candidates) and verifies by\n"
+    "                                    min(1, p/q) with a residual draw. Both are exact. Default greedy" },
+    { "--draft-support",      "N",      "sampled drafts: candidates rescored a draft row over all ranks,\n"
+    "                                    N / --tp a rank, at most 32 a rank. Default 64" },
+    { "--draft-support-margin", "X",    "sampled drafts: q keeps at most support / X candidates (the cache\n"
+    "                                    width; >= 1). Default 4" },
     { "--draft-model",        "PATH",   "NOT IMPLEMENTED -- merge the drafter at convert time" },
 
     { "--host",               "ADDR",   "listen address" },
@@ -624,6 +633,31 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
         }
+        else if (S("--draft-sampling")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "greedy"))  c->draft_sampling = DraftSampling::Greedy;
+            else if (!std::strcmp(v, "sampled")) c->draft_sampling = DraftSampling::Sampled;
+            else {
+                RAD_ERR("--draft-sampling takes greedy or sampled, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--draft-support")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            int64_t n = 0;
+            if (!parse_int(a.c_str(), v, 1, 4096, &n)) return RAD_E_INVAL;
+            c->draft_support = n;
+        }
+        else if (S("--draft-support-margin")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            double x = 0;
+            if (!parse_num(a.c_str(), v, &x)) return RAD_E_INVAL;
+            if (!(x >= 1.0)) {
+                RAD_ERR("--draft-support-margin must be >= 1, not %s", v);
+                return RAD_E_INVAL;
+            }
+            c->draft_support_margin = x;
+        }
         else if (S("--draft-model")) {
             /* Refused, not ignored: separate draft models are not supported (spec §10), and the
              * drafter comes from the container (rad-convert --draft-model merges one in; an MTP
@@ -1046,6 +1080,9 @@ const ShowRow kShow[] = {
     { "--checkpoint-policy",  [](const Config& c) { return c.checkpoint_policy; } },
     { "--num-speculative-tokens", [](const Config& c) { return c.n_spec < 0 ? std::string("auto") : num(c.n_spec); } },
     { "--draft-window",       [](const Config& c) { return std::string(draft_window_name(c.draft_window)); } },
+    { "--draft-sampling",     [](const Config& c) { return std::string(draft_sampling_name(c.draft_sampling)); } },
+    { "--draft-support",      [](const Config& c) { return num(c.draft_support); } },
+    { "--draft-support-margin", [](const Config& c) { return fnum(c.draft_support_margin); } },
     { "--draft-model",        [](const Config&) { return std::string("not implemented (the container's own drafter)"); } },
     { "--host",               [](const Config& c) { return c.host; } },
     { "--port",               [](const Config& c) { return num(c.port); } },

@@ -143,6 +143,34 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     serial_rounds_ = rounds;
     serial_rows_   = n;
 
+    /* MAINLOBE sampled drafts: each drafting row's request, read once. A row draws from q when
+     * its request samples (temperature above 0, not top-1); its draws sit at coordinates
+     * (committed length << 7 | round) in the request's RAD_SAMPLE_KEY_DRAFT stream. The committed
+     * length grows every step, so no coordinate repeats; the same length and the request id
+     * stamp the cache rows, so the verify reads only the q its own draft was drawn from. */
+    if (sampled_drafts_) {
+        serial_sampled_.assign((size_t)n, 0);
+        serial_base_.assign((size_t)n, 0);
+        draft_tmpl_.assign((size_t)n, RadDraftRow{});
+        const StepPlan& plan = sched_.plan();
+        for (int i = 0; i < n; ++i) {
+            const Request* rq = nullptr;
+            for (const StepEntry& e : plan.e)
+                if (e.seq == serial_row_[(size_t)i].seq) { rq = e.req; break; }
+            RadDraftRow& t = draft_tmpl_[(size_t)i];
+            t.cache_row = -1;
+            if (!rq) continue;
+            const bool q = Sampler::drafts_sampled(rq->sp);
+            serial_sampled_[(size_t)i] = q ? 1 : 0;
+            serial_base_[(size_t)i] = (uint64_t)rq->output.size();
+            t.seed     = rq->sp.seed;
+            t.temp     = q ? rq->sp.temp : 0.0f;
+            t.top_p    = rq->sp.top_p;
+            t.top_k    = rq->sp.top_k;
+            t.stamp_id = (uint32_t)rq->id;
+        }
+    }
+
     /* RADIANCE_DEBUG_STAGE: running means of a draft pass's host time: batch + advance, greedy
      * sampler chain, barrier release and issue. They cost the step nothing until their sum exceeds
      * the previous pass's device time. */
@@ -167,11 +195,34 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         /* Greedy, not the request's sampler: the target verifies against its own draw
          * (core/sample/accept.h), so sampling a draft would spend the request's RNG stream and
          * lower acceptance. A head with its own proposal buffer samples nothing (a zero-row
-         * chain). */
+         * chain).
+         *
+         * MAINLOBE, under --draft-sampling sampled: the pass ends in draft_sample instead, which
+         * draws each sampling row's proposal from q in the request's own RAD_SAMPLE_KEY_DRAFT
+         * stream (not its pick stream) and caches q; greedy rows keep the head's argmax. The
+         * staging slot alternates by step, so no pending upload reads a slot being rewritten. */
+        const bool qpass = sampled_drafts_ && drafted > 0 && drafted <= n;
+        if (qpass) {
+            const int round = rd == 0 ? 1 : rd;
+            draft_rows_.resize((size_t)drafted);
+            for (int i = 0; i < drafted; ++i) {
+                RadDraftRow r = draft_tmpl_[(size_t)i];
+                const uint64_t pos = (serial_base_[(size_t)i] << 7) | (uint64_t)round;
+                r.pos       = pos;
+                r.stamp_pos = (uint32_t)pos;
+                r.cache_row = r.temp > 0.0f
+                    ? (int32_t)ranks_[0]->sampler.qcache_row(serial_row_[(size_t)i].card, round)
+                    : -1;
+                draft_rows_[(size_t)i] = r;
+            }
+        }
+        const int slot = (step & 1) * (cfg_.n_spec + 1) + (rd == 0 ? 0 : rd - 1);
         for (auto& rk : ranks_) {
-            int s = rk->sampler.build_greedy(drafter_.proposal ? 0 : drafted);
+            int s = qpass ? rk->sampler.build_draft(draft_rows_.data(), drafted, slot)
+                          : rk->sampler.build_greedy(drafter_.proposal ? 0 : drafted);
             if (s < 0) {
-                RAD_ERR("drafter '%s': build_greedy: %s", drafter_.name, rad_strerror(s));
+                RAD_ERR("drafter '%s': %s: %s", drafter_.name,
+                        qpass ? "build_draft" : "build_greedy", rad_strerror(s));
                 return s;
             }
         }
@@ -255,6 +306,15 @@ int Engine::finish_serial_drafter(const StepOut& so) {
         if (!r0.sampler.allows_speculation(serial_row_[(size_t)i].seq)) continue;
         sched_.set_draft(serial_row_[(size_t)i].seq,
                          &draft_out_[(size_t)i * (size_t)rounds], done);
+        /* MAINLOBE: what the head proposed, for the verify's q rows (Sampler::build_step). */
+        if (sampled_drafts_ && (size_t)i < serial_base_.size())
+            for (auto& rk : ranks_)
+                rk->sampler.note_head_draft(serial_row_[(size_t)i].seq,
+                                            &draft_out_[(size_t)i * (size_t)rounds], done,
+                                            serial_row_[(size_t)i].card,
+                                            (uint32_t)serial_row_[(size_t)i].seq,
+                                            serial_base_[(size_t)i],
+                                            serial_sampled_[(size_t)i] != 0);
     }
     return RAD_OK;
 }

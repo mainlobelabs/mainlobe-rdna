@@ -108,6 +108,14 @@ struct MtpHcBlock {
         /* Vocab-parallel pairs, declared only when the head is sharded: (int32 id, f32 value)
          * pairs stored as f32, this rank's top-R and the all-gathered world * R. */
         rad_buf dpair = 0, dgath = 0;
+        /* MAINLOBE sampled drafts (RadBuildCtx::draft_support), all zero otherwise: a second,
+         * wider coarse top-`sr` a rank, rescored exactly into `spair` ([max_logit_rows, sr, 2] f32
+         * pairs) and, sharded, all-gathered into `sgath` ([max_logit_rows, world * sr, 2]). The
+         * greedy chain above is left as it is, so a greedy row's proposal does not move. The
+         * plane the core samples from (sgath, or spair at one rank) is PERSIST
+         * (rad_drafter_candidates). */
+        rad_buf sidx = 0, sval = 0, spair = 0, sgath = 0;
+        int64_t sr = 0;
         AttnGatedFP8::Wire attn{};
         MoeFP8::Wire       mlp{};
         QsaIndexer::Wire   qsa{};
@@ -158,6 +166,11 @@ struct MtpHcBlock {
     rad_op op_dsel = 0, op_dback = 0;
     rad_op op_logits = 0, op_dquant = 0, op_dlogits = 0, op_dtopk = 0, op_drerank = 0;
     rad_op op_dgather = 0, op_dmerge = 0;
+    /* MAINLOBE: the wide chain for sampled drafts (Wire::sidx..sgath). */
+    rad_op op_stopk = 0, op_srerank = 0, op_sgather = 0;
+    /* The plane rad_drafter_candidates names, and its width; 0 when the chain is not declared. */
+    rad_buf cand_plane() const { return op_srerank ? (op_sgather ? w.sgath : w.spair) : 0; }
+    int64_t cand_width() const { return op_srerank ? (op_sgather ? g.world * w.sr : w.sr) : 0; }
 
     /* rad_arch.h's vocab-head rule, asked through the block by whoever sizes `dlog` and the pair
      * planes. */
@@ -422,6 +435,48 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
             if (!op_dgather || !op_dmerge) return RAD_E_INVAL;
         }
         if (!op_dquant || !op_dlogits || !op_dtopk) return RAD_E_INVAL;
+
+        /* ---- MAINLOBE sampled drafts: the same coarse plane, a wider top-sr, rescored exactly
+         * against w_lm with its pair plane, gathered as the greedy chain's pairs are. Only where
+         * the greedy chain reranks (every candidate is one this rank can score). */
+        if (w.sr > 0 && w.sidx && w.sval && w.spair && rerank && (!dh_shard || w.sgath)) {
+            op_stopk = dh_shard
+                ? rw(b, RAD_OP(b, "row_topk",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("N", hrows),
+                                   RAD_INT("R", w.sr), RAD_INT("vocab_off", g.vocab_off),
+                                   RAD_STR("dtype", g.dtype)),
+                        RAD_NOWEIGHTS),
+                     {w.dlog}, {w.sidx, w.sval})
+                : rw(b, RAD_OP(b, "row_topk",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("N", hrows),
+                                   RAD_INT("R", w.sr), RAD_STR("dtype", g.dtype)),
+                        RAD_NOWEIGHTS),
+                     {w.dlog}, {w.sidx, w.sval});
+            op_srerank = RAD_OP(b, "logit_rerank",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                        RAD_INT("R", w.sr), RAD_INT("n_vocab", g.n_vocab),
+                                        RAD_INT("n_embd", g.n_embd),
+                                        RAD_INT("vocab_off", g.vocab_off),
+                                        RAD_STR("dtype", g.dtype)),
+                             RAD_WEIGHTS(w_lm));
+            if (!op_stopk || !op_srerank) return RAD_E_INVAL;
+            {
+                rad_buf rd[2] = { w.hout, w.sidx };
+                rad_buf wr[3] = { w.sidx, w.sval, w.spair };
+                rad_op_reads (b, op_srerank, rd, 2);
+                rad_op_writes(b, op_srerank, wr, 3);
+            }
+            if (dh_shard) {
+                op_sgather = rw(b, RAD_OP(b, "all_gather",
+                                   RAD_PARAMS(RAD_INT("world_size", g.world),
+                                              RAD_INT("numel", g.max_logit_rows * w.sr * 2),
+                                              RAD_STR("dtype", "f32"),
+                                              RAD_INT("row", w.sr * 2)),
+                                   RAD_NOWEIGHTS),
+                               {w.spair}, {w.sgath});
+                if (!op_sgather) return RAD_E_INVAL;
+            }
+        }
     }
     /* Keep the carry `hin` live through the head's last op: it is written before the mixer and
      * lm_head run, and the planner could otherwise give its bytes to them (silently lowering
@@ -429,6 +484,8 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     {
         rad_op last = op_logits;
         if (q2) last = op_dmerge ? op_dmerge : op_drerank ? op_drerank : op_dtopk;
+        if (op_sgather) last = op_sgather;
+        else if (op_srerank) last = op_srerank;
         if (rad_op_reads(b, last, &w.hin, 1) < 0) return RAD_E_INVAL;
     }
     return RAD_OK;
@@ -517,12 +574,26 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
                             brows(w.didx, L), brows(w.dval, L), brows(w.dpair, L));
             RAD_ISSUE(c, op_dgather, brows(w.dpair, L), brows(w.dgath, L));
             RAD_ISSUE_N(c, op_dmerge, L, brows(w.dgath, L), brows(w.didx, L), brows(w.dval, L));
+            /* MAINLOBE: the wide candidates the core's draft_sample reads behind this pass. */
+            if (op_srerank) {
+                RAD_ISSUE_N(c, op_stopk, L, brows(w.dlog, L), brows(w.sidx, L), brows(w.sval, L),
+                            RAD_NONE);
+                RAD_ISSUE_N(c, op_srerank, L, brows(w.hout, L), RAD_W(w_lm), brows(w.sidx, L),
+                            brows(w.sidx, L), brows(w.sval, L), brows(w.spair, L));
+                RAD_ISSUE(c, op_sgather, brows(w.spair, L), brows(w.sgath, L));
+            }
         } else {
             RAD_ISSUE_N(c, op_dtopk, L, brows(w.dlog, L), brows(w.didx, L), brows(w.dval, L),
                         RAD_NONE);   /* the `pairs` slot, absent: operands are positional */
             if (op_drerank)
                 RAD_ISSUE_N(c, op_drerank, L, brows(w.hout, L), RAD_W(w_lm), brows(w.didx, L),
                             brows(w.didx, L), brows(w.dval, L), RAD_NONE);
+            if (op_srerank) {
+                RAD_ISSUE_N(c, op_stopk, L, brows(w.dlog, L), brows(w.sidx, L), brows(w.sval, L),
+                            RAD_NONE);
+                RAD_ISSUE_N(c, op_srerank, L, brows(w.hout, L), RAD_W(w_lm), brows(w.sidx, L),
+                            brows(w.sidx, L), brows(w.sval, L), brows(w.spair, L));
+            }
         }
     } else {
         RAD_ISSUE_N(c, op_logits, L, brows(w.hout, L), RAD_W(w_lm), brows(w.logits, L));

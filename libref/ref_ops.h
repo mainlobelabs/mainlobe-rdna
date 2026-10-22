@@ -286,6 +286,9 @@ int ref_sample_minp        (const RadArgs*, RadStream);
 int ref_sample_typical     (const RadArgs*, RadStream);
 int ref_sample_xtc         (const RadArgs*, RadStream);
 int ref_sample_merge_topk  (const RadArgs*, RadStream);
+/* MAINLOBE sampled drafts (ref_spec.cpp). */
+int ref_draft_sample       (const RadArgs*, RadStream);
+int ref_sample_pick_spec   (const RadArgs*, RadStream);
 int ref_sample_mask        (const RadArgs*, RadStream);
 int ref_sample_pick        (const RadArgs*, RadStream);
 int ref_sample_argmax      (const RadArgs*, RadStream);
@@ -509,6 +512,8 @@ REF_SHAPE_FN(ref_sample_minp);
 REF_SHAPE_FN(ref_sample_typical);
 REF_SHAPE_FN(ref_sample_xtc);
 REF_SHAPE_FN(ref_sample_merge_topk);
+REF_SHAPE_FN(ref_draft_sample);
+REF_SHAPE_FN(ref_sample_pick_spec);
 REF_SHAPE_FN(ref_sample_mask);
 REF_SHAPE_FN(ref_sample_pick);
 REF_SHAPE_FN(ref_sample_argmax);

@@ -114,6 +114,9 @@ struct RadBuilder {
     std::string    drafter_name;
     bool           drafter_shared = false;
     int            drafter_pos = -1;
+    /* rad_drafter_candidates (MAINLOBE sampled drafts). */
+    rad_buf        drafter_cand = 0;
+    int64_t        drafter_cand_width = 0;
 
     /* The buffers named to rad_buf_concurrent: the ones a second lane touches. */
     std::vector<rad_buf> concurrent;
@@ -337,6 +340,12 @@ extern "C" int rad_drafter_shared_kv(RadBuilder* b, int pos_offset) {
         return RAD_E_STATE;
     b->drafter_shared = true;
     b->drafter_pos = pos_offset;
+    return RAD_OK;
+}
+extern "C" int rad_drafter_candidates(RadBuilder* b, rad_buf pairs, int64_t width) {
+    if (!b || b->drafter.kind != RAD_DRAFT_SERIAL || !pairs || width < 1) return RAD_E_STATE;
+    b->drafter_cand = pairs;
+    b->drafter_cand_width = width;
     return RAD_OK;
 }
 extern "C" int rad_declare_encoder(RadBuilder* b, const RadEncoderDecl* d) {
@@ -2329,6 +2338,54 @@ TEST(the_encodings_the_model_holds_choose_the_flash_next_kernels) {
     const qwen4exp_fp8::Model& p = qwen4exp_fp8::g_model[0];
     CHECK_EQ(p.moecfg.expert_w4, 0);
     CHECK(!p.layers[0].hc_mix.mix_e4m3);
+}
+
+/* MAINLOBE sampled drafts: with RadBuildCtx::draft_support the 2-bit head adds a wider coarse
+ * top-R a rank, rescored exactly with its pair plane and (sharded) gathered, and names that plane
+ * with rad_drafter_candidates; the greedy chain is declared exactly as without it. A support the
+ * head cannot serve (above 32 a rank) names nothing. */
+TEST(sampled_drafts_add_a_wide_rerank_and_name_the_candidates) {
+    RadModelMeta meta = qwen4exp_meta();
+    RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+    rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+    REQUIRE(rad_enc_valid(&u2));
+    auto count_r = [](const RadBuilder& b, const char* op, long long R) {
+        int n = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op != op) continue;
+            for (const RecParam& p : o.p) if (p.key == "R" && p.ival == R) ++n;
+        }
+        return n;
+    };
+    for (int world : { 1, 2 }) {
+        RadBuildCtx c = build_ctx(0, world);
+        c.max_tok = 2048; c.max_seqs = 8; c.max_spec = 3; c.max_ctx = 200000;
+        RadBuilder greedy, sampled, too_wide;
+        greedy.encs = sampled.encs = too_wide.encs = { { "draft_head", u2 } };
+        REQUIRE_EQ(qwen4exp_fp8::declare(&greedy, &meta, &c), RAD_OK);
+        c.draft_support = 32 * world;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&sampled, &meta, &c), RAD_OK);
+        c.draft_support = 33 * world;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&too_wide, &meta, &c), RAD_OK);
+        CHECK_EQ(greedy.drafter_cand, (rad_buf)0);
+        CHECK_EQ(too_wide.drafter_cand, (rad_buf)0);
+        /* the greedy chain is the same in all three */
+        CHECK_EQ(count_r(sampled, "row_topk", 8), count_r(greedy, "row_topk", 8));
+        CHECK_EQ(count_r(sampled, "logit_rerank", 8), count_r(greedy, "logit_rerank", 8));
+        const bool reranks = count_r(greedy, "logit_rerank", 8) > 0;
+        if (!reranks) {   /* a replicated head above one rank: no rerank, so no sampled drafts */
+            CHECK_EQ(sampled.drafter_cand, (rad_buf)0);
+            continue;
+        }
+        CHECK_EQ(count_r(sampled, "row_topk", 32), 1);
+        CHECK_EQ(count_r(sampled, "logit_rerank", 32), 1);
+        CHECK(sampled.drafter_cand != 0);
+        CHECK_EQ(sampled.drafter_cand_width, (int64_t)(32 * world));
+        int gathers = 0, gathers_g = 0;
+        for (const RecOp& o : sampled.ops) gathers += o.op == "all_gather";
+        for (const RecOp& o : greedy.ops) gathers_g += o.op == "all_gather";
+        CHECK_EQ(gathers, gathers_g + (world > 1 ? 1 : 0));
+    }
 }
 
 TEST(manifold_connections_preserve_saved_coefficients_and_use_a_separate_residual_destination) {

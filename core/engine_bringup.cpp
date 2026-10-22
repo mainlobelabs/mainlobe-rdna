@@ -886,6 +886,9 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.kv_quant = cfg_.kv_cache_dtype == "fp8_v4" ? RAD_KVQ_V4
                 : cfg_.kv_cache_dtype == "k6_v4"  ? RAD_KVQ_K6V4 : RAD_KVQ_NONE;
     bc.tp_wire_min_bytes = cfg_.tp_wire_min_kb * 1024;
+    /* MAINLOBE: a head asked for its exactly-scored candidates only under sampled drafts. */
+    bc.draft_support = cfg_.draft_sampling == DraftSampling::Sampled && cfg_.n_spec > 0
+                           ? cfg_.draft_support : 0;
     bc.scope      = "";
     bc.max_enc_patches = cfg_.mm_max_patches > 0 ? cfg_.mm_max_patches : 0;
     bc.max_audio_frames = cfg_.mm_audio_frames > 0 ? cfg_.mm_audio_frames : 0;
@@ -1182,6 +1185,25 @@ int Engine::declare() {
                        drafter_.name, drafter_.depth, drafter_.depth).c_str());
     } else if (cfg_.n_spec > 0) {
         RAD_INFO("speculation: prompt lookup only -- this container declares no draft head");
+    }
+    /* MAINLOBE sampled drafts: every rank's sampler must draw, or none does. */
+    sampled_drafts_ = false;
+    if (cfg_.draft_sampling == DraftSampling::Sampled) {
+        bool all = serial_drafting() && !ranks_.empty();
+        for (auto& rk : ranks_) all = all && rk->sampler.samples_drafts();
+        sampled_drafts_ = all;
+        if (all)
+            RAD_INFO("speculation: sampled drafts -- q over %lld rescored candidates a draft row, "
+                     "at most %lld kept (--draft-support %lld, margin %g); verify by min(1, p/q) "
+                     "and the residual. Greedy requests keep greedy drafts and exact match",
+                     (long long)p0.drafter_cand_width, (long long)ranks_[0]->sampler.draft_kq(),
+                     (long long)cfg_.draft_support, cfg_.draft_support_margin);
+        else
+            RAD_WARN("speculation: --draft-sampling sampled needs a serial head that exposes its "
+                     "rescored candidates and the draft_sample / sample_pick_spec kernels; %s. "
+                     "Drafting greedily", !serial_drafting() ? "there is no serial head"
+                     : !p0.drafter_cand ? "this head exposes none (see the plugin's notes)"
+                     : "a kernel did not resolve");
     }
     probe_arena_levels();
     return RAD_OK;

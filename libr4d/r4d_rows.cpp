@@ -2148,6 +2148,32 @@ static const RadOperandSpec oMergeTopk[] = {
     { "cand_idx", RAD_OPD_OUT, 0 },
     { "cand_val", RAD_OPD_OUT, 0 },
 };
+/* MAINLOBE sampled drafts (r4d_spec_sample_f32.hip): libref's schemas restated (ref_registry.cpp,
+ * docs/OPS.md). */
+static const RadParamSpec pDraftSample[] = {
+    { "M",  RAD_P_INT, RAD_REQUIRED },
+    { "n",  RAD_P_INT, RAD_REQUIRED },
+    { "kq", RAD_P_INT, RAD_REQUIRED },
+};
+static const RadOperandSpec oDraftSample[] = {
+    { "pairs",    RAD_OPD_IN,    0 },
+    { "rows",     RAD_OPD_IN,    0 },
+    { "proposal", RAD_OPD_INOUT, 0 },
+    { "cache",    RAD_OPD_INOUT, 0 },
+};
+static const RadParamSpec pPickSpec[] = {
+    { "M",      RAD_P_INT, RAD_REQUIRED },
+    { "n_cand", RAD_P_INT, RAD_REQUIRED },
+    { "kq",     RAD_P_INT, RAD_REQUIRED },
+};
+static const RadOperandSpec oPickSpec[] = {
+    { "cand_idx", RAD_OPD_IN,    0 },
+    { "cand_val", RAD_OPD_IN,    0 },
+    { "params",   RAD_OPD_IN,    0 },
+    { "spec",     RAD_OPD_IN,    0 },
+    { "cache",    RAD_OPD_IN,    0 },
+    { "token",    RAD_OPD_INOUT, 0 },
+};
 
 /* ------------------------------------------------------- pair_argmax, the joins, expert_scale
  *
@@ -2851,6 +2877,15 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("sample_merge_topk", pMCand, oMergeTopk,
            "the vocab-parallel merge: the k largest of the all-gathered per-rank candidate sets, "
            "in the same descending form the single-rank path produces."),
+    SCHEMA("draft_sample", pDraftSample, oDraftSample,
+           "a sampled draft (MAINLOBE): q over the row's n exactly-scored (id, logit) pairs with "
+           "the request's temperature, top_k (at most kq) and top_p, an inverse-CDF draw in "
+           "RAD_SAMPLE_KEY_DRAFT, the token into the proposal and (token, count, stamp, (id, q) "
+           "pairs) into the row's q-cache row. temp <= 0 leaves the row."),
+    SCHEMA("sample_pick_spec", pPickSpec, oPickSpec,
+           "speculative sampling's verify behind sample_pick (MAINLOBE): where the row's cache row "
+           "holds exactly its draft and stamp, accept d when u * q(d) < p(d), else draw from "
+           "normalise(max(p - q, 0)); every other row keeps sample_pick's token."),
     SCHEMA("attn_paged", pAttnPaged, oAttnPaged,
            "paged causal attention, varlen. The ranged parameter is q_len, not M: one query row "
            "at decode, up to 64/gqa at a speculative verify, thousands in a prefill chunk, and "
@@ -4781,6 +4816,11 @@ static const RadConstraint cGemmBias[]  = { C_GE("M", 1), C_DIV("K", 8), C_IN("d
 static const RadConstraint cGemmBiasF32[] = { C_GE("M", 1), C_IN("dtype", "f32") };
 static const RadConstraint cSampleVoc[] = { C_GE("n_vocab", 1) };
 static const RadConstraint cSampleCand[] = { C_GE("n_cand", 1), C_LE("n_cand", 4096) };
+/* draft_sample: n is world_size * R (R <= 32, row_topk's bound), kq the LDS cache width. */
+static const RadConstraint cDraftSample[] = { C_GE("n", 1), C_LE("n", 128), C_GE("kq", 1),
+                                              C_LE("kq", 64) };
+static const RadConstraint cPickSpec[] = { C_GE("n_cand", 1), C_LE("n_cand", 4096), C_GE("kq", 1),
+                                           C_LE("kq", 64) };
 static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1), C_LE("k", 64) };
 /* The activation width the column loop vectorises over; M is unbounded -- the kernel chunks rows. */
 static const RadConstraint cLogitsGemm[] = { C_DIV("n_embd", 8), C_IN("dtype", "bf16") };
@@ -5629,6 +5669,25 @@ static const RadKernelInfo kKernels[] = {
   ROW(cSampleCand), NOTUNE,
   /* No `opd_shape`: see r4d_shapes.cpp (word-typed pairs, no `world_size`); ref declines it too. */
   nullptr, nullptr, r4d_rad_sample_merge_topk },
+
+/* MAINLOBE sampled drafts. No `opd_shape`: word blobs (seeds, stamps, ids by bit pattern) that no
+ * fill domain draws sensibly, as libref declines them; tests/r4d_emu/test_spec.cpp holds the source
+ * to core/sample/spec_ref.cpp instead. */
+{ "draft_sample_f32", "draft_sample", "sample",
+  "a sampled draft and its q-cache row: one wave a row, ranks by count, lane 0 sequential",
+  "n <= 128 candidates (distinct ids) and kq <= 64; the proposal at its own row pitch",
+  "f32 (id bits, logit) pairs, word rows, i32 proposal, u32 cache",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDraftSample), NOTUNE,
+  nullptr, nullptr, r4d_rad_draft_sample },
+
+{ "sample_pick_spec_f32", "sample_pick_spec", "sample",
+  "speculative sampling's accept-or-residual over sample_pick's draw, one block a q-aware row",
+  "n_cand <= 4096, kq <= 64; rows without a valid cached q return at once",
+  "i32 candidate ids, f32 candidate logits, word params/spec/cache, i32 token in place",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cPickSpec), NOTUNE,
+  nullptr, nullptr, r4d_rad_sample_pick_spec },
 
 
 /* ---------------------------------------------------------------------------------- attention */

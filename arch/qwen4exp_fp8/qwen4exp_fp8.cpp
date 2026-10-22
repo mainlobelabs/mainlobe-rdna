@@ -170,6 +170,9 @@ struct Model {
     rad_buf     b_mtp_dq = 0, b_mtp_ds = 0, b_mtp_dsum = 0;
     rad_buf     b_mtp_dlog = 0, b_mtp_didx = 0, b_mtp_dval = 0;
     rad_buf     b_mtp_dpair = 0, b_mtp_dgath = 0;
+    /* MAINLOBE sampled drafts: the wide rerank chain (rad_block_mtp_hc.h, Wire::sidx). */
+    rad_buf     b_mtp_sidx = 0, b_mtp_sval = 0, b_mtp_spair = 0, b_mtp_sgath = 0;
+    int64_t     mtp_sr = 0;
 
     HcEnter   enter;
     HyperConn mixer;            /* the 97th connection: no write half */
@@ -1248,6 +1251,34 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * vocab-parallel all-gather a 16-byte row (rad_block_mtp_hc.h, kDraftTopR). */
             m.b_mtp_didx = decl_b(b, nm.f("mtp_didx"), RAD_I32, {g.max_logit_rows, kDraftTopR});
             m.b_mtp_dval = decl_b(b, nm.f("mtp_dval"), RAD_F32, {g.max_logit_rows, kDraftTopR});
+
+            /* MAINLOBE sampled drafts (--draft-sampling sampled): `draft_support` candidates a
+             * draft row over all ranks, `sr` a rank. Only where the greedy chain reranks (a
+             * sharded head, or one rank), and within row_topk's and logit_rerank's R <= 32. A
+             * support this head cannot meet is noted and the core drafts greedily. */
+            const int64_t sup = ctx->draft_support;
+            if (sup > 0) {
+                const bool shard = vocab_head_sharded(g);
+                const int64_t sr = sup / g.world;
+                if ((shard || g.world <= 1) && sup % g.world == 0 && sr >= kDraftTopR && sr <= 32) {
+                    m.mtp_sr = sr;
+                    m.b_mtp_sidx = decl_b(b, nm.f("mtp_sidx"), RAD_I32, {g.max_logit_rows, sr});
+                    m.b_mtp_sval = decl_b(b, nm.f("mtp_sval"), RAD_F32, {g.max_logit_rows, sr});
+                    m.b_mtp_spair = decl_b(b, nm.f("mtp_spair"), RAD_F32,
+                                           {g.max_logit_rows, sr, 2},
+                                           g.world <= 1 ? RAD_BUF_PERSIST : RAD_BUF_TRANSIENT);
+                    if (g.world > 1)
+                        m.b_mtp_sgath = decl_b(b, nm.f("mtp_sgath"), RAD_F32,
+                                               {g.max_logit_rows, (int64_t)g.world * sr, 2},
+                                               RAD_BUF_PERSIST);
+                } else {
+                    rad_note(b, "sampled drafts: a support of %lld candidates is %lld a rank at "
+                                "--tp %d; this head serves %lld..32 a rank on a vocabulary-sharded "
+                                "head. Drafting greedily.", (long long)sup,
+                             (long long)(sup / (g.world > 0 ? g.world : 1)), g.world,
+                             (long long)kDraftTopR);
+                }
+            }
         }
 
         MtpHcBlock::Wire tw{};
@@ -1257,6 +1288,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         tw.dq   = m.b_mtp_dq;   tw.ds = m.b_mtp_ds;    tw.dsum = m.b_mtp_dsum;
         tw.dlog = m.b_mtp_dlog; tw.didx = m.b_mtp_didx; tw.dval = m.b_mtp_dval;
         tw.dpair = m.b_mtp_dpair; tw.dgath = m.b_mtp_dgath;
+        tw.sidx = m.b_mtp_sidx; tw.sval = m.b_mtp_sval; tw.spair = m.b_mtp_spair;
+        tw.sgath = m.b_mtp_sgath; tw.sr = m.mtp_sr;
         /* The head reuses the trunk's working buffers, all dead by the time a draft round runs (a
          * second set would be 150 MiB). Only the wide stream and the carry are its own, since
          * they must survive the round that produced them. */
@@ -1351,6 +1384,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         dd.proposal_pitch = kDraftTopR;   /* the pick is column 0; see kDraftTopR */
         dd.mask_token     = -1;
         RAD_ARCH_TRY(rad_declare_drafter(b, &dd));
+        /* MAINLOBE: the exactly-scored candidates the core samples drafts from. */
+        if (m.mtp.cand_plane()) {
+            RAD_ARCH_TRY(rad_drafter_candidates(b, m.mtp.cand_plane(), m.mtp.cand_width()));
+            rad_note(b, "sampled drafts: q over %lld exactly-rescored candidates a draft row",
+                     (long long)m.mtp.cand_width());
+        }
         rad_note(b, "MTP head: one gated-attention layer with 512 routed experts over the wide "
                     "stream, %d serial draft round(s)", ctx->max_spec);
     } else if (nextn > 0) {

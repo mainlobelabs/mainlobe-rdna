@@ -2397,6 +2397,17 @@ resolutions of one op. The one exception is `sample_chain` (below).
 | `sample_argmax` | `M`(range) `n_vocab` | `logits`, `params` → `token` |
 | `sample_merge_topk` | `M`(range) `n_cand` | `gathered`, `params` → `cand_idx`, `cand_val` |
 | `sample_logprobs` | `M`(range) `n_vocab` `k` `vocab_off`/opt | `logits`, `params` → `stats` |
+| `draft_sample` | `M`(range) `n` `kq` | `pairs`, `rows`, `proposal`:inout, `cache`:inout |
+| `sample_pick_spec` | `M`(range) `n_cand` `kq` | `cand_idx`, `cand_val`, `params`, `spec`, `cache`, `token`:inout |
+
+`draft_sample` and `sample_pick_spec` are the opt-in sampled drafts (`--draft-sampling sampled`,
+MAINLOBE; `core/sample/spec_ref.h` states the rule). A serial draft head's round draws its proposal
+from q, built over the head's exactly-rescored candidate `pairs` with the request's temperature,
+top_k and top_p (`rows` is `[M]` `RadDraftRow`), and writes `(token, count, stamp, (id, q) x kq)`
+into a q-cache row. Behind `sample_pick`, `sample_pick_spec` replaces a verified position's token
+on rows whose cache row holds exactly their draft (`spec` is `[M]` `RadSpecRow`): the draft when
+`u * q(d) < p(d)`, else a draw from `normalise(max(p - q, 0))`. Rows without a valid q keep the
+pick's draw, which agreement verifies. Either way the emitted token is distributed as p.
 
 `sample_mask` is where a GBNF grammar lands: the state machine stays on the host, and what crosses
 is a token bitmask per sequence (~19 KB at a 151K vocab), cheap enough to upload every step. A set

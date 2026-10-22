@@ -109,6 +109,19 @@ struct SamplerConfig {
      * from this many of the most likely tokens, not the whole vocabulary. A request asking for a
      * larger top-k is refused at admission, not silently narrowed. */
     int64_t max_candidates = kSampleCandidates;
+
+    /* MAINLOBE sampled drafts (--draft-sampling sampled; core/sample/spec_ref.h). All zero, the
+     * default, is today's greedy drafting and agreement verify, and declares nothing.
+     *   draft_cand / draft_cand_n   the head's exactly-scored candidate pairs a draft row
+     *                               (rad_drafter_candidates), [rows, n, 2] f32
+     *   draft_prop / draft_pitch    the head's proposal buffer and its row pitch (column 0)
+     *   draft_kq                    the q-cache width, which is also q's top_k cap */
+    bool    draft_sampled = false;
+    rad_buf draft_cand    = 0;
+    int64_t draft_cand_n  = 0;
+    rad_buf draft_prop    = 0;
+    int64_t draft_pitch   = 1;
+    int64_t draft_kq      = 0;
 };
 
 /* ================================================================== the driver */
@@ -174,6 +187,34 @@ public:
      * RNG stream on tokens that may never be emitted and lower acceptance. */
     int build_greedy(int64_t n);
 
+    /* ---------------------------------------------------------- sampled drafts (MAINLOBE)
+     *
+     * Whether this sampler draws drafts (both ops resolved and the head exposes candidates). */
+    bool samples_drafts() const { return op_draft_ != RAD_NULL_HANDLE && op_pick_spec_ != RAD_NULL_HANDLE; }
+    int64_t draft_kq() const { return cfg_.draft_kq; }
+    /* Whether a request's drafts are drawn from q: temperature above 0 and not top-1. Greedy
+     * requests keep greedy drafts and exact match. */
+    static bool drafts_sampled(const SamplingParams& sp) { return !sp.greedy(); }
+    /* The q-cache row for a sequence's card slot and draft round (1-based). */
+    int64_t qcache_row(int card, int round) const {
+        return (int64_t)card * (int64_t)cfg_.max_spec + (int64_t)(round - 1);
+    }
+    /* Stage one draft pass's `n` rows (the pass's drafting rows, in order) for `draft_sample`,
+     * which run() then issues instead of a chain. `slot` picks pinned staging no pending upload
+     * reads: (step parity) * (max_spec + 1) + pass index, below draft_slots(). */
+    int build_draft(const RadDraftRow* rows, int64_t n, int slot);
+    int draft_slots() const { return 2 * (cfg_.max_spec + 1); }
+    /* Whether run() has a draft pass's rows to issue (the history pass has no logits rows). */
+    bool draft_pending() const { return mode_ == Mode::Draft && n_seq_ > 0; }
+    /* What the head proposed for a request in the step just collected, for the verify that
+     * follows: its tokens, card slot, stamp and whether they were drawn from q. build_step uses it
+     * once and forgets it. */
+    void note_head_draft(uint64_t req_id, const int32_t* toks, int n, int card, uint32_t stamp_id,
+                         uint64_t stamp_base, bool sampled);
+    /* Rows of the last build_step carrying a valid q (for metrics and tests). */
+    int64_t staged_spec_rows() const { return n_spec_rows_; }
+    const RadSpecRow* staged_spec() const { return spec_stage_; }
+
     /* Upload the staging and issue the chain. Rank thread, compute stream, no host sync.
      * `logits` is [n_seq, n_vocab_local]; `out_tokens` receives [n_seq] token ids. Under tensor
      * parallel the candidate merge (`sample_merge_topk`, or `row_topk_merge` fused with the
@@ -218,6 +259,14 @@ private:
          * newly committed tokens only. Read only when the request carries a thinking budget. */
         ReasoningCount                  think;
         size_t                          think_seen = 0;
+        /* MAINLOBE: the head's last proposal (note_head_draft), consumed by the next build_step. */
+        bool                            head_valid = false;
+        bool                            head_sampled = false;
+        int                             head_card = -1;
+        int                             head_n = 0;
+        uint32_t                        head_stamp_id = 0;
+        uint64_t                        head_stamp_base = 0;
+        std::vector<int32_t>            head_tok;
     };
 
     /* Mask staged row `row` to the reasoning block's close token, once the budget is spent
@@ -246,6 +295,8 @@ private:
     rad_op op_merge_     = RAD_NULL_HANDLE;   /* the candidate merge, under tensor parallel */
     rad_op op_logprobs_  = RAD_NULL_HANDLE;   /* summary of the raw distribution */
     rad_op op_lp_gather_ = RAD_NULL_HANDLE;   /* every rank's summary, under a split vocabulary */
+    rad_op op_draft_     = RAD_NULL_HANDLE;   /* MAINLOBE: draft_sample */
+    rad_op op_pick_spec_ = RAD_NULL_HANDLE;   /* MAINLOBE: sample_pick_spec */
 
     /* Device-side buffers, from the ordinary buffer plan. */
     rad_buf buf_params_  = RAD_NULL_HANDLE;
@@ -259,6 +310,9 @@ private:
     rad_buf buf_pairs_   = RAD_NULL_HANDLE;   /* this rank's candidates as (global id, logit) */
     rad_buf buf_lp_      = RAD_NULL_HANDLE;   /* sample_logprobs' stats, [rows, lp_width()] */
     rad_buf buf_lp_g_    = RAD_NULL_HANDLE;   /* and every rank's side by side */
+    rad_buf buf_draft_rows_ = RAD_NULL_HANDLE;  /* MAINLOBE: [max_seqs] RadDraftRow */
+    rad_buf buf_spec_    = RAD_NULL_HANDLE;   /* MAINLOBE: [rows] RadSpecRow */
+    rad_buf buf_qcache_  = RAD_NULL_HANDLE;   /* MAINLOBE: [max_seqs * max_spec, 4 + 2 kq] u32 */
 
     /* Pinned staging, allocated once at declare. */
     DeviceSampleParams* params_stage_ = nullptr;
@@ -273,6 +327,16 @@ private:
     DeviceSampleParams* greedy_stage_ = nullptr;
     bool                greedy_ready_ = false;
     const DeviceSampleParams* cur_stage_ = nullptr;   /* what the last build staged */
+    /* Which build run() issues: the chain (build_step), greedy rows (build_greedy) or a draft
+     * pass's draft_sample (build_draft, MAINLOBE). */
+    enum class Mode { Chain, Greedy, Draft };
+    Mode                mode_ = Mode::Chain;
+    /* MAINLOBE staging: draft rows by slot, [draft_slots()][max_seqs]; the verify's spec rows;
+     * the slot the last build_draft filled; rows with a valid q in the last build_step. */
+    RadDraftRow*        draft_stage_  = nullptr;
+    int                 draft_slot_   = 0;
+    RadSpecRow*         spec_stage_   = nullptr;
+    int64_t             n_spec_rows_  = 0;
     int32_t*            hist_stage_   = nullptr;
     uint8_t*            brk_stage_    = nullptr;
     uint32_t*           mask_stage_   = nullptr;

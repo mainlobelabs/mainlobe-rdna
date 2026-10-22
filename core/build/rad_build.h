@@ -125,6 +125,7 @@ public:
     int         declare_pooled(rad_buf b);
     int         declare_drafter(const RadDrafterDecl* d);
     int         drafter_shared_kv(int pos_offset);
+    int         drafter_candidates(rad_buf pairs, int64_t width);
     int         lora_root(const char* native, const char* spellings);
     int         lora_alias(const char* native, const char* from, const char* to, int64_t from_lo,
                            int64_t from_hi, int64_t to_lo);

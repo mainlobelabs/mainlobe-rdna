@@ -297,6 +297,54 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
         if (!op_lp_gather_) op_logprobs_ = RAD_NULL_HANDLE;
     }
 
+    /* ---------------------------------------------------------- sampled drafts (MAINLOBE)
+     * Declared only under --draft-sampling sampled, against a serial head that named its
+     * exactly-scored candidates (rad_drafter_candidates). The q cache is PERSIST: a draft pass
+     * writes it and the next step's verify reads it, with the trunk pass between. Two ops that
+     * fail to resolve leave the engine drafting greedily, with a line saying so. */
+    if (cfg_.draft_sampled && cfg_.draft_cand && cfg_.draft_prop && cfg_.draft_cand_n > 0 &&
+        cfg_.draft_kq > 0 && cfg_.max_spec > 0) {
+        const int64_t W = rad_qcache_words(cfg_.draft_kq);
+        buf_draft_rows_ = decl("sampler.draft_rows", RAD_U32, cfg_.max_seqs,
+                               (int64_t)(sizeof(RadDraftRow) / 4), RAD_BUF_PERSIST);
+        buf_spec_   = decl("sampler.spec", RAD_U32, rows, (int64_t)(sizeof(RadSpecRow) / 4),
+                           RAD_BUF_PERSIST);
+        buf_qcache_ = decl("sampler.qcache", RAD_U32, cfg_.max_seqs * (int64_t)cfg_.max_spec, W,
+                           RAD_BUF_PERSIST);
+        if (!buf_draft_rows_ || !buf_spec_ || !buf_qcache_) {
+            RAD_ERR("sampler: a sampled-draft buffer failed to declare");
+            return RAD_E_NOMEM;
+        }
+        {
+            RadParam p[3] = {
+                RadParam{ "M", RAD_P_RANGE, 1, cfg_.max_seqs, nullptr },
+                RadParam{ "n", RAD_P_INT, (long long)cfg_.draft_cand_n, 0, nullptr },
+                RadParam{ "kq", RAD_P_INT, (long long)cfg_.draft_kq, 0, nullptr },
+            };
+            op_draft_ = rad_decl_op(b, "draft_sample", p, 3, nullptr, 0);
+        }
+        {
+            RadParam p[3] = {
+                RadParam{ "M", RAD_P_RANGE, 1, rows, nullptr },
+                RadParam{ "n_cand", RAD_P_INT, (long long)ncand, 0, nullptr },
+                RadParam{ "kq", RAD_P_INT, (long long)cfg_.draft_kq, 0, nullptr },
+            };
+            op_pick_spec_ = rad_decl_op(b, "sample_pick_spec", p, 3, nullptr, 0);
+        }
+        /* The head's planes, read and written behind every draft pass. */
+        if (op_draft_) {
+            rad_buf rd[2] = { cfg_.draft_cand, buf_draft_rows_ };
+            rad_buf wr[2] = { cfg_.draft_prop, buf_qcache_ };
+            if (rad_op_reads(b, op_draft_, rd, 2) < 0 || rad_op_writes(b, op_draft_, wr, 2) < 0)
+                return RAD_E_INVAL;
+        }
+        if (!op_draft_ || !op_pick_spec_) {
+            RAD_WARN("sampler: --draft-sampling sampled, but %s did not resolve to a kernel; "
+                     "drafting greedily", !op_draft_ ? "draft_sample" : "sample_pick_spec");
+            op_draft_ = op_pick_spec_ = RAD_NULL_HANDLE;
+        }
+    }
+
     RAD_TRY(stage_alloc());
     declared_ = true;
 
@@ -336,6 +384,19 @@ int Sampler::stage_alloc() {
         }
     }
 
+    if (samples_drafts()) {
+        draft_stage_ = (RadDraftRow*)rad_dev_alloc(
+            (int64_t)draft_slots() * cfg_.max_seqs * (int64_t)sizeof(RadDraftRow),
+            RAD_MEM_HOST_PINNED);
+        spec_stage_ = (RadSpecRow*)rad_dev_alloc(rows * (int64_t)sizeof(RadSpecRow),
+                                                 RAD_MEM_HOST_PINNED);
+        if (!draft_stage_ || !spec_stage_) {
+            RAD_ERR("sampler: could not pin the sampled-draft staging");
+            stage_free();
+            return RAD_E_NOMEM;
+        }
+    }
+
     if (!params_stage_ || !greedy_stage_ || !late_stage_ || !hist_stage_ || !brk_stage_ ||
         !mask_stage_) {
         RAD_ERR("sampler: could not pin %s of staging",
@@ -357,6 +418,10 @@ void Sampler::stage_free() {
     if (lp_host_)      rad_dev_free(lp_host_,      RAD_MEM_HOST_PINNED);
     if (lp_ci_host_)   rad_dev_free(lp_ci_host_,   RAD_MEM_HOST_PINNED);
     if (lp_cv_host_)   rad_dev_free(lp_cv_host_,   RAD_MEM_HOST_PINNED);
+    if (draft_stage_)  rad_dev_free(draft_stage_,  RAD_MEM_HOST_PINNED);
+    if (spec_stage_)   rad_dev_free(spec_stage_,   RAD_MEM_HOST_PINNED);
+    draft_stage_  = nullptr;
+    spec_stage_   = nullptr;
     lp_host_      = nullptr;
     lp_ci_host_   = nullptr;
     lp_cv_host_   = nullptr;
@@ -582,6 +647,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs) {
     any_brk_ = false;
     any_late_ = false;
     cur_stage_ = params_stage_;
+    mode_ = Mode::Chain;
+    n_spec_rows_ = 0;
     lp_rows_.clear();
 
     /* DRY's host half for one row whose history `h[0, take)` is staged. Over the window the
@@ -651,6 +718,19 @@ int Sampler::build_step(const std::vector<Request*>& reqs) {
         if (walk) gr->push_state();
         bool dead = false;
 
+        /* MAINLOBE: whether this verify's drafts are the head's draws from q, as cached. Only a
+         * head proposal noted for this request (note_head_draft), drawn from q, of which the
+         * drafts are a prefix (the window may have cut it); anything else -- prompt lookup, a
+         * greedy request, a step without a head pass -- verifies by agreement. Used once. */
+        bool q_rows = false;
+        if (spec_stage_ && st && st->head_valid) {
+            q_rows = st->head_sampled && r->n_draft > 0 && r->n_draft <= st->head_n &&
+                     st->head_card >= 0 && st->head_card < cfg_.max_seqs;
+            for (int k = 0; q_rows && k < r->n_draft; ++k)
+                q_rows = r->draft[k] == st->head_tok[(size_t)k];
+            st->head_valid = false;
+        }
+
         /* The reasoning budget is walked over the window like the grammar: position k is
          * judged by the committed reply plus drafts 0..k-1. */
         const bool budget = st && sp.thinking_budget >= 0 && sp.reasoning.known();
@@ -672,6 +752,16 @@ int Sampler::build_step(const std::vector<Request*>& reqs) {
 
             DeviceSampleParams& p = params_stage_[row];
             std::memset(&p, 0, sizeof p);
+            if (spec_stage_) {
+                RadSpecRow& sr = spec_stage_[row];
+                sr = RadSpecRow{ k < r->n_draft ? r->draft[k] : -1, -1, 0, 0 };
+                if (q_rows && k < r->n_draft) {
+                    sr.cache_row = (int32_t)qcache_row(st->head_card, k + 1);
+                    sr.stamp_id  = st->head_stamp_id;
+                    sr.stamp_pos = (uint32_t)((st->head_stamp_base << 7) | (uint64_t)(k + 1));
+                    ++n_spec_rows_;
+                }
+            }
 
             p.seed = sp.seed;
             /* Output position: draft position k is token n_out + k, so its draw is the same with
@@ -882,6 +972,7 @@ int Sampler::build_greedy(int64_t n) {
     any_brk_ = false;
     any_late_ = false;
     cur_stage_ = greedy_stage_;
+    mode_ = Mode::Greedy;
     if (greedy_ready_) return RAD_OK;
     for (int64_t i = 0; i < cap; ++i) {
         DeviceSampleParams& p = greedy_stage_[i];
@@ -896,12 +987,63 @@ int Sampler::build_greedy(int64_t n) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ sampled drafts (MAINLOBE) */
+int Sampler::build_draft(const RadDraftRow* rows, int64_t n, int slot) {
+    if (!declared_ || !samples_drafts() || !draft_stage_) return RAD_E_STATE;
+    if (n < 0 || n > cfg_.max_seqs || slot < 0 || slot >= draft_slots() || (n > 0 && !rows))
+        return RAD_E_INVAL;
+    RadDraftRow* dst = draft_stage_ + (int64_t)slot * cfg_.max_seqs;
+    if (n > 0) std::memcpy(dst, rows, (size_t)n * sizeof(RadDraftRow));
+    n_seq_ = n;
+    any_brk_ = false;
+    any_late_ = false;
+    lp_rows_.clear();
+    cur_stage_ = greedy_stage_;   /* nothing reads it in this mode; never a stale build_step */
+    draft_slot_ = slot;
+    mode_ = Mode::Draft;
+    return RAD_OK;
+}
+
+void Sampler::note_head_draft(uint64_t req_id, const int32_t* toks, int n, int card,
+                              uint32_t stamp_id, uint64_t stamp_base, bool sampled) {
+    auto it = seqs_.find(req_id);
+    if (it == seqs_.end() || !toks || n <= 0) return;
+    SeqState& s = it->second;
+    s.head_valid      = true;
+    s.head_sampled    = sampled && samples_drafts();
+    s.head_card       = card;
+    s.head_n          = n;
+    s.head_stamp_id   = stamp_id;
+    s.head_stamp_base = stamp_base;
+    s.head_tok.assign(toks, toks + n);
+}
+
 int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     if (!declared_) return RAD_E_STATE;
     if (!c || !logits || !out_tokens) return RAD_E_INVAL;
     if (n_seq_ == 0) return RAD_OK;
 
     const RadStream s = rad_stream(c);
+
+    /* MAINLOBE: a draft pass's draw from q over the head's candidates, written over its greedy
+     * proposal and cached for the verify. The head's proposal is read at column 0 of its pitch. */
+    if (mode_ == Mode::Draft) {
+        if (!op_draft_) return RAD_OK;
+        RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_draft_rows_),
+                                 draft_stage_ + (int64_t)draft_slot_ * cfg_.max_seqs,
+                                 n_seq_ * (int64_t)sizeof(RadDraftRow), s));
+        RadOperand prop{};
+        prop.kind = RAD_OPK_BUF;
+        prop.handle = cfg_.draft_prop;
+        prop.rows = n_seq_;
+        prop.cols = 1;
+        RadOperand cache{};
+        cache.kind = RAD_OPK_BUF;
+        cache.handle = buf_qcache_;
+        const RadOperand ops[4] = { opd_rows(cfg_.draft_cand, n_seq_),
+                                    opd_rows(buf_draft_rows_, n_seq_), prop, cache };
+        return rad_issue(c, op_draft_, ops, 4, n_seq_);
+    }
 
     bool any_mask = false, any_greedy = false, any_chain = false;
     bool any_penalty = false, any_dry = false, any_xtc = false;
@@ -1022,6 +1164,18 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
         RAD_TRY(issue(op_temp_late_, { o_cv, opd_rows(buf_params_late_, n_seq_) }));
 
     RAD_TRY(issue(op_pick_, { o_ci, o_cv, o_params, o_tok }));
+
+    /* MAINLOBE: the q-aware verify behind the pick, on the rows whose drafts were drawn from a
+     * cached q; every other row keeps the pick's token. Only a build_step build stages them. */
+    if (n_spec_rows_ > 0 && op_pick_spec_ && cur_stage_ == params_stage_) {
+        RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_spec_), spec_stage_,
+                                 n_seq_ * (int64_t)sizeof(RadSpecRow), s));
+        RadOperand cache{};
+        cache.kind = RAD_OPK_BUF;
+        cache.handle = buf_qcache_;
+        RAD_TRY(issue(op_pick_spec_, { o_ci, o_cv, o_params, opd_rows(buf_spec_, n_seq_), cache,
+                                       o_tok }));
+    }
 
     /* Copy the logprobs rows to the host behind the pick, on rank 0 only (collect_step asks
      * it): the summary and the candidate planes, which logprobs_for reads when the summary lacks

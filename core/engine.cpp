@@ -144,6 +144,20 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
     sc.max_spec      = cfg_.n_spec;
     sc.rank          = rank;
     sc.world_size    = cfg_.tp;
+    /* MAINLOBE sampled drafts: the head declared before the sampler, so its candidate plane
+     * (rad_drafter_candidates) is in the program by now. Without one, nothing is declared. */
+    if (cfg_.draft_sampling == DraftSampling::Sampled && cfg_.n_spec > 0) {
+        const Program& pg = static_cast<Builder*>(b)->program();
+        if (pg.drafter.kind == RAD_DRAFT_SERIAL && pg.drafter_cand && pg.drafter.proposal) {
+            sc.draft_sampled = true;
+            sc.draft_cand    = pg.drafter_cand;
+            sc.draft_cand_n  = pg.drafter_cand_width;
+            sc.draft_prop    = pg.drafter.proposal;
+            sc.draft_pitch   = pg.drafter.proposal_pitch > 0 ? pg.drafter.proposal_pitch : 1;
+            sc.draft_kq      = std::max<int64_t>(
+                1, (int64_t)((double)pg.drafter_cand_width / cfg_.draft_support_margin));
+        }
+    }
     RAD_TRY(smp.declare(b, sc));
 
     /* Where the chain writes the sampled ids. The engine declares it because rad-kbench drives the
@@ -289,7 +303,8 @@ void Engine::rank_loop(int index) {
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
                 step_status_.store(s, std::memory_order_release);
-            } else if (b->n_out > 0 && what != kIssueModel) {
+            } else if ((b->n_out > 0 || (b->draft_pass != 0 && r.sampler.draft_pending())) &&
+                       what != kIssueModel) {
                 /* Wait for the scheduler's sampler staging, which runs while the device executes
                  * the forward pass enqueued above, so the wait is hidden behind device work. */
                 int bst = RAD_OK;

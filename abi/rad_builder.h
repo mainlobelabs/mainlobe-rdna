@@ -173,6 +173,14 @@ typedef struct RadBuildCtx {
      *
      * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
     int      kv_quant;
+
+    /* MAINLOBE: under --draft-sampling sampled, how many exactly-scored candidates a serial draft
+     * head should expose per draft row, over all ranks (--draft-support): the head then rescores
+     * this many and names them with rad_drafter_candidates. 0 (the default, and greedy drafting)
+     * asks for nothing. A head that cannot meet it exposes nothing and the core drafts greedily.
+     *
+     * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
+    int64_t  draft_support;
 } RadBuildCtx;
 
 /* ================================================================== weights */
@@ -601,6 +609,17 @@ int rad_declare_drafter(RadBuilder* b, const RadDrafterDecl* d);
  * moves nothing else (the context ends at the committed position either way), and which one a
  * checkpoint was trained with is the plugin's to know. */
 int rad_drafter_shared_kv(RadBuilder* b, int pos_offset);
+
+/* MAINLOBE sampled drafts (--draft-sampling sampled; RadBuildCtx::draft_support). A serial head
+ * names the plane of its exactly-scored candidates for a draft row, `pairs`, laid out
+ * [max_logit_rows, width, 2] f32 -- an int32 id by bit pattern, then its logit -- with the
+ * drafting rows first, as the pass's proposal rows are. The core's `draft_sample` reads it behind
+ * every draft pass, builds q there with the request's temperature, top_k and top_p, replaces the
+ * row's proposal (column 0) with a draw from q and caches q for the verify. The plane must hold
+ * every candidate rank-merged (after the all-gather at more than one rank) and stay readable until
+ * the pass's last op has run; declare it RAD_BUF_PERSIST. Called once, after rad_declare_drafter.
+ * Additive export; RAD_ABI_VERSION does not move. Without it the core drafts greedily. */
+int rad_drafter_candidates(RadBuilder* b, rad_buf pairs, int64_t width);
 
 /* ================================================================== the encoder */
 /* A media encoder the plugin runs on an encoder pass (RadBatch::enc). The core drives the pass and

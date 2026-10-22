@@ -718,6 +718,9 @@ int r4d_rad_sample_typical   (const RadArgs*, RadStream);
 int r4d_rad_sample_xtc       (const RadArgs*, RadStream);
 int r4d_rad_sample_pick      (const RadArgs*, RadStream);
 int r4d_rad_sample_merge_topk(const RadArgs*, RadStream);
+/* MAINLOBE sampled drafts (r4d_spec_sample_f32.hip). */
+int r4d_rad_draft_sample     (const RadArgs*, RadStream);
+int r4d_rad_sample_pick_spec (const RadArgs*, RadStream);
 
 /* -- operand descriptions (r4d_shapes.cpp, pure host) --
  *

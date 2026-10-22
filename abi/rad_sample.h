@@ -111,6 +111,8 @@ static_assert(offsetof(RadSampleParams, dry_rep_limit) + sizeof(int32_t) == size
 #define RAD_SAMPLE_KEY_XTC    0x58544311ull
 #define RAD_SAMPLE_KEY_ACCEPT 0x41435054ull
 #define RAD_SAMPLE_KEY_RESID  0x52534944ull
+/* MAINLOBE: a sampled draft's own draw (`draft_sample`). */
+#define RAD_SAMPLE_KEY_DRAFT  0x44524654ull
 
 static inline uint64_t rad_sample_splitmix64(uint64_t z) {
     z += 0x9E3779B97F4A7C15ull;
@@ -122,6 +124,54 @@ static inline float rad_sample_uniform01(uint64_t seed, uint64_t pos) {
     const uint64_t z = rad_sample_splitmix64(seed * 0x9E3779B97F4A7C15ull + pos);
     return (float)(uint32_t)(z >> 40) * (1.0f / 16777216.0f);
 }
+
+/* ============================== SAMPLED DRAFTS (MAINLOBE) ==============================
+ *
+ * Opt-in (--draft-sampling sampled). A serial draft head's round samples its proposal from q, a
+ * distribution built over the head's exactly-rescored candidates with the request's own
+ * temperature, top_k and top_p (`draft_sample`), and keeps (ids, q) in a per-sequence cache. The
+ * verify step then accepts draft d with probability min(1, p(d) / q(d)) and, on a rejection,
+ * draws from normalise(max(p - q, 0)) (`sample_pick_spec`): speculative sampling (Leviathan et
+ * al. 2023; Chen et al. 2023), whose output is distributed exactly as p.
+ *
+ * Every row below is a wire format between the core and the kernel plugins, like
+ * RadSampleParams, and is addressed as 32-bit words. */
+
+/* One drafting row of a draft pass, as `draft_sample` reads it. temp <= 0 leaves the row's
+ * proposal as the head wrote it (the greedy draft) and writes no cache row. */
+typedef struct RadDraftRow {
+    uint64_t seed;        /* the request's seed */
+    uint64_t pos;         /* the draw's coordinate in the RAD_SAMPLE_KEY_DRAFT stream */
+    float    temp;
+    float    top_p;
+    int32_t  top_k;       /* q keeps at most this many; <= 0 means the cache width */
+    int32_t  cache_row;   /* the q-cache row to write, -1 for none */
+    uint32_t stamp_id;    /* written into the cache row, checked by the verify */
+    uint32_t stamp_pos;
+    int32_t  pad[2];
+} RadDraftRow;
+
+/* One sampled position of a verify step, as `sample_pick_spec` reads it, beside its
+ * RadSampleParams row. A row whose `cache_row` is negative, or whose cache row does not carry
+ * exactly this draft and stamp, is left as `sample_pick` drew it: agreement with the target's own
+ * draw, exact for a draft of any origin (core/sample/accept.h). */
+typedef struct RadSpecRow {
+    int32_t  draft;       /* the draft token this position verifies; -1 at the bonus position */
+    int32_t  cache_row;   /* the q-cache row holding that draft's q, or -1 */
+    uint32_t stamp_id;
+    uint32_t stamp_pos;
+} RadSpecRow;
+
+/* A q-cache row: RAD_QCACHE_HDR header words, then `kq` (int32 id, f32 q) pairs, 32-bit words
+ * throughout. Header: the sampled token, the number of pairs with q > 0, the two stamp words.
+ * Pairs past the count carry id -1 and q 0. */
+#define RAD_QCACHE_HDR 4
+static inline int64_t rad_qcache_words(int64_t kq) { return RAD_QCACHE_HDR + 2 * kq; }
+
+#ifdef __cplusplus
+static_assert(sizeof(RadDraftRow) == 48, "RadDraftRow is 48 bytes on the wire");
+static_assert(sizeof(RadSpecRow) == 16, "RadSpecRow is 16 bytes on the wire");
+#endif
 
 #ifdef __cplusplus
 }   /* extern "C" */
