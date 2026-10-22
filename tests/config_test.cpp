@@ -435,6 +435,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefill-span", { "2" } },
         { "--checkpoint-slots", { "4" } }, { "--checkpoint-policy", { "tip-only" } },
         { "--num-speculative-tokens", { "2" } }, { "--draft-window", { "fixed" } },
+        { "--draft-sampling", { "sampled" } }, { "--draft-support", { "48" } },
+        { "--draft-support-margin", { "3" } },
         { "--host", { "127.0.0.1" } }, { "--port", { "8001" } }, { "--api-key", { "k" } },
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
         { "--generation-config", { "/g.json" } }, { "--override-chat-template", { "/t.jinja" } },
@@ -683,6 +685,30 @@ TEST(the_embedding_is_ram_or_vram_and_the_ngram_table_takes_four) {
         CHECK_EQ(parse({ "--ngram-placement", bad }, &c), RAD_E_INVAL);
     }
     CHECK_EQ(parse({ "--ngram-placement" }, &c), RAD_E_INVAL);
+}
+
+/* MAINLOBE: --draft-sampling defaults to greedy (1.10.0's drafting); sampled is opt-in. The
+ * support and margin are bounded, and a margin below 1 (q wider than the support) is refused. */
+TEST(draft_sampling_is_greedy_unless_asked) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK(d.draft_sampling == DraftSampling::Greedy);
+    CHECK_EQ(d.draft_support, (int64_t)64);
+    CHECK_EQ(d.draft_support_margin, 4.0);
+    Config c;
+    CHECK_EQ(parse({ "--draft-sampling", "sampled", "--draft-support", "32",
+                     "--draft-support-margin", "2.5" }, &c), RAD_OK);
+    CHECK(c.draft_sampling == DraftSampling::Sampled);
+    CHECK_EQ(c.draft_support, (int64_t)32);
+    CHECK_EQ(c.draft_support_margin, 2.5);
+    CHECK_EQ(parse({ "--draft-sampling", "greedy" }, &c), RAD_OK);
+    CHECK(c.draft_sampling == DraftSampling::Greedy);
+    for (const char* bad : { "Sampled", "on", "1", "" })
+        CHECK_EQ(parse({ "--draft-sampling", bad }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--draft-support", "0" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--draft-support-margin", "0.5" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--draft-support-margin", "x" }, &c), RAD_E_INVAL);
+    CHECK_EQ(std::string(draft_sampling_name(DraftSampling::Sampled)), std::string("sampled"));
 }
 
 /* --draft-window takes exactly two names; the default is kDraftWindowDefault, which the help text

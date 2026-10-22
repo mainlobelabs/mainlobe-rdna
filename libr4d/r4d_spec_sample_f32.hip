@@ -272,10 +272,10 @@ __global__ __launch_bounds__(256) void pick_spec_kernel(PickArgs A) {
         const int id = oi[i];
         if (id < 0) continue;
         const float pi = expf(ov[i] - mx) * inv;
-        if (id == s.draft) s_pd = pi;               /* ids are distinct: one writer */
-        const float r = pi - qof(id);
+        if (id == s.draft) { s_pd = pi; continue; }   /* ids are distinct: one writer */
+        const float r = pi - qof(id);                 /* the draft's residual is 0: skipped */
         if (r > 0.0f) z += r;
-        if (id != s.draft) zp += pi;
+        zp += pi;
     }
     z = block_sum(z, red);       /* its barriers also publish s_pd */
     zp = block_sum(zp, red);
@@ -295,7 +295,7 @@ __global__ __launch_bounds__(256) void pick_spec_kernel(PickArgs A) {
         int last = -1;
         for (int i = 0; i < A.n_cand; ++i) {
             const int id = oi[i];
-            if (id < 0) continue;
+            if (id < 0 || id == s.draft) continue;
             const float r = expf(ov[i] - mx) * inv - qof(id);
             if (!(r > 0.0f)) continue;
             last = id;

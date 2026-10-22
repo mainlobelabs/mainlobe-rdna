@@ -206,7 +206,7 @@ int ref_sample_pick_spec(const RadArgs* a, RadStream) {
             const float ur = rad_sample_uniform01(p.seed ^ RAD_SAMPLE_KEY_RESID, p.pos);
             float z = 0.0f;
             for (int64_t i = 0; i < n_cand; ++i) {
-                if (idx(i) < 0) continue;
+                if (idx(i) < 0 || idx(i) == s.draft) continue;   /* its residual is 0 */
                 const float r = pof(i) - qof(idx(i));
                 if (r > 0.0f) z += r;
             }
@@ -216,7 +216,7 @@ int ref_sample_pick_spec(const RadArgs* a, RadStream) {
                 float cum = 0.0f;
                 int64_t last = -1;
                 for (int64_t i = 0; i < n_cand; ++i) {
-                    if (idx(i) < 0) continue;
+                    if (idx(i) < 0 || idx(i) == s.draft) continue;
                     const float r = pof(i) - qof(idx(i));
                     if (!(r > 0.0f)) continue;
                     last = idx(i);

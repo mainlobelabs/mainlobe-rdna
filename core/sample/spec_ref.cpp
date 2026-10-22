@@ -128,9 +128,11 @@ int32_t spec_verify(const int32_t* ci, const float* cv, int64_t n_cand, int32_t 
 
     /* The residual. A rejection implies pd <= u_acc * qd <= qd, so r(draft) is 0 and the draw
      * never returns the draft, which is what lets agreement (accept.h, ADV_ACCEPT) stop there. */
+    /* The draft itself is skipped outright: its residual is 0 by the inequality above, and
+     * skipping it makes that independent of how the two sides round. */
     float z = 0.0f;
     for (int64_t i = 0; i < n_cand; ++i) {
-        if (ci[i] < 0) continue;
+        if (ci[i] < 0 || ci[i] == draft) continue;
         const float r = pof(i) - qof(ci[i]);
         if (r > 0.0f) z += r;
     }
@@ -139,7 +141,7 @@ int32_t spec_verify(const int32_t* ci, const float* cv, int64_t n_cand, int32_t 
         float cum = 0.0f;
         int32_t last = -1;
         for (int64_t i = 0; i < n_cand; ++i) {
-            if (ci[i] < 0) continue;
+            if (ci[i] < 0 || ci[i] == draft) continue;
             const float r = pof(i) - qof(ci[i]);
             if (!(r > 0.0f)) continue;
             last = ci[i];

@@ -955,6 +955,8 @@ TEST(op_vocabulary) {
         "sample_penalties", "sample_dry", "sample_temp", "sample_topk", "sample_topp",
         "sample_minp", "sample_typical", "sample_xtc", "sample_mask", "sample_pick",
         "sample_argmax", "sample_merge_topk", "sample_logprobs",
+        /* MAINLOBE sampled drafts (ref_spec.cpp). */
+        "draft_sample", "sample_pick_spec",
         /* The image generator's (arch/qwenimage21): a DiT's modulation and gates, the per-lane
          * sampler state, the VAE's convolutions and shortcuts, attention over a cached prefix. */
         "ln_mod", "gate_add", "timestep_embed", "gather_rows2", "lane_gather", "lane_store",
@@ -8057,6 +8059,8 @@ std::vector<Geo> geometries() {
         G("sample_mask", "M", 2, a.i("M", R).i("n_vocab", 64)),
         G("sample_pick", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_merge_topk", "M", 2, a.i("M", R).i("n_cand", 16)),
+        G("draft_sample", "M", 2, a.i("M", R).i("n", 16).i("kq", 8)),
+        G("sample_pick_spec", "M", 2, a.i("M", R).i("n_cand", 16).i("kq", 8)),
         G("sample_argmax", "M", 2, a.i("M", R).i("n_vocab", 64)),
         G("sample_logprobs", "M", 2, a.i("M", R).i("n_vocab", 64).i("k", 4)),
         G("ln_mod", "M", 4, a.i("M", R).i("n", 8).d("eps", 1e-6).s("dtype", "bf16")),
@@ -8209,7 +8213,9 @@ std::vector<Geo> geometries() {
  * them. */
 bool undrawable(const char* op) {
     return !std::strcmp(op, "givens_dense_quant") || !std::strcmp(op, "givens_rotate") ||
-           !std::strcmp(op, "sample_merge_topk") || !std::strcmp(op, "gather_rows2");
+           !std::strcmp(op, "sample_merge_topk") || !std::strcmp(op, "gather_rows2") ||
+           /* MAINLOBE: word blobs (spec_sample_test holds them) */
+           !std::strcmp(op, "draft_sample") || !std::strcmp(op, "sample_pick_spec");
 }
 
 uint32_t lcg(uint32_t* s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }
