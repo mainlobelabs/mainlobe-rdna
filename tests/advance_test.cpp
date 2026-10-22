@@ -355,6 +355,52 @@ TEST(a_history_pass_keeps_the_hosts_rows_and_repeats_the_last_committed_one) {
     CHECK_EQ(s.used(0, 0), 105);
 }
 
+/* MAINLOBE (AdvanceArgs::hist_mask): the same run, with the drafting row's length ended at the
+ * last committed position. Attention kernels place row j of a run of n at seqused - n + j, so
+ * with 105 the last row (the card moved it to 103) would see keys up to 104, a slot past the
+ * committed end; with the mask it sees up to 103. Positions, tokens and slots are unchanged, and
+ * a run that committed everything keeps its length. */
+TEST(the_history_mask_ends_a_partly_rejected_run_at_its_committed_position) {
+    {
+        Slab s(ADV_HIST, 2);
+        s.a.hist_mask = 1;
+        s.row(0, true, 0, 5, 0, 1, 0, 6, /*aux=*/2);
+        s.w[Slab::TOK + 0] = 41; s.w[Slab::TOK + 1] = 42;
+        s.w[Slab::OUT + 0] = 20;
+        s.st[1].head = 103; s.st[1].acc = 1;
+        s.src[6] = 7001; s.src[7] = 7002; s.src[8] = 7003;
+        s.run();
+        const int32_t pos[5] = { 100, 101, 102, 103, 103 };
+        for (int j = 0; j < 5; ++j) {
+            CHECK_EQ(s.w[Slab::POS + j], pos[j]);
+            CHECK_EQ(s.slot(0, j), pos[j]);
+        }
+        CHECK_EQ(s.used(0, 0), 104);
+        CHECK_EQ(s.used(1, 0), 104);
+        /* The last row's index-derived position is its own. */
+        CHECK_EQ(s.used(0, 0) - 5 + 4, 103);
+    }
+    {
+        /* Every draft accepted: nothing repeats, the length is the upstream one. */
+        Slab s(ADV_HIST);
+        s.a.hist_mask = 1;
+        s.row(0, true, 0, 4, 0, 1, 0, 6, /*aux=*/0);
+        s.st[1].head = 103; s.st[1].acc = 3;
+        s.run();
+        CHECK_EQ(s.used(0, 0), 104);
+        CHECK_EQ(s.w[Slab::POS + 3], 103);
+    }
+    {
+        /* Too near the start for every row's position to stay at or above zero: left alone. */
+        Slab s(ADV_HIST);
+        s.a.hist_mask = 1;
+        s.row(0, true, 0, 4, 0, 1, 0, 6, /*aux=*/0);
+        s.st[1].head = 1; s.st[1].acc = 0;
+        s.run();
+        CHECK_EQ(s.used(0, 0), 5);
+    }
+}
+
 /* What the card writes into a draft pass, for both head shapes. A verify at positions 101..105
  * accepted two drafts: committed position 103, trunk token 7003; slot p is position p. A head
  * with its own cache gets the verified run, tail repeated, context to its end; a cacheless head

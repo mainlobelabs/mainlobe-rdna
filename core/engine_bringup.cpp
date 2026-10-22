@@ -3379,8 +3379,14 @@ int Engine::start() {
     }
     /* The next-layer expert prefetch, wherever experts sit in a pinned pool for routed GEMMs to
      * read over the link (core/runtime/xprefetch.h). Its stream and ring are in the VRAM budget
-     * (xp_device_bytes, Engine::plan). Off under --deterministic. */
-    if (!cfg_.deterministic)
+     * (xp_device_bytes, Engine::plan). Off under --deterministic.
+     *
+     * MAINLOBE diagnosis: RADIANCE_ML_NO_XPREFETCH=1 leaves it off with the heat engine and the
+     * loan still on, to split --deterministic's three effects in the batch-acceptance A/B. */
+    const char* no_xp = std::getenv("RADIANCE_ML_NO_XPREFETCH");
+    const bool  xp_off = no_xp && *no_xp && *no_xp != '0';
+    if (xp_off) RAD_WARN("MAINLOBE: RADIANCE_ML_NO_XPREFETCH -- next-layer expert prefetch off");
+    if (!cfg_.deterministic && !xp_off)
         for (auto& r : ranks_) {
             RAD_TRY(rad_dev_set(r->device));
             uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];

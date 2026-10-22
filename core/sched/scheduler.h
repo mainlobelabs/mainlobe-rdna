@@ -15,6 +15,7 @@
 #include "batch.h"
 #include "draft.h"
 #include "metrics.h"
+#include "rowstats.h"
 
 #include <chrono>
 #include <memory>
@@ -434,6 +435,8 @@ private:
     int32_t       serial_rot_shift_ = 0;
     BatchBuilder  builder_;
     DraftController draft_;
+    /* MAINLOBE: per-row acceptance counters, off unless RADIANCE_ML_ROWSTATS (rowstats.h). */
+    RowStats      rowstats_;
 
     /* Where this sequence's block-drafter cache begins; block_begin's guard reads it and
      * block_end records it. */

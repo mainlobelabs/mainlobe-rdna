@@ -427,6 +427,7 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
     }
 
     if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
+    rowstats_.finish(s.req->id, reason);
     /* Fold what the draft head did on this text into the next text's starting estimate, once:
      * marking it unstarted makes a second close add nothing. */
     if (draft_.adaptive()) {
@@ -1921,6 +1922,17 @@ int Scheduler::commit(const StepResult& res) {
             r.n_computed = valid;
             step_decode_tok_ += 1 + a;
 
+            /* MAINLOBE: per-row acceptance (RADIANCE_ML_ROWSTATS); one branch when off. */
+            if (rowstats_.on()) {
+                int dec_idx = 0, dec_rows = 0;
+                for (size_t q = 0; q < plan_.e.size(); ++q) {
+                    if (plan_.e[q].is_prefill) continue;
+                    if (q < (size_t)i) ++dec_idx;
+                    ++dec_rows;
+                }
+                rowstats_.verify(r.id, s.card, dec_idx, dec_rows, e.ngram,
+                                 !r.sp.greedy(), e.n_spec, a);
+            }
             if (e.n_spec > 0) {
                 draft_.observe(e.n_spec, a);
                 /* And this sequence's own estimate under the adaptive window, only when the head

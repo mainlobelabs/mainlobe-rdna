@@ -141,6 +141,14 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
         }
         ctx[i] = base;
         adv_groups(a, i, k, base, n);
+        /* MAINLOBE (AdvanceArgs::hist_mask): the last row's causal limit at its own position.
+         * Only when rows past the last committed one repeat it, and only where every row's
+         * index-derived position stays at or above zero. */
+        if (a.hist_mask && n > last + 1 && base + last + 1 >= n) {
+            const AdvGroup* G = reinterpret_cast<const AdvGroup*>(a.slab + a.grp_off);
+            for (int g = 0; g < a.n_groups; ++g)
+                adv_i32(a, G[g].used_off)[i] = base + last + 1 - adv_i32(a, G[g].first_off)[i];
+        }
         return;
     }
     case ADV_ROUND: {

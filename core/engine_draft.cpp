@@ -99,6 +99,16 @@ int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
         a.st    = rk.step_slots;
         a.eog   = rk.eog;
         a.n_eog = rk.n_eog;
+        /* MAINLOBE diagnosis: RADIANCE_ML_HIST_MASK=1 ends a drafting history run's attention at
+         * its last committed position (AdvanceArgs::hist_mask). */
+        static const int32_t hist_mask = [] {
+            const char* v = std::getenv("RADIANCE_ML_HIST_MASK");
+            const int32_t on = (v && *v && *v != '0') ? 1 : 0;
+            if (on) RAD_WARN("MAINLOBE: RADIANCE_ML_HIST_MASK -- the history pass's draft row "
+                             "attends only up to its own position");
+            return on;
+        }();
+        if (mode == ADV_HIST) a.hist_mask = hist_mask;
         if (from_proposal) {
             a.src = static_cast<const int32_t*>(drafter_.proposal ? rk.ctx.buf_ptr(drafter_.proposal)
                                                                   : rk.ctx.buf_ptr(rk.tok_buf));

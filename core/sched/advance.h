@@ -96,6 +96,17 @@ struct AdvanceArgs {
      * position of those rows, 0 or 1 past the committed position. Zero for every other head. */
     int32_t shared_kv = 0;
     int32_t rot_shift = 0;
+    /* MAINLOBE diagnosis (RADIANCE_ML_HIST_MASK, read by Engine::advance_all; ADV_HIST only):
+     * end each drafting run's attention length at its last committed position instead of the
+     * run's staged end. Attention kernels mask causally by row index (a row's position is
+     * seqused - q_len + row), so with the default length the run's last row -- draft round 1's
+     * input, which the card moved to the last committed position -- also sees the 3 - acc head
+     * KV slots past it: the rejected chain's round-3 key one position on, and slots this sequence
+     * never wrote. Only the last row's attention output is used (earlier rows feed K and V, which
+     * the projection computes before attention), so ending the length there changes nothing
+     * else. 0 = upstream behaviour. */
+    int32_t hist_mask = 0;
+    int32_t pad_ml = 0;
 };
 
 /* Issue one advance on `s`. The rows are independent, so the card runs them in parallel. */
