@@ -1,0 +1,140 @@
+# Radiance MAINLOBE: what we learnt (2026-10-21 to 2026-10-23)
+
+Serving Qwen3.8-Flash-Next (125B-A6B MoE) as the OrcaRouter "Uncensored" fine-tune on one box: 2x AMD Radeon AI PRO R9700
+(gfx1201, 32 GB each, 240 W cap) plus an RTX 3090 kept free for other work, 247 GB RAM. The box had been an RTX 3090 +
+3080 Ti on Strata (CUDA). Day-by-day detail is in [WORKLOG.md](WORKLOG.md) and `$ML_RESULTS/`.
+
+Names used throughout:
+- **Radiance ORCA**: stock Radiance 1.10.0 + StillDeadcode's Orca `.rad` + our production flags. The baseline.
+- **Radiance MAINLOBE**: this fork (sampled drafts + the history-pass mask fix) + our own Orca-calibrated container, **R0**.
+- **RefEngine**: W4A8 RDNA4 build of the original (censored) Qwen weights on its closed native worker, in a 262K +
+  MTP config we derived from its own JSON configs.
+
+## Where it ended up
+
+| | Strata, old 3090 + 3080 Ti | Radiance ORCA | **MAINLOBE R0 (production)** | RefEngine 262K + drafts |
+|---|---|---|---|---|
+| 1 / 2 / 4 / 8 users, total tok/s | 63 / 61 / 69 / - | 149-157 / 240 / 317-323 / 428-435 | **162 / 229 / 338 / 471** | 179 / 296 / 401 / 532 |
+| Same prompt, 8 users, T=1: story / code | - | 477-558 / 650-690 | **610-630 / 833** | 652 / 822 |
+| Prompt reading 2K / 17.6K / 29K tok/s | 873 / 2,047 / 2,614 | 4,120 / 4,593 / 4,774 | **4,003 / 6,002 / 5,892** | 4,565 / 5,434 / 5,371 |
+| Decode after 29K / 87K context | - | 141 / 163 | **164 / 170** | 210 / 204 |
+| KV tokens across all streams at 262K | - | 1.03M | **2.10M (8 x 262K)** | ~461K |
+| Idle 145K-token session, next turn's first token | - | ~25 s (re-read) | **0.23-0.42 s** | - |
+| KL vs bf16 Orca | - | 0.0218 | **0.0204** | n/a (other weights) |
+| Claude Code agent test, hidden tests | - | 262/264 | **264/264** | 0/6 sessions finished in its 98K mode |
+| Refusals (400 harmful / 200 borderline) | - | 0 % / 0 % | **0 % / 0 %** | refuses |
+
+## Hardware and platform
+
+- **The 240 W cap binds.** Under load the cards sit at 222-251 W, 100 % busy, ~2.9 GHz. 300 W is headroom if the cooling
+  allows it.
+- **One R9700 is on a Gen4 x8 root port** (14.5 GB/s probed vs 28.8 on the x16 card). It costs prompt reading and expert
+  streaming, not decode.
+- **ROCm IPC on the in-kernel amdgpu needs `HSA_ENABLE_IPC_MODE_LEGACY=0`.** Without it `hipIpcGetMemHandle` fails, and with it
+  every multi-process engine (RCCL, vLLM, RefEngine) works. No DKMS driver needed.
+- **Snap Docker** can't read `/storage`, and `--device /dev/dri` passes only the first render node: pass each R9700's
+  renderD/card node by PCI path.
+- **bf16 bigger than RAM streams from disk** at ~55-90 tok/s. Fine for a one-off reference, useless for calibration.
+- Check `cat /sys/module/amdgpu/parameters/cwsr_enable` is 1 (Radiance's GPU hang guide).
+
+## Engines
+
+- **Strata (HIP build) works on gfx1201** at ~70 tok/s story / 90 code (bandwidth-bound, the two stages take turns, each card
+  ~50 % busy). Radiance on the same model and cards is 2-3.5x faster and replaced it.
+- **Radiance** (C++/HIP, TP2, `expert_tiered`): every pool is set explicitly, and the startup log tells you what each flag
+  bought. Read the `VRAM budget` and `kv:` lines after any change.
+- **RefEngine's native worker is fast but closed.** Its shipped fast mode is 98K-only; its shipped 262K mode drops the drafts and
+  is slow. A 262K + MTP config derived from its own kv-spec / kv-meta JSON works, but its pool is ~461K tokens across all
+  streams, and the weights are the original censored Qwen. It also has API gaps (Claude Code's effort "high" is a 400).
+
+## Where a decode step goes (Phase 0, `--profile-ops`)
+
+- **Host overhead is under 0.5 ms a step.** The gap to RefEngine is GPU kernels, not launches.
+- Shares of a Radiance step: trunk int8 projections 18-24 %, routed experts 21-33 % (grows with batch), `hc_read`
+  (hyper-connection mixing, ~97 tiny latency-bound calls a step) 14-16 %, all-reduces ~8 %.
+- **RefEngine's single-user lead is step time** (~10.3-10.8 vs ~14.4-16.2 ms). Both drafters accept equally well at T=0.
+
+## Speculative decoding
+
+- **"Acceptance falls with load" was two problems:**
+  1. Greedy drafts verified against sampled targets at T=1. Fixed by **Tier 1a, sampled drafts** with q-aware rejection
+     sampling (accept min(1, p/q), resample from (p-q)+): +4-9 % on sampled traffic, T=0 output byte-identical.
+  2. **A real bug:** the first draft (history) pass masked attention by row index, so it read stale key slots past the row's
+     real position. With the fix (`RADIANCE_ML_HIST_MASK=1`) pos-0 acceptance stays 0.72 -> 0.73 from 1 to 8 users instead
+     of 0.72 -> 0.52, and 8-user sampled throughput rises 13-25 % to RefEngine's level. `--deterministic` also removed the drop,
+     which confirmed the cause, but runs at 1/4 speed.
+- **No gain, not used:** `--tp-wire exact` (-12 %), `--tp-wire-min-kb`, `--draft-window adaptive`, 2 or 4 drafts (3 is
+  best), and fusing the all-reduce with the hc write (`--fused-hc-ar`, Tier 1b+1c): Radiance already fuses most of it and
+  `hc_read` can't fold in.
+- **`--p2p off`** (workaround for upstream's multi-hour freeze, #151) costs nothing measurable.
+
+## Prompt reading
+
+- **`--prefill-span 2` with `--max-num-batched-tokens 4096`**: +22-24 % at 17-29K, +41 % at 174K (27.7 s vs 39.1), -5 % at
+  2K. Put the nonce at the start of benchmark prompts, or the prefix cache inflates prefill numbers.
+- **Several prompts at once read only two at a time.** Every shared step is planned at mnbt - (span - 1) x 2048 = 2048 tokens,
+  and a shared chunk keeps >= 1024, so 8 x 58K read at ~3,800 tok/s together against ~5,900 for one alone.
+  `--max-num-batched-tokens 6144` (shared 4096) gives +35-40 % concurrent reading at -3-6 % for a lone 17-29K prompt and 7 %
+  less KV. 8192 halves lone reading (the stager's smallest pass becomes 4096), and 10240 is refused for this architecture.
+  `--busy-prefill-chunk off` only reorders. Not deployed yet.
+- **Workers already answering drop to ~26-32 tok/s** while two long prompts are read beside them (~85 otherwise). Next to try:
+  `--prefill-interleave N`.
+
+## Context headroom
+
+- **`--host-pool-mib` is the KV lever.** Moving cold experts to pinned RAM gives their VRAM to the KV cache MiB for MiB, and on
+  this box costs no measurable speed: 12 -> 16 -> 20 GiB a card took the pool 1.03M -> 1.58M -> 2.10M tokens, which backs
+  all 8 sequences at 262K.
+- **Narrower KV layouts cost quality on Flash-Next:** `fp8_v4` KL +19 %, `k6_v4` +22 % vs fp8 (both significant, both worse
+  than the ORCA container), though needles 6/6 and reasoning 5/5. The QSA indexer's own key cache doesn't shrink, so they
+  give +24 % / +38 % tokens, not the advertised +28 / +46 %.
+- **The prefix host tier matters most for agents.** At 4 GiB it holds ~287K tokens (about one long conversation), so 8 agent
+  sessions of ~145K re-read everything every turn (25 s). At 24 GiB (1.72M tokens, +20 GB RAM) the next turn starts in
+  0.23-0.42 s. Production had a 16 % prefix hit rate and 130K evictions an hour before the change.
+- **An oversubscribed pool queues, it doesn't fail.** 8 x 203K at once all completed with no pre-emption. The wait is prompt
+  reading, not KV.
+
+## Calibration (Tier 2, the R0 container)
+
+- **The ORCA container was calibrated on the original Qwen** and is weakest exactly where Orca is used: agentic content had 3x
+  the average KL.
+- **Record calibration statistics on a quantised container** (Radiance's documented "convert, serve, calibrate, convert again"
+  route): 755 tok/s on RTN-np vs ~55 on streamed bf16, 1.6 h instead of ~20 h. 4.38M tokens -> 24,768 Gram files.
+- **R0 = GPTQ from the bf16 Orca weights against Orca's own Grams**, with 26 Orca-derived protected experts (the ORCA container
+  had 10 in total, not per layer). KL 0.0218 -> 0.0204, better in all 6 categories, agentic 0.061 -> 0.057. Plain rounding
+  (RTN-np) scores 0.0244, which shows the calibration earns it.
+- **MTP-layer GPTQ (R1)** keeps quality but runs +50-90 % slower per step at T=1. Unexplained; not used.
+- **Gates for any container:** paired KL vs bf16 with bootstrap CIs (100,405 assistant tokens), refusal retention (400 + 200,
+  matched by ID and phrase), needles to 247K, RULER, reasoning / tool spot checks, 6 Claude Code runs with 264 hidden tests.
+
+## Quality findings
+
+- **The uncensoring holds:** 0 % refusals on both containers, and Orca matches the original Qwen as a coding agent
+  (262-264/264). The "Orca stops early" warning didn't reproduce.
+- **RefEngine's agent results were cut short.** All 6 runs in its 98K mode ended in HTTP 400 when Claude Code's 32K output
+  reservation plus ~66K of conversation passed 98,304 tokens, so its "2x faster" wall times and 259/264 came from unfinished
+  sessions. Output speed over a whole session was about equal: RefEngine 129-181 tok/s, R0 135-162 (prefix cache and faster long
+  reads cancel its decode lead).
+- `quality.py` marks a correct but verbose "Yes, ..." wrong on one item; re-asking gives "Yes."
+
+## Process
+
+- **Measure throughput in the first 10 minutes** before committing a long window: an estimate was 5x off once (bf16
+  recording).
+- **Never chain runners on a generic log word.** A `grep 'DONE$'` matched another script's line, and its cleanup killed a live
+  recording. Use unique end markers (`W2C-FINISHED`, `CTXWIN-FINISHED`).
+- **Bash reads a script as it runs,** so don't edit a launcher a waiting process is running: kill it and let systemd start it
+  fresh.
+- **`pkill -f PATTERN` can match its own shell:** kill by PID or use a `[x]` bracket.
+- **Hold production with files inside a flag directory,** so a finishing script can't release a window another one still needs.
+- **Restore production on any exit with a trap.**
+- **Keep the agent test's own transcripts out of calibration data.**
+
+## Backlog
+
+- `--max-num-batched-tokens 6144` and `--prefill-interleave` for concurrent prompt reading.
+- The R1 T=1 slow path.
+- `hc_read` (14-16 % of a step).
+- INT6 trunk, MALL prefetch, mixed 3-bit experts.
+- MTP distillation on the 3090.
+- 300 W cap.
