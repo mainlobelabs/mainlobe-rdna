@@ -142,6 +142,8 @@ thread_local bool       t_ours = false;
 
 inline hipError_t ret(hipError_t e) { t_err = e; t_ours = true; return e; }
 thread_local uint8_t    t_next_fence = 0;
+/* MAINLOBE arpf2: rad_dev_dispatch_beside's request, taken by this thread's next kernel launch. */
+thread_local bool       t_beside = false;
 
 /* Whether any work was forwarded to a HIP stream (a stream this backend does not own). Until
  * then HIP's default stream is empty and synchronising it is answered here; asking HIP would
@@ -578,6 +580,12 @@ struct Stream {
     uint64_t        epoch = 0;                /* host epoch at the last system acquire */
     hsa_signal_t    ride{};                   /* rad_ride: the next dispatch's completion signal */
     bool            agent_only = false;       /* rad_xp_stream_create: never a system-scope acquire */
+    /* MAINLOBE arpf2: issued dispatches in a row without the barrier bit (kFenceBeside), held to
+     * kTapeOverlapRun as a played tape's runs are, so kReserveMargin still covers them; and
+     * whether the queue's last packet is a barrier (an event), which a beside dispatch never
+     * follows unordered, as haz_mark orders the dispatch after an event. */
+    int             beside_run = 0;
+    bool            after_barrier = true;
     std::atomic<int> gates{0};                /* closed gates (rad_stream_gate) on this queue */
     std::atomic<int> fault{0};
     char*           bounce = nullptr;         /* pinned, for pageable copies */
@@ -1019,6 +1027,8 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
         s->last_sys_acq = (int64_t)idx;
         s->epoch = G().host_epoch.load(std::memory_order_acquire);
     }
+    s->beside_run = 0;
+    s->after_barrier = true;
     publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0);
     s->unlock();
     return RAD_OK;
@@ -1068,13 +1078,23 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     if (capturing()) tape_note_dispatch(s, p, setup, ka, n, fence);
     /* Attach the ride after the tape copied the packet: a recorded packet carries no signal, and
      * a play attaches whichever ride is pending then (PlayRun::put). */
-    if (s->ride.handle) {
+    const bool rides = s->ride.handle != 0;
+    if (rides) {
         p->completion_signal = s->ride;
         s->ride.handle = 0;
     }
     const int acq = acquire_scope(s, idx, (fence & kFenceAcquireSystem) != 0);
     const int rel = (fence & kFenceReleaseSystem) ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT;
-    publish(s, idx, header(HSA_PACKET_TYPE_KERNEL_DISPATCH, acq, rel), setup);
+    /* MAINLOBE arpf2: a dispatch asked to start beside what is in front of it (kFenceBeside) goes
+     * without the barrier bit, so the packet processor launches it as soon as the packet before it
+     * has launched; the next ordered packet waits for both. It keeps the bit when a ride needs its
+     * completion to cover everything before it, when the packet invalidates the caches at system
+     * scope (not under a running kernel), and past kTapeOverlapRun in a row (kReserveMargin). */
+    const bool beside = (fence & kFenceBeside) && !rides && !s->after_barrier &&
+                        acq != HSA_FENCE_SCOPE_SYSTEM && s->beside_run < kTapeOverlapRun;
+    s->beside_run = beside ? s->beside_run + 1 : 0;
+    s->after_barrier = false;
+    publish(s, idx, header(HSA_PACKET_TYPE_KERNEL_DISPATCH, acq, rel, !beside), setup);
     s->unlock();
     return RAD_OK;
 }
@@ -1159,6 +1179,10 @@ struct PlayRun {
         /* A dispatch carrying a record keeps the bit: its completion must cover everything before
          * it on the queue, which an unordered dispatch's does not. */
         const bool ordered = foreign || !r.overlap || done.handle;
+        /* MAINLOBE arpf2: an issued kFenceBeside dispatch right after a played run of unordered
+         * ones would lengthen it past what haz_mark bounded, so it keeps its bit then. */
+        s->beside_run = ordered ? 0 : kTapeOverlapRun;
+        s->after_barrier = false;
         const uint16_t h = header(HSA_PACKET_TYPE_KERNEL_DISPATCH, acq, rel, ordered);
         __atomic_store_n(reinterpret_cast<uint32_t*>(p), (uint32_t)h | ((uint32_t)r.pkt.setup << 16),
                          __ATOMIC_RELEASE);
@@ -1405,7 +1429,10 @@ int a_stream_create(RadStream* out, int high_priority) {
     }
     s->mask = s->q->size - 1;
     hsa_amd_profiling_set_profiler_enabled(s->q, 1);
-    if (high_priority) hsa_amd_queue_set_priority(s->q, HSA_AMD_QUEUE_PRIORITY_HIGH);
+    /* MAINLOBE arpf2: a negative value asks for the low priority (RADIANCE_LANE1_PRIORITY,
+     * Ctx::lane_init), which the runtime documents as dispatch and wavefront scheduling priority. */
+    if (high_priority > 0) hsa_amd_queue_set_priority(s->q, HSA_AMD_QUEUE_PRIORITY_HIGH);
+    else if (high_priority < 0) hsa_amd_queue_set_priority(s->q, HSA_AMD_QUEUE_PRIORITY_LOW);
     void* ka = nullptr;
     if (hsa_amd_memory_pool_allocate(d.vram, (size_t)(s->mask + 1) * kKargSlot, 0, &ka) !=
             HSA_STATUS_SUCCESS ||
@@ -1702,6 +1729,10 @@ int a_event_sync(RadEvent re) {
 
 /* The next dispatch on every queue acquires at system scope, as after a host wait. */
 void a_host_wrote(void) { G().host_epoch.fetch_add(1, std::memory_order_acq_rel); }
+
+/* MAINLOBE arpf2: rad_dev_dispatch_beside. The request rides to this thread's next kernel launch
+ * (hipLaunchKernel turns it into kFenceBeside); `on` 0 drops one no launch took. */
+void a_dispatch_beside(int on) { t_beside = on != 0; }
 
 /* ---- recorded passes: the calls. See "recorded passes" above. */
 
@@ -3445,6 +3476,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.stream_gate = a_stream_gate;
         g_aql.gate_open = a_gate_open;
         g_aql.gate_room = a_gate_room;
+        g_aql.dispatch_beside = a_dispatch_beside;
         return &g_aql;
     }();
     return b;
@@ -3526,8 +3558,9 @@ hipError_t hipLaunchKernel(const void* f, dim3 g, dim3 b, void** args, size_t sh
         g_hip_streams_used.store(true, std::memory_order_relaxed);
         return real().launch ? real().launch(f, g, b, args, shm, st) : hipErrorNotSupported;
     }
-    const uint8_t fence = t_next_fence;
+    const uint8_t fence = (uint8_t)(t_next_fence | (t_beside ? kFenceBeside : 0));
     t_next_fence = 0;
+    t_beside = false;
     std::string why;
     KernelRec* k = kernel_for(f, s->ord, &why);
     if (!k) {

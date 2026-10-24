@@ -637,6 +637,10 @@ int64_t rad_gate_room(RadStream s) {
     if (const auto f = dev()->gate_room) return f(s);
     return 0;
 }
+/* MAINLOBE arpf2. A backend without packets keeps every launch in order. */
+void rad_dev_dispatch_beside(int on) {
+    if (const auto f = dev()->dispatch_beside) f(on);
+}
 
 /* Cleared by reading. Never null; "" when nothing failed. */
 const char* rad_dev_last_error(void) {

@@ -323,6 +323,7 @@ int Ctx::bind_ops() {
         /* Matched by name once here, not on the issue path; see OpPlan::billed. */
         p.billed     = (oi.op == "all_reduce");
         p.collective = p.billed;
+        p.beside     = (oi.op == "prefetch");   /* MAINLOBE arpf2 */
         p.lora_site  = oi.lora_site;
 
         for (const Band& b : oi.bands) band_table_.push_back(b.hi);
@@ -868,7 +869,13 @@ void Ctx::dump_profile() const {
 int Ctx::lane_init() {
     if (lane1_) return RAD_OK;
     RAD_TRY(rad_dev_set(device_));
-    RAD_TRY(rad_stream_create(&lane1_, 0));
+    /* MAINLOBE arpf2: RADIANCE_LANE1_PRIORITY=low builds the lane at the queue's low priority (a
+     * negative `high_priority`, core/device/aql.cpp); anything else, or unset, at the normal one. */
+    const char* pr = std::getenv("RADIANCE_LANE1_PRIORITY");
+    const bool low = pr && !std::strcmp(pr, "low");
+    RAD_TRY(rad_stream_create(&lane1_, low ? -1 : 0));
+    if (low && rank_ == 0)
+        RAD_INFO("the second lane runs at the queue's low priority (RADIANCE_LANE1_PRIORITY)");
     own_lane1_ = true;
     /* Local scope: a lane join only orders this card's two queues. */
     for (int i = 0; i < 2; ++i)
@@ -1064,6 +1071,7 @@ int Ctx::haz_mark(PassTape& t) {
         std::vector<int32_t> infl;     /* ops in flight since the last ordered packet */
         bool opaque = true;            /* something unknown is among them */
         int  run = 0;
+        bool evented = true;           /* MAINLOBE arpf2: the queue's last record is an event */
     };
     std::vector<Q> qs;
     for (int i = 0; i < n; ++i) {
@@ -1076,10 +1084,31 @@ int Ctx::haz_mark(PassTape& t) {
         if (!q) { qs.push_back(Q{}); q = &qs.back(); q->id = qid; }
         /* An event packet: the next dispatch is ordered, since nothing after a wait may start
          * before its event completes. */
-        if (kind != 0) { q->infl.clear(); q->opaque = true; q->run = 0; continue; }
+        if (kind != 0) {
+            q->infl.clear(); q->opaque = true; q->run = 0; q->evented = true;
+            continue;
+        }
         ++t.dispatches;
+        const bool evented = q->evented;
+        q->evented = false;
 
         const int32_t op = first_of[(size_t)i];
+        /* MAINLOBE arpf2: an op issued beside the kernel before it (HazOp::beside: a lane-0
+         * `prefetch`, which reads weights and writes nothing) starts beside whatever is in flight,
+         * however opaque, as it did when issued. It orders nothing, so the in-flight set keeps
+         * what it held and the next dispatch is judged against all of it; an opaque beside op
+         * makes the set opaque. Within the run's bound, like any unordered dispatch, and never
+         * straight after an event, as the issued dispatch was not (aql.cpp dispatch). */
+        if (op >= 0 && haz_ops_[(size_t)op].beside && haz_ops_[(size_t)op].rec1 == i + 1 &&
+            !evented && q->run < kTapeOverlapRun) {
+            const int sc = tape_set_overlap(t.dev, i, true);
+            if (sc < 0) return sc;
+            q->infl.push_back(op);
+            q->opaque = q->opaque || haz_ops_[(size_t)op].opaque;
+            ++q->run;
+            ++t.unordered;
+            continue;
+        }
         bool ok = op >= 0 && !q->opaque && !haz_ops_[(size_t)op].opaque && q->run < kTapeOverlapRun;
         if (ok) {
             const HazOp& h = haz_ops_[(size_t)op];
