@@ -3214,8 +3214,8 @@ static int hc_pf2_launch(bool f8, bool i8, const unsigned short* h, const float*
  * done. A role is taken by ticket and a wait is only ever on an earlier role, so every workgroup a
  * waiting one depends on drew a smaller ticket: it is already running and itself waits only on
  * earlier ones. No co-residency is needed (what the kernel boundary bought, see the file header) and
- * there is no cooperative launch. A wait that has not finished in 2 s traps rather than hang the
- * queue.
+ * there is no cooperative launch. A wait that has not finished after R4D_ONE_SPIN_MAX polls traps
+ * rather than hang the queue (one_wait).
  *
  * Before its wait a B or U workgroup loads its whole slice of mix_up (B: upw x 5 uint4 a thread; U:
  * every k step's codes) and a D workgroup the first kOnePreD k steps of its mix_down tile, so the
@@ -3238,8 +3238,8 @@ constexpr long     kOneMaxRows = 64;      /* the decode tiles' band; wider reads
 constexpr int      kOneNQ      = 5;       /* sixteen-code loads a mix_up quarter: lowrank 320 */
 constexpr int      kOneRgMax   = 8;       /* rows a B workgroup takes, hc_up_rg's ceiling */
 constexpr int      kOnePreD    = 4;       /* k steps of its mix_down tile a D workgroup loads early */
-#ifndef R4D_ONE_DEADLINE
-#define R4D_ONE_DEADLINE 200000000ull     /* wall_clock64 ticks (100 MHz): 2 s */
+#ifndef R4D_ONE_SPIN_MAX
+#define R4D_ONE_SPIN_MAX (1u << 24)       /* polls before a wait traps: >= 2.5 s at the fastest poll */
 #endif
 
 /* The counter block of a stream, zeroed once; null when it cannot be had (the caller then runs the
@@ -3292,14 +3292,24 @@ __device__ __forceinline__ void one_done(unsigned int* ctr, int which) {
         __hip_atomic_fetch_add(&ctr[which], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 /* Before a role's first read of an earlier role's output: thread 0 waits for `want` counts, then
- * every wave acquires, as a finisher does after its arrival. */
+ * every wave acquires, as a finisher does after its arrival.
+ *
+ * The poll is a relaxed device-scope load (a global_load at SCOPE_DEV, served by L2) with one
+ * acquire after the count is seen, as the all-reduce handshakes poll (r4d_ar_wide.h). An acquire
+ * load a poll would add a global_inv at SCOPE_DEV, which invalidates the CU's vector L0 in order
+ * with the CU's memory stream, every 64 clocks. In the tiled form nearly every resident workgroup
+ * is a waiter (at 8 rows 184 of 192: 138 D on 8 S, 11 R, 35 U), so the few that do the work a
+ * wait is for would share their CUs with that. The bound is a poll count, not wall_clock64: a
+ * clock message a poll is gone, and a wave descheduled mid-wait (the queue preempted) cannot trap
+ * on the time it spent off the card, since a trap always follows a poll that failed. */
 __device__ __forceinline__ void one_wait(unsigned int* ctr, int which, unsigned want) {
     if (threadIdx.x == 0) {
-        const unsigned long long t0 = wall_clock64();
-        while (__hip_atomic_load(&ctr[which], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < want) {
-            __builtin_amdgcn_s_sleep(1);
-            if (wall_clock64() - t0 > R4D_ONE_DEADLINE) __builtin_trap();
+        unsigned z = 0;
+        while (__hip_atomic_load(&ctr[which], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < want) {
+            __builtin_amdgcn_s_sleep(2);
+            if (++z > R4D_ONE_SPIN_MAX) __builtin_trap();
         }
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     }
     __syncthreads();
     __threadfence();
