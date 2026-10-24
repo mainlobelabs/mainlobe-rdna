@@ -1415,6 +1415,23 @@ static const RadOperandSpec oQkvNormRope[] = {
     { "k_w",       RAD_OPD_WEIGHT, 0 },
 };
 
+/* `prefetch` reads a weight's leading bytes into the cache and writes nothing (docs/OPS.md).
+ * MAINLOBE: up to eight weights, read in order, `bytes` the read's total over all of them
+ * (upstream takes one). */
+static const RadParamSpec pPrefetch[] = {
+    { "bytes", RAD_P_INT, RAD_REQUIRED },
+};
+static const RadOperandSpec oPrefetch[] = {
+    { "w",  RAD_OPD_WEIGHT, 0 },
+    { "w1", RAD_OPD_WEIGHT, 1 },
+    { "w2", RAD_OPD_WEIGHT, 1 },
+    { "w3", RAD_OPD_WEIGHT, 1 },
+    { "w4", RAD_OPD_WEIGHT, 1 },
+    { "w5", RAD_OPD_WEIGHT, 1 },
+    { "w6", RAD_OPD_WEIGHT, 1 },
+    { "w7", RAD_OPD_WEIGHT, 1 },
+};
+
 /* `gelu_mul_quant_i8` is `gelu_mul` with quant_act_i8's quantiser on its pass: the down projection
  * input of a GELU-gated feed-forward on the w4a8 grid, byte-identical to the pair. */
 static const RadParamSpec pGeluMulQuantI8[] = {
@@ -3123,6 +3140,9 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("qkv_norm_rope", pQkvNormRope, oQkvNormRope,
            "per-head q and k RMS norms, the weightless v norm and the rotary of q and k over separate "
            "q, k and v projections, in one dispatch; v from the raw k under v_from_k."),
+    SCHEMA("prefetch", pPrefetch, oPrefetch,
+           "read weights' leading bytes, `w` first, so they are in the cache when the next kernels "
+           "stream them; `bytes` is the read's total; writes nothing."),
     SCHEMA("gelu_mul_quant_i8", pGeluMulQuantI8, oGeluMulQuantI8,
            "gelu(gate) * up (tanh form) and the per-row int8 quantiser the w4a8 skinny GEMM reads, in "
            "one pass."),
@@ -4505,6 +4525,9 @@ static const RadConstraint cQkvNormRope[] = {
 static const RadConstraint cQkvNormRopeH128[] = {
     C_EQ("head_dim", 128), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cPrefetch[] = {
+    C_GE("bytes", 1),
+};
 static const RadConstraint cGeluMulQuantI8[] = {
     C_DIV("n", 16), C_LE("n", 30720), C_IN("dtype", "bf16"),
 };
@@ -4868,6 +4891,13 @@ static const RadConstraint cLogitsGemmFp8[] = { C_DIV("n_embd", 128), C_IN("dtyp
 
 /* No tunable axes. */
 #define NOTUNE nullptr, 0, nullptr
+
+/* The prefetch's workgroups. It runs beside a collective or a latency-bound kernel and should fill
+ * that window's memory bandwidth without taking the compute units the other lane needs. */
+static const int64_t kPrefetchNb[] = { 64, 32, 128, 256, 16, 24, 48 };
+static const RadTunable tPrefetch[] = {
+  { "nb", kPrefetchNb, NELEM(kPrefetchNb), 64, "workgroups of 256 lanes reading the weights" },
+};
 
 /* ---- image generation ------------------------------------------------------------------- */
 /* Rows read 16 bytes at a time, so the widths are whole eights. */
@@ -7634,6 +7664,18 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   ROW(cQkvNormRopeH128), NOTUNE,
   nullptr, nullptr, r4d_rad_qkv_norm_rope },
 
+/* Reads its weights' stored bytes, whatever form each weight's GEMM gave them (RAD_LAYOUT_ANY). */
+{ "prefetch", "prefetch", "misc",
+  "read weights' leading bytes in order, 16 a lane and four in flight over 64 workgroups, so the "
+  "next kernels streaming them find them in the 64 MB on-die cache; meant for a second lane beside "
+  "a collective",
+  "up to eight weights, any stored form; `bytes` the total, each weight's share clamped to what "
+  "its tensor states",
+  "any",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cPrefetch), ROW(tPrefetch), nullptr,
+  nullptr, nullptr, r4d_rad_prefetch, nullptr, r4d_rad_layout_any, nullptr, nullptr, nullptr },
+
 { "gelu_mul_quant_i8", "gelu_mul_quant_i8", "quant",
   "gelu(gate) * up, the tanh form, and quant_act_i8's quantiser in one pass over the row",
   "n a multiple of 16 and n*2 bytes within LDS; one workgroup per row",
@@ -8981,4 +9023,7 @@ extern "C" void r4d_cfg_topk(const RadArgs* a, R4dTopkCfg* out) {
 }
 extern "C" void r4d_cfg_mv(const RadArgs* a, R4dMvCfg* out) {
     out->rb = TUNE(a, tMv, "rb");
+}
+extern "C" int r4d_cfg_prefetch_nb(const RadArgs* a) {
+    return TUNE(a, tPrefetch, "nb");
 }

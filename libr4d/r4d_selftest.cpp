@@ -23295,6 +23295,39 @@ static void device_phase(const Plugin& pl) {
     embed_lookup_q_case(pl);
     lora_case(pl);
 
+    /* --- a weight read into the cache (prefetch): it runs, takes any stored form, and (MAINLOBE)
+     * reads several weights in one launch, skipping an absent one; a misaligned weight is
+     * refused. What it reads is checked on the host (tests/r4d_emu/test_prefetch.cpp). --- */
+    if (sel("prefetch")) {
+        const RadKernelInfo* r = find(pl, "prefetch");
+        if (!r) {
+            ok("prefetch", false, "row absent");
+        } else {
+            void* d = dalloc((size_t)1 << 20);
+            void* e = dalloc((size_t)3 << 20);
+            if (!d || !e) {
+                ok("prefetch", false, "hipMalloc failed");
+            } else {
+                std::vector<RadTensor> ts = { T(d, RAD_U8, { (int64_t)1 << 20 }) };
+                std::vector<RadParam> ps = { PI("bytes", (int64_t)1 << 20) };
+                run_case(r, ts, ps);
+                /* A 3 MiB read: the 1 MiB of u8, nothing in w1, then the first 2 MiB of the 3 MiB
+                 * of bf16 in w2. */
+                std::vector<RadTensor> tm = { T(d, RAD_U8, { (int64_t)1 << 20 }), RadTensor{},
+                                              T(e, RAD_BF16, { 1536, 1024 }) };
+                std::vector<RadParam> pm = { PI("bytes", (int64_t)3 << 20), PI("nb", 32) };
+                run_case(r, tm, pm);
+                std::vector<RadTensor> tb = { T((char*)d + 8, RAD_U8, { 1024 }) };
+                std::vector<RadParam> pb = { PI("bytes", 1024) };
+                run_case(r, tb, pb, RAD_E_ALIGN);
+            }
+            RadLayout L{};
+            const int st = r->layout ? r->layout(nullptr, 0, 0, nullptr, nullptr, nullptr, 0, &L) : 0;
+            ok("prefetch's layout hook takes any stored form (RAD_LAYOUT_ANY)", st == RAD_LAYOUT_ANY,
+               "returned " + std::to_string(st));
+        }
+    }
+
     /* --- the paged cache's write side --- */
     kv_store_case(pl, "kv_store_bf16", "bf16");
     kv_store_case(pl, "kv_store_bf16", "bf16", true);

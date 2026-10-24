@@ -163,6 +163,8 @@ set(R4D_UNITS
   "r4d_quant_act_i8|"
   "r4d_rmsnorm_quant_i8|"
   "r4d_qkv_norm_rope|"
+  # A weight read into the on-die cache beside a collective (the prefetch op; upstream v1.11.0).
+  "r4d_prefetch|"
   "r4d_gelu_mul_quant_i8|"
   "r4d_had_quant_act_i8|"
   "r4d_rmsnorm_had_quant_i8|"

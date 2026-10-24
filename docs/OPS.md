@@ -781,6 +781,22 @@ tiled rows over row tiles that outrank them: a WMMA shrink whose summation order
 and `R`, and an expand that stages `lora_b[s]` in LDS for a tile of rows and computes libref's
 bytes).
 
+### `prefetch` (device-only)
+
+| op | params | operands |
+|---|---|---|
+| `prefetch` | `bytes` | `w`w, `w1`w?, `w2`w?, `w3`w?, `w4`w?, `w5`w?, `w6`w?, `w7`w? |
+
+Reads the leading bytes of its weights' stored forms, `w` first and then each present `wN` in
+order, `bytes` in all, and writes nothing, so kernels that stream those weights next find the bytes
+in the on-die cache (64 MB on gfx1201). Each weight gives at most what its tensor states (its
+extents times its dtype's width; one whose dtype states no width is skipped). It is issued on the
+second lane beside a collective that leaves the card's memory idle (`rad_lane`); on the same lane
+it would only add its own time. Its layout hook answers RAD_LAYOUT_ANY (abi/rad_abi.h): it takes
+the bytes as each weight's own kernels stored them and claims no form. It changes no value.
+Upstream (v1.11.0) declares one weight; the seven optional ones are MAINLOBE's, so that the one
+read beside an all-reduce can cover a connection's mixing matrices and the GEMM after them.
+
 ## Attention
 
 | op | params | operands |
