@@ -286,8 +286,8 @@ int host_lora_expand(const RadArgs* a) {
     return RAD_OK;
 }
 
-/* ---- two host pieces of libr4d the emulated units call and r4d_emu does not build: the row
- * table's tuned-point reader (r4d_rows.cpp) and the copy-engine row copy (r4d_ar_entry.hip).
+/* ---- host pieces of libr4d the emulated units call and r4d_emu does not build: the row table's
+ * tuned-point readers (r4d_rows.cpp) and the copy-engine row copy (r4d_ar_entry.hip).
  *
  * r4d_cfg_gemm answers the skinny GEMM's axis defaults (tGemmSkinny), what an untuned install runs:
  * r4d_moe.hip's fused router reads it through cfg_for. r4d_p2p_copy2d is `cast`'s copy
@@ -300,6 +300,13 @@ extern "C" void r4d_cfg_gemm(const RadArgs*, R4dGemmCfg* out) {
     out->mb = 0;
     out->npw = 1;
     out->nt = 1;
+}
+/* MAINLOBE: row_topk's tuned point (r4d_rowtopk_bf16.hip, tTopk), the axis defaults: chunks of
+ * 2048 columns, eight candidates a lane in stage 1, a chunk keeping R. */
+extern "C" void r4d_cfg_topk(const RadArgs*, R4dTopkCfg* out) {
+    out->rc  = 0;
+    out->nch = 0;
+    out->pt1 = 8;
 }
 extern "C" int r4d_p2p_copy2d(long dst, long src, long dpitch, long spitch, long width,
                               long height, long) {

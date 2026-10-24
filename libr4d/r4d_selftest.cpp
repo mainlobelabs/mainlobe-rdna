@@ -42,6 +42,7 @@
 #include "r4d_fp8_lm.h"
 #include "rad_encoding.h"
 #include "rad_philox.h"
+#include "rad_sample.h"
 #include "rad_yarn.h"
 
 #include <dlfcn.h>
@@ -14969,6 +14970,393 @@ static void hc_read_one(const Plugin& pl, int64_t M, bool inject, bool quant, bo
        bad.empty() ? fmt("%zu of %lld x values written non-zero", nz, (long long)(M * n)) : bad);
 }
 
+/* ==================================== MAINLOBE: cheaper drafting and verify (mainlobe/DRAFT.md)
+ *
+ * On the card, each new launch against the launches it replaces, byte for byte:
+ *   draft_select       against rowtopk_bf16 + logit_rerank(_i8) at R and at 8, over a head of
+ *                      Flash-Next's shard (124160 rows of 2560) and a small one, int8 and E4M3;
+ *   rowtopk_merge run  against a host model of the merge over the runs' first R pairs;
+ *   sample_topk sel 1  against sel 0 at Flash-Next's shard, every byte of every output.
+ * --perfdraft M times both: a draft round's candidate step (old chain, draft_select) and the
+ * verify's sampler stages the RADIANCE_VERIFY_FAST arm changes, at M rows. */
+#ifdef RAD_HAVE_HIP
+namespace dsel {
+
+uint64_t g_rs = 0x9E3779B97F4A7C15ull;
+uint64_t rnd() { g_rs ^= g_rs << 13; g_rs ^= g_rs >> 7; g_rs ^= g_rs << 17; return g_rs; }
+
+/* One prepared launch, issued again and again (perf) or once (checks). */
+struct Call {
+    const RadKernelInfo*   r = nullptr;
+    std::vector<RadTensor> ts;
+    std::vector<RadParam>  ps;
+    RadArgs                a{};
+    bool prep() {
+        if (!r) return false;
+        std::memset(&a, 0, sizeof a);
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        a.world_size = 1;
+        if (r->scratch) {
+            const int64_t need = r->scratch(&a);
+            if (need < 0) return false;
+            if (need > 0) { a.scratch = dalloc((size_t)need); a.scratch_bytes = need; }
+        }
+        return true;
+    }
+    int go(hipStream_t s) { return r->launch(&a, (RadStream)s); }
+};
+
+/* A head of N rows as the lm_head layout hooks store it (r4d_fp8_lm.h): K codes, K/128 bf16 scales,
+ * padding to 16 bytes. */
+struct Head { int64_t N = 0, K = 0, ld = 0; bool i8 = true; void* d = nullptr; };
+Head head(int64_t N, int64_t K, bool i8) {
+    Head h; h.N = N; h.K = K; h.i8 = i8; h.ld = r4d_fp8::lm_row_bytes(K);
+    std::vector<uint8_t> w((size_t)(N * h.ld), 0);
+    for (int64_t r = 0; r < N; ++r) {
+        uint8_t* row = w.data() + r * h.ld;
+        for (int64_t k = 0; k < K; ++k) {
+            const uint64_t x = rnd();
+            row[k] = i8 ? (uint8_t)(int8_t)((int)(x % 255) - 127) : (uint8_t)((x % 0x7e) | ((x >> 8) & 0x80));
+        }
+        uint16_t* s = (uint16_t*)(row + K);
+        for (int64_t g = 0; g < K / 128; ++g)
+            s[g] = h_to_bf16(std::ldexp(1.0f + 0.125f * (float)(rnd() % 8), i8 ? -9 : -4));
+    }
+    h.d = dalloc(w.size());
+    if (h.d) st_memcpy(h.d, w.data(), w.size(), hipMemcpyHostToDevice);
+    return h;
+}
+/* bf16 on the card, many values repeated (the coarse plane's ties). */
+void* bf16_plane(int64_t n, float scale, int64_t levels, std::vector<uint16_t>* host = nullptr) {
+    std::vector<uint16_t> v((size_t)n);
+    for (auto& e : v) e = h_to_bf16(scale * (float)((int64_t)(rnd() % (uint64_t)(2 * levels + 1)) - levels) / (float)levels);
+    void* d = dalloc(v.size() * 2);
+    if (d) st_memcpy(d, v.data(), v.size() * 2, hipMemcpyHostToDevice);
+    if (host) *host = std::move(v);
+    return d;
+}
+uint64_t tkey(uint16_t bf, uint32_t idx) {
+    uint32_t u = (uint32_t)bf << 16;
+    u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return ((uint64_t)u << 32) | (uint32_t)(0xFFFFFFFFu - idx);
+}
+uint32_t fb(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+int32_t pid(const float* p) { int32_t i; std::memcpy(&i, p, 4); return i; }
+
+Call topk(const Plugin& pl, void* y, int64_t M, int64_t N, int64_t R, int64_t voff, void* pairs) {
+    Call c; c.r = find(pl, "rowtopk_bf16");
+    c.ts = { T(y, RAD_BF16, { M, N }), T(dalloc((size_t)(M * R * 4)), RAD_I32, { M, R }),
+             T(dalloc((size_t)(M * R * 4)), RAD_F32, { M, R }) };
+    if (pairs) c.ts.push_back(T(pairs, RAD_F32, { M, R, 2 }));
+    c.ps = { PI("M", M), PI("N", N), PI("R", R), PI("vocab_off", voff), PS("dtype", "bf16") };
+    return c;
+}
+Call rerank(const Plugin& pl, const Head& h, void* x, void* in, int64_t M, int64_t R, int64_t voff,
+            void* pairs) {
+    Call c; c.r = find(pl, h.i8 ? "logit_rerank_i8" : "logit_rerank");
+    c.ts = { T(x, RAD_BF16, { M, h.K }), T(h.d, h.i8 ? RAD_I8 : RAD_F8E4M3, { h.N, h.K }),
+             T(in, RAD_I32, { M, R }), T(dalloc((size_t)(M * R * 4)), RAD_I32, { M, R }),
+             T(dalloc((size_t)(M * R * 4)), RAD_F32, { M, R }) };
+    if (pairs) c.ts.push_back(T(pairs, RAD_F32, { M, R, 2 }));
+    c.ps = { PI("M", M), PI("R", R), PI("n_vocab", h.N), PI("n_embd", h.K), PI("vocab_off", voff),
+             PS("dtype", "bf16") };
+    return c;
+}
+Call select(const Plugin& pl, const Head& h, void* x, void* y, int64_t M, int64_t R, int64_t G,
+            int64_t voff, void* pairs) {
+    Call c; c.r = find(pl, h.i8 ? "draft_select_i8" : "draft_select");
+    c.ts = { T(x, RAD_BF16, { M, h.K }), T(h.d, h.i8 ? RAD_I8 : RAD_F8E4M3, { h.N, h.K }),
+             T(y, RAD_BF16, { M, h.N }), T(pairs, RAD_F32, { M, R, 2 }) };
+    c.ps = { PI("M", M), PI("N", h.N), PI("R", R), PI("G", G), PI("n_vocab", h.N),
+             PI("n_embd", h.K), PI("vocab_off", voff), PS("dtype", "bf16") };
+    return c;
+}
+Call merge(const Plugin& pl, void* g, int64_t M, int64_t R, int64_t W, int64_t run, void* idx,
+           void* val, int64_t pitch) {
+    Call c; c.r = find(pl, "rowtopk_merge");
+    c.ts = { T(g, RAD_F32, { M, W * (run ? run : R), 2 }), T(idx, RAD_I32, { M, pitch }),
+             T(val, RAD_F32, { M, pitch }) };
+    c.ps = { PI("M", M), PI("R", R), PI("world_size", W), PS("dtype", "bf16") };
+    if (run) c.ps.push_back(PI("run", run));
+    return c;
+}
+template <class V> V back(void* d, size_t n) {
+    V v(n);
+    st_memcpy(v.data(), d, n * sizeof(typename V::value_type), hipMemcpyDeviceToHost);
+    return v;
+}
+
+/* draft_select against rowtopk_bf16 + logit_rerank at R (and the host's key order at R > 32) and
+ * rowtopk_bf16 + logit_rerank at 8 for its first pair. */
+void select_check(const Plugin& pl, bool i8, int64_t M, int64_t N, int64_t K, int64_t R,
+                  int64_t voff) {
+    const std::string tag = fmt("draft_select%s == rowtopk + logit_rerank, M %lld N %lld K %lld R %lld voff %lld",
+                                i8 ? "_i8" : "", (long long)M, (long long)N, (long long)K, (long long)R,
+                                (long long)voff);
+    const Head h = head(N, K, i8);
+    std::vector<uint16_t> yh;
+    void* d_x = bf16_plane(M * K, 1.5f, 1000);
+    void* d_y = bf16_plane(M * N, 8.0f, 64, &yh);
+    void* d_p = dalloc((size_t)(M * R * 8));
+    if (!h.d || !d_x || !d_y || !d_p) { ok(tag.c_str(), false, "hipMalloc failed"); return; }
+    Call s = select(pl, h, d_x, d_y, M, R, 8, voff, d_p);
+    if (!s.prep() || s.go(nullptr) != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+        ok(tag.c_str(), false, "draft_select launch"); return;
+    }
+    const std::vector<float> got = back<std::vector<float>>(d_p, (size_t)(M * R * 2));
+    /* The coarse order: the host's sort of row_topk's key (and row_topk's own at R <= 32). */
+    std::vector<int32_t> host((size_t)(M * R), -1);
+    for (int64_t m = 0; m < M; ++m) {
+        std::vector<std::pair<uint64_t, int32_t>> k((size_t)N);
+        for (int64_t c = 0; c < N; ++c) k[(size_t)c] = { tkey(yh[(size_t)(m * N + c)], (uint32_t)c), (int32_t)(c + voff) };
+        std::partial_sort(k.begin(), k.begin() + std::min(R, N), k.end(),
+                          [](auto& a, auto& b) { return a.first > b.first; });
+        for (int64_t r = 0; r < std::min(R, N); ++r) host[(size_t)(m * R + r)] = k[(size_t)r].second;
+    }
+    int64_t bad = 0;
+    std::string why;
+    if (R <= 32) {
+        Call t = topk(pl, d_y, M, N, R, voff, nullptr);
+        if (!t.prep() || t.go(nullptr) != RAD_OK || st_stream_sync(nullptr) != hipSuccess) { ok(tag.c_str(), false, "rowtopk launch"); return; }
+        const std::vector<int32_t> ti = back<std::vector<int32_t>>(t.ts[1].data, (size_t)(M * R));
+        for (size_t i = 0; i < ti.size(); ++i) bad += ti[i] != host[i];
+        if (bad) why = "rowtopk disagrees with the host's key order";
+    }
+    /* Scores: logit_rerank over the coarse candidates, 32 a call. */
+    std::vector<std::vector<std::pair<int32_t, uint32_t>>> sc((size_t)M);
+    for (int64_t r0 = 0; r0 < R; r0 += 32) {
+        const int64_t rr = std::min<int64_t>(32, R - r0);
+        std::vector<int32_t> in((size_t)(M * rr));
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t r = 0; r < rr; ++r) in[(size_t)(m * rr + r)] = host[(size_t)(m * R + r0 + r)];
+        void* d_in = dalloc(in.size() * 4);
+        st_memcpy(d_in, in.data(), in.size() * 4, hipMemcpyHostToDevice);
+        Call c = rerank(pl, h, d_x, d_in, M, rr, voff, nullptr);
+        if (!c.prep() || c.go(nullptr) != RAD_OK || st_stream_sync(nullptr) != hipSuccess) { ok(tag.c_str(), false, "logit_rerank launch"); return; }
+        const auto oi = back<std::vector<int32_t>>(c.ts[3].data, in.size());
+        const auto ov = back<std::vector<float>>(c.ts[4].data, in.size());
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t r = 0; r < rr; ++r) sc[(size_t)m].push_back({ oi[(size_t)(m * rr + r)], fb(ov[(size_t)(m * rr + r)]) });
+    }
+    /* The greedy chain's first entry. */
+    Call t8 = topk(pl, d_y, M, N, 8, voff, nullptr);
+    if (!t8.prep() || t8.go(nullptr) != RAD_OK) { ok(tag.c_str(), false, "rowtopk 8 launch"); return; }
+    Call g8 = rerank(pl, h, d_x, t8.ts[1].data, M, 8, voff, nullptr);
+    if (!g8.prep() || g8.go(nullptr) != RAD_OK || st_stream_sync(nullptr) != hipSuccess) { ok(tag.c_str(), false, "logit_rerank 8 launch"); return; }
+    const auto gi = back<std::vector<int32_t>>(g8.ts[3].data, (size_t)(M * 8));
+    const auto gv = back<std::vector<float>>(g8.ts[4].data, (size_t)(M * 8));
+    for (int64_t m = 0; m < M; ++m) {
+        const float* row = got.data() + m * R * 2;
+        if (pid(row) != gi[(size_t)(m * 8)] || fb(row[1]) != fb(gv[(size_t)(m * 8)])) {
+            ++bad; if (why.empty()) why = fmt("row %lld: pair 0 is not the greedy chain's first", (long long)m);
+        }
+        std::vector<int32_t> rest, want;
+        for (int64_t c = 0; c < R; ++c) {
+            const int32_t id = pid(row + c * 2);
+            bool found = false;
+            for (const auto& e : sc[(size_t)m]) if (e.first == id) { found = e.second == fb(row[c * 2 + 1]); break; }
+            if (!found) { ++bad; if (why.empty()) why = fmt("row %lld: pair %lld's score is not logit_rerank's", (long long)m, (long long)c); }
+            if (c > 0) rest.push_back(id);
+            if (host[(size_t)(m * R + c)] != pid(row)) want.push_back(host[(size_t)(m * R + c)]);
+        }
+        if (rest != want) { ++bad; if (why.empty()) why = fmt("row %lld: pairs 1.. not in row_topk's order", (long long)m); }
+    }
+    ok(tag.c_str(), bad == 0, why);
+    dfree_all();
+}
+
+/* rowtopk_merge's `run`: the first R of each rank's run, at the outputs' own pitch. */
+void merge_run_check(const Plugin& pl) {
+    for (const int64_t W : { (int64_t)2, (int64_t)3 }) {
+        const int64_t M = 8, R = W == 2 ? 1 : 2, run = W == 2 ? 32 : 5, pitch = W == 2 ? 8 : 4;
+        const std::string tag = fmt("rowtopk_merge run %lld, R %lld over %lld ranks, pitch %lld == host model",
+                                    (long long)run, (long long)R, (long long)W, (long long)pitch);
+        std::vector<float> g((size_t)(M * W * run * 2));
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t j = 0; j < W * run; ++j) {
+                int32_t id = (int32_t)(1000 * m + j);
+                if (j % 7 == 3) id = -1;
+                std::memcpy(&g[(size_t)((m * W * run + j) * 2)], &id, 4);
+                g[(size_t)((m * W * run + j) * 2 + 1)] = (float)((int)(rnd() % 13) - 6) * 0.25f + 0.0f;
+            }
+        void* d_g = dalloc(g.size() * 4);
+        void* d_i = dalloc((size_t)(M * pitch * 4));
+        void* d_v = dalloc((size_t)(M * pitch * 4));
+        st_memcpy(d_g, g.data(), g.size() * 4, hipMemcpyHostToDevice);
+        st_memset(d_i, 0x7f, (size_t)(M * pitch * 4));
+        st_memset(d_v, 0x7f, (size_t)(M * pitch * 4));
+        Call c = merge(pl, d_g, M, R, W, run, d_i, d_v, pitch);
+        if (!c.prep() || c.go(nullptr) != RAD_OK || st_stream_sync(nullptr) != hipSuccess) { ok(tag.c_str(), false, "launch"); continue; }
+        const auto oi = back<std::vector<int32_t>>(d_i, (size_t)(M * pitch));
+        const auto ov = back<std::vector<float>>(d_v, (size_t)(M * pitch));
+        int64_t bad = 0;
+        for (int64_t m = 0; m < M; ++m) {
+            std::vector<std::pair<float, int32_t>> cand;
+            for (int64_t w = 0; w < W; ++w)
+                for (int64_t r = 0; r < R; ++r) {
+                    const float* e = &g[(size_t)((m * W * run + w * run + r) * 2)];
+                    if (pid(e) >= 0) cand.push_back({ e[1], pid(e) });
+                }
+            std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+            for (int64_t r = 0; r < R; ++r) {
+                const int32_t want = r < (int64_t)cand.size() ? cand[(size_t)r].second : -1;
+                bad += oi[(size_t)(m * pitch + r)] != want;
+                if (want >= 0) bad += ov[(size_t)(m * pitch + r)] != cand[(size_t)r].first;
+            }
+            for (int64_t r = R; r < pitch; ++r) bad += oi[(size_t)(m * pitch + r)] != 0x7f7f7f7f;
+        }
+        ok(tag.c_str(), bad == 0, fmt("%lld wrong entries", (long long)bad));
+        dfree_all();
+    }
+}
+
+/* sample_topk at `sel` 1 against `sel` 0, every byte, at Flash-Next's shard. */
+void topk_sel_check(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "sample_topk_f32");
+    if (!r) { ok("sample_topk sel 1 == sel 0", false, "row absent"); return; }
+    for (const int64_t nc : { (int64_t)1024, (int64_t)64 })
+        for (int over = 0; over < 2; ++over) {
+            const int64_t nv = over ? 65536 : 124160;
+            const int32_t ks[] = { 20, 1, 2, 64, 256, 300, 0, 7, 20, 20, 20, 20 };
+            const int64_t M = (int64_t)(sizeof ks / sizeof ks[0]);
+            std::vector<float> lg((size_t)(M * nv));
+            for (int64_t m = 0; m < M; ++m)
+                for (int64_t c = 0; c < nv; ++c) {
+                    float v = (float)((int)(rnd() % 801) - 400) / 32.0f;
+                    if (m == 8 && c % 5 == 0) v = -INFINITY;
+                    if (m == 10) v = 1.5f;
+                    if (over && m == 0) {
+                        const int64_t t = (c / 4) % 1024;
+                        v = t < 19 ? 50.0f - (float)t : -1.0f - (float)(c % 89) * 0.01f;
+                    }
+                    lg[(size_t)(m * nv + c)] = v;
+                }
+            std::vector<RadSampleParams> sp((size_t)M);
+            for (int64_t m = 0; m < M; ++m) {
+                std::memset(&sp[(size_t)m], 0, sizeof(RadSampleParams));
+                sp[(size_t)m].top_k = ks[m]; sp[(size_t)m].temp = 1.0f;
+                if (m == 9) sp[(size_t)m].flags = RAD_SP_GREEDY;
+            }
+            void* d_lg = dalloc(lg.size() * 4);
+            void* d_sp = dalloc(sp.size() * sizeof(RadSampleParams));
+            st_memcpy(d_lg, lg.data(), lg.size() * 4, hipMemcpyHostToDevice);
+            st_memcpy(d_sp, sp.data(), sp.size() * sizeof(RadSampleParams), hipMemcpyHostToDevice);
+            std::vector<uint8_t> out[2];
+            for (int sel = 0; sel < 2; ++sel) {
+                void* d_ci = dalloc((size_t)(M * nc * 4));
+                void* d_cv = dalloc((size_t)(M * nc * 4));
+                void* d_pr = dalloc((size_t)(M * nc * 8));
+                st_memset(d_ci, 0x5a, (size_t)(M * nc * 4));
+                st_memset(d_cv, 0x5a, (size_t)(M * nc * 4));
+                st_memset(d_pr, 0x5a, (size_t)(M * nc * 8));
+                const int rc = launch_row(r, { T(d_lg, RAD_F32, { M, nv }),
+                                               T(d_sp, RAD_U32, { M, (int64_t)(sizeof(RadSampleParams) / 4) }),
+                                               T(d_ci, RAD_I32, { M, nc }), T(d_cv, RAD_F32, { M, nc }),
+                                               T(d_pr, RAD_U32, { M, 2 * nc }) },
+                                          { PI("M", M), PI("n_vocab", nv), PI("vocab_off", 124160),
+                                            PI("sel", sel) });
+                if (rc != RAD_OK) { ok("sample_topk sel launch", false, fmt("rc %d sel %d", rc, sel)); return; }
+                out[sel].resize((size_t)(M * nc * 16));
+                st_memcpy(out[sel].data(), d_ci, (size_t)(M * nc * 4), hipMemcpyDeviceToHost);
+                st_memcpy(out[sel].data() + M * nc * 4, d_cv, (size_t)(M * nc * 4), hipMemcpyDeviceToHost);
+                st_memcpy(out[sel].data() + M * nc * 8, d_pr, (size_t)(M * nc * 8), hipMemcpyDeviceToHost);
+            }
+            ok(fmt("sample_topk sel 1 == sel 0 byte for byte, n_vocab %lld n_cand %lld%s", (long long)nv,
+                   (long long)nc, over ? ", the fast path overflowing" : "").c_str(), out[0] == out[1]);
+            dfree_all();
+        }
+}
+
+/* --perfdraft M [iters]: a draft round's candidate step at Flash-Next's shard (124160 rows of the
+ * int8 head at 2560) over M drafting rows, and the verify's sampler stages over M rows. Each chain
+ * back to back on one stream; the gathers between ranks are not in it (one card). */
+void perf(const Plugin& pl, int64_t M, int iters) {
+    if (iters <= 0) iters = 50;
+    const int64_t N = 124160, K = 2560;
+    const Head h = head(N, K, true);
+    void* d_x = bf16_plane(M * K, 1.5f, 1000);
+    void* d_y = bf16_plane(M * N, 8.0f, 64);
+    void* p8 = dalloc((size_t)(M * 8 * 8));
+    void* p32 = dalloc((size_t)(M * 32 * 8));
+    void* p64 = dalloc((size_t)(M * 64 * 8));
+    void* g16 = dalloc((size_t)(M * 16 * 8));
+    void* g64 = dalloc((size_t)(M * 64 * 8));
+    void* g128 = dalloc((size_t)(M * 128 * 8));
+    void* d_i = dalloc((size_t)(M * 8 * 4));
+    void* d_v = dalloc((size_t)(M * 8 * 4));
+    if (!h.d || !d_x || !d_y || !g128) { ok("--perfdraft allocation", false); return; }
+    hipStream_t hs = nullptr;
+    if (hipStreamCreate(&hs) != hipSuccess) { ok("--perfdraft stream", false); return; }
+    /* Old: the greedy chain (row_topk 8 with pairs, logit_rerank 8, row_topk_merge 8 over two
+     * ranks' pairs) and the wide chain (row_topk 32, logit_rerank 32 with pairs). */
+    Call t8 = topk(pl, d_y, M, N, 8, N, p8), r8 = rerank(pl, h, d_x, nullptr, M, 8, N, p8);
+    Call m8 = merge(pl, g16, M, 8, 2, 0, d_i, d_v, 8);
+    Call t32 = topk(pl, d_y, M, N, 32, N, nullptr), r32 = rerank(pl, h, d_x, nullptr, M, 32, N, p32);
+    r8.ts[2] = t8.ts[1];  r8.ts[3] = t8.ts[1];  r8.ts[4] = t8.ts[2];     /* in place, as the head runs it */
+    r32.ts[2] = t32.ts[1]; r32.ts[3] = t32.ts[1]; r32.ts[4] = t32.ts[2];
+    /* New: draft_select at 32 (and 64, a support of 128) and the run's merge. */
+    Call s32 = select(pl, h, d_x, d_y, M, 32, 8, N, p32), s64 = select(pl, h, d_x, d_y, M, 64, 8, N, p64);
+    Call mr32 = merge(pl, g64, M, 1, 2, 32, d_i, d_v, 8), mr64 = merge(pl, g128, M, 1, 2, 64, d_i, d_v, 8);
+    for (Call* c : { &t8, &r8, &m8, &t32, &r32, &s32, &s64, &mr32, &mr64 })
+        if (!c->prep()) { ok("--perfdraft prep", false, c->r ? c->r->name : "row absent"); return; }
+    auto timed = [&](std::initializer_list<Call*> chain) {
+        for (int w = 0; w < 3; ++w) for (Call* c : chain) c->go(hs);
+        if (st_stream_sync(hs) != hipSuccess) return -1.0;
+        return st_time_us([&](int) { for (Call* c : chain) c->go(hs); }, iters, hs);
+    };
+    std::printf("a draft round's candidates, Flash-Next's shard (124160 x 2560, int8 head), M=%lld, %s:\n",
+                (long long)M, g_cold > 0 ? fmt("cold %lld MiB", (long long)(g_cold >> 20)).c_str() : "warm");
+    const double a = timed({ &t8 }), b = timed({ &r8 }), c = timed({ &m8 }), d = timed({ &t32 }),
+                 e = timed({ &r32 });
+    const double old = timed({ &t8, &r8, &m8, &t32, &r32 });
+    const double sel32 = timed({ &s32 }), sel64 = timed({ &s64 });
+    const double new32 = timed({ &s32, &mr32 }), new64 = timed({ &s64, &mr64 });
+    std::printf("    row_topk 8 %8.2f   logit_rerank 8 %8.2f   row_topk_merge 8 %8.2f   row_topk 32 %8.2f   logit_rerank 32 %8.2f us\n",
+                a, b, c, d, e);
+    std::printf("    old chains           %8.2f us a round (+ two all_gathers, 16 and 64 pairs a row)\n", old);
+    std::printf("    draft_select 32      %8.2f us, with the run's merge %8.2f us (+ one all_gather, 64 pairs)  %.2fx\n",
+                sel32, new32, new32 > 0 ? old / new32 : 0.0);
+    std::printf("    draft_select 64      %8.2f us, with the run's merge %8.2f us (+ one all_gather, 128 pairs)\n",
+                sel64, new64);
+
+    /* The verify's sampler stages over M rows of the shard's f32 logits at top_k 20 and
+     * temperature 1: sample_temp (which RADIANCE_VERIFY_FAST skips when no row is scaled) and
+     * sample_topk at sel 0 and 1. */
+    const RadKernelInfo* rt = find(pl, "sample_temp_f32");
+    const RadKernelInfo* rk = find(pl, "sample_topk_f32");
+    if (!rt || !rk) { skip("verify sampler timing", "row absent"); (void)hipStreamDestroy(hs); return; }
+    std::vector<float> lg((size_t)(M * N));
+    for (auto& v : lg) v = (float)((int)(rnd() % 4001) - 2000) / 200.0f;
+    std::vector<RadSampleParams> sp((size_t)M);
+    for (auto& p : sp) { std::memset(&p, 0, sizeof p); p.top_k = 20; p.temp = 1.0f; p.top_p = 0.95f; }
+    void* d_lg = dalloc(lg.size() * 4);
+    void* d_sp = dalloc(sp.size() * sizeof(RadSampleParams));
+    st_memcpy(d_lg, lg.data(), lg.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_sp, sp.data(), sp.size() * sizeof(RadSampleParams), hipMemcpyHostToDevice);
+    const int64_t nc = 1024;
+    Call tmp; tmp.r = rt;
+    tmp.ts = { T(d_lg, RAD_F32, { M, N }), T(d_sp, RAD_U32, { M, (int64_t)(sizeof(RadSampleParams) / 4) }) };
+    tmp.ps = { PI("M", M), PI("n_vocab", N) };
+    Call tk[2];
+    for (int s = 0; s < 2; ++s) {
+        tk[s].r = rk;
+        tk[s].ts = { T(d_lg, RAD_F32, { M, N }), T(d_sp, RAD_U32, { M, (int64_t)(sizeof(RadSampleParams) / 4) }),
+                     T(dalloc((size_t)(M * nc * 4)), RAD_I32, { M, nc }), T(dalloc((size_t)(M * nc * 4)), RAD_F32, { M, nc }),
+                     T(dalloc((size_t)(M * nc * 8)), RAD_U32, { M, 2 * nc }) };
+        tk[s].ps = { PI("M", M), PI("n_vocab", N), PI("vocab_off", N), PI("sel", s) };
+    }
+    if (!tmp.prep() || !tk[0].prep() || !tk[1].prep()) { ok("--perfdraft sampler prep", false); (void)hipStreamDestroy(hs); return; }
+    const double tt = timed({ &tmp }), k0 = timed({ &tk[0] }), k1 = timed({ &tk[1] });
+    std::printf("verify sampler, M=%lld rows of 124160 f32 logits, top_k 20, temperature 1:\n", (long long)M);
+    std::printf("    sample_temp (nothing to scale)  %8.2f us   sample_topk sel 0 %8.2f us   sel 1 %8.2f us  %.2fx\n",
+                tt, k0, k1, k1 > 0 ? k0 / k1 : 0.0);
+    (void)hipStreamDestroy(hs);
+}
+
+}  /* namespace dsel */
+#endif
+
 /* --perfhc1 M [iters]: the split launches against the one launch (each up-product width) at M
  * rows and Qwen3.8-Flash-Next's shape, as a decode step issues its reads: back to back on one
  * stream over kConn connections' weights, more than the last-level cache holds, so every read
@@ -25038,6 +25426,13 @@ static void device_phase(const Plugin& pl) {
                 run_case(r, ts, ps);
             }
         }
+#ifdef RAD_HAVE_HIP
+        /* MAINLOBE: sample_topk's threshold-first form (`sel` 1) against its radix select. */
+        if (sel("sample_topk_f32")) {
+            if (!g_case) std::printf("\nsample_topk at sel 1, against sel 0\n");
+            dsel::topk_sel_check(pl);
+        }
+#endif
     }
 
     /* --- quantiser and the fusions --- */
@@ -25172,6 +25567,21 @@ static void device_phase(const Plugin& pl) {
             }
         }
         rowtopk_shard_case(pl);
+#ifdef RAD_HAVE_HIP
+        /* MAINLOBE: the draft head's candidates in one launch (draft_select), against the
+         * rowtopk + logit_rerank chains, at Flash-Next's shard and a small head; and the merge's
+         * `run` that takes the greedy column from the ranks' runs. */
+        if (sel("draft_select_i8") || sel("draft_select")) {
+            const bool i8 = !g_case || !std::strcmp(g_case, "draft_select_i8");
+            if (!g_case) std::printf("\ndraft_select, against row_topk + logit_rerank\n");
+            dsel::select_check(pl, i8, 3, 124160, 2560, 32, 124160);
+            dsel::select_check(pl, i8, 8, 124160, 2560, 32, 0);
+            dsel::select_check(pl, i8, 2, 124160, 2560, 64, 124160);
+            dsel::select_check(pl, i8, 4, 4096, 256, 8, 0);
+            dsel::select_check(pl, i8, 1, 16, 128, 32, 0);
+        }
+        if (sel("rowtopk_merge")) dsel::merge_run_check(pl);
+#endif
     }
 
     /* dequant_w4_bf16's case is the w4 round trip, named for the row so the coverage check sees
@@ -26115,6 +26525,9 @@ static void usage(void) {
                 "  --perfw8 N K M [iters]:  the 8-bit trunk GEMMs -- block E4M3 W8A8 and the int8\n"
                 "             rows -- at one shape, each with its TFLOP/s.\n"
                 "  --perfw2 N K M [iters]:  the int2 DFlash2 draft head at every variant it has.\n"
+                "  --perfdraft M [iters]:  MAINLOBE: a draft round's candidates at Flash-Next's shard\n"
+                "             (row_topk + logit_rerank chains against draft_select) and the verify's\n"
+                "             sample_temp and sample_topk (sel 0 and 1) over M rows (mainlobe/DRAFT.md).\n"
                 "  --perfhc1 M [iters]:  MAINLOBE: hc_read_e4m3 at Qwen3.8-Flash-Next's shape and M\n"
                 "             decode rows, the split launches against the one launch (tunable\n"
                 "             `launch` 1, each `upw`), over 24 connections' weights back to back.\n"
@@ -26220,6 +26633,8 @@ int main(int argc, char** argv) {
     int hc_it = 20;
     long long hc1_m = 0;
     int hc1_it = 20;
+    long long dr_m = 0;
+    int dr_it = 50;
     long long moe_m = 0, moe_e = 512, moe_k = 10;
     int moe_pool = 0;
     int moe_it = 20;
@@ -26400,6 +26815,11 @@ int main(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) mx_e = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) mx_k = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) mx_skew = argv[++i];
+        } else if (!std::strcmp(argv[i], "--perfdraft")) {
+            /* MAINLOBE: a draft round's candidate step and the verify's sampler stages. */
+            if (i + 1 >= argc) { usage(); return 2; }
+            dr_m = std::strtoll(argv[++i], nullptr, 0);
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) dr_it = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--perfhc1")) {
             /* MAINLOBE: the gated residual's decode read, split against one launch. */
             if (i + 1 >= argc) { usage(); return 2; }
@@ -26497,6 +26917,16 @@ int main(int argc, char** argv) {
         dfree_all();
 #else
         skip("gated residual read timing", "built without HIP");
+#endif
+        return 0;
+    }
+    if (dr_m) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        dsel::perf(pl, dr_m, dr_it);
+        dfree_all();
+#else
+        skip("draft candidate and verify sampler timing", "built without HIP");
 #endif
         return 0;
     }
