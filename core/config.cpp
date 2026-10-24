@@ -161,7 +161,8 @@ static const Flag g_flags[] = {
     "                                    top_p over the head's rescored candidates) and verifies by\n"
     "                                    min(1, p/q) with a residual draw. Both are exact. Default greedy" },
     { "--draft-support",      "N",      "sampled drafts: candidates rescored a draft row over all ranks,\n"
-    "                                    N / --tp a rank, at most 32 a rank. Default 64" },
+    "                                    N / --tp a rank, at most 32 a rank (64 under\n"
+    "                                    RADIANCE_DRAFT_SELECT=1). Default 64" },
     { "--draft-support-margin", "X",    "sampled drafts: q keeps at most support / X candidates (the cache\n"
     "                                    width; >= 1). Default 4" },
     { "--fused-hc-ar",        "MODE",   "off (default) | on | f32 | bf16: run a block's decode out\n"
