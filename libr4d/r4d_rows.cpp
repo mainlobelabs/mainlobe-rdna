@@ -4920,8 +4920,10 @@ static const RadConstraint cLogitsGemmFp8[] = { C_DIV("n_embd", 128), C_IN("dtyp
 #define NOTUNE nullptr, 0, nullptr
 
 /* The prefetch's workgroups. It runs beside a collective or a latency-bound kernel and should fill
- * that window's memory bandwidth without taking the compute units the other lane needs. */
-static const int64_t kPrefetchNb[] = { 64, 32, 128, 256, 16, 24, 48 };
+ * that window's memory bandwidth without taking the compute units the other lane needs. MAINLOBE
+ * arpf2: 8 and 4 too, so RADIANCE_TUNE=prefetch:nb=4 can test a read on a few compute units
+ * (mainlobe/ARPF2.md). */
+static const int64_t kPrefetchNb[] = { 64, 32, 128, 256, 16, 24, 48, 8, 4 };
 static const RadTunable tPrefetch[] = {
   { "nb", kPrefetchNb, NELEM(kPrefetchNb), 64, "workgroups of 256 lanes reading the weights" },
 };
