@@ -493,6 +493,18 @@ int     tape_set_overlap(RadTape t, int i, bool on) {
     return dev()->tape_set_overlap ? dev()->tape_set_overlap(t, i, on ? 1 : 0) : RAD_E_UNSUPPORTED;
 }
 bool    dev_integrated(int device) { return dev()->integrated && dev()->integrated(device) > 0; }
+/* MAINLOBE kernel timeline (timeline.h). */
+bool    tl_supported() { return dev()->tl_open && dev()->tl_name && dev()->tl_collect && dev()->tl_close; }
+int     tl_open_card(int device, int64_t cap) {
+    return tl_supported() ? dev()->tl_open(device, cap) : RAD_E_UNSUPPORTED;
+}
+int     tl_name_stream(RadStream s, int lane, const char* role) {
+    return dev()->tl_name ? dev()->tl_name(s, lane, role) : RAD_E_UNSUPPORTED;
+}
+int     tl_collect_card(int device, int timeout_ms, int64_t* ts_freq) {
+    return dev()->tl_collect ? dev()->tl_collect(device, timeout_ms, ts_freq) : RAD_E_UNSUPPORTED;
+}
+void    tl_close_card(int device) { if (dev()->tl_close) dev()->tl_close(device); }
 /* These getters answer "" on failure and restore the error slot, so the next
  * rad_dev_last_error reader does not see an unrelated error. `get` fills a buffer of `n` bytes. */
 template <class Get> static std::string dev_string(int n, Get get) {

@@ -63,6 +63,7 @@
 #include <vector>
 
 #include "aql.h"
+#include "timeline.h"
 #include "rad_format.h"
 #include "../rad_internal.h"
 
@@ -75,6 +76,14 @@
 namespace rad {
 
 int aql_vmem_device_of(const void* addr, int* dev);
+
+/* MAINLOBE kernel timeline: the event pool's signal ("events", below), which the submission paths
+ * hand the timeline when a packet already carries one, and its note of the record that signal
+ * times (defined with the pool). */
+namespace {
+struct Sig;
+void tl_track(Sig* g, int ord, int64_t rec);
+}
 
 namespace aql {
 namespace {
@@ -577,7 +586,11 @@ struct Stream {
     int64_t         last_sys_acq = -(int64_t)kQueuePackets;
     uint64_t        epoch = 0;                /* host epoch at the last system acquire */
     hsa_signal_t    ride{};                   /* rad_ride: the next dispatch's completion signal */
+    Sig*            ride_sig = nullptr;       /* MAINLOBE timeline: the ride's pool signal */
     bool            agent_only = false;       /* rad_xp_stream_create: never a system-scope acquire */
+    /* MAINLOBE timeline: how the files name this queue (DeviceBackend::tl_name). */
+    int8_t          tl_lane = -1;
+    const char*     tl_role = nullptr;
     std::atomic<int> gates{0};                /* closed gates (rad_stream_gate) on this queue */
     std::atomic<int> fault{0};
     char*           bounce = nullptr;         /* pinned, for pageable copies */
@@ -941,6 +954,9 @@ struct TapeRec {
      * on the queue still run. Set only where the dispatch touches nothing those packets write
      * (tape_set_overlap). */
     uint8_t  overlap = 0;
+    /* MAINLOBE timeline: the declared op the dispatch was issued for (tl::t_op), so a play is
+     * labelled as the issue was. -1 when the timeline is off. */
+    int32_t  tl_op = -1;
 };
 
 struct Tape {
@@ -975,6 +991,7 @@ void tape_note_dispatch(Stream* s, const hsa_kernel_dispatch_packet_t* p, uint16
     std::memcpy(t->karg_host.data() + off, ka, n);
     r.karg_off = (uint32_t)off;
     r.karg_len = n;
+    if (tl::on()) r.tl_op = tl::t_op;
     t->rec.push_back(r);
 }
 
@@ -1000,8 +1017,69 @@ inline int acquire_scope(Stream* s, uint64_t idx, bool forced) {
     return HSA_FENCE_SCOPE_AGENT;
 }
 
+/* ------------------------------------------------------------------ the kernel timeline (MAINLOBE)
+ *
+ * RADIANCE_TIMELINE (timeline.h, mainlobe/TIMELINE.md). Every queue has profiling on, so the packet
+ * processor writes a start and an end timestamp into the completion signal of any packet that has
+ * one. While a step in the window is issued, each packet gets one if it has none: the card's next
+ * timeline signal, used once. A packet that already carries a signal keeps it, and the signal is
+ * noted instead: a pool signal (an event record, a record riding on a played dispatch, a ride) is
+ * copied when the pool recycles it (tl_keep), a drain's when its wait returns (tl_drained).
+ *
+ * Nothing here decides a packet's barrier bit, fences or place on the queue, and a tape never holds
+ * a timeline signal: the hooks run after the tape's copy and after the bit is decided. */
+
+/* Notes the packet just written at `idx` of `s`, before its header is stored. `done` is its
+ * completion signal; `own` the pool signal `done` is, if it is one. Returns the record, or -1. */
+int64_t tl_packet(Stream* s, uint64_t idx, hsa_signal_t* done, uint64_t kobj, int32_t op, uint8_t pk,
+                  uint8_t what, bool ordered, int acq, int rel, Sig* own) {
+    const int64_t i = tl::take(s->ord);
+    if (i < 0) return -1;
+    tl::Card* c = tl::card(s->ord);
+    tl::Rec& r = c->rec[i];
+    const tl::Pass& ps = tl::t_pass;
+    r.step = ps.step;
+    r.rows = ps.rows;
+    r.seqs = ps.seqs;
+    r.draft = ps.draft;
+    r.kind = ps.kind;
+    r.q = s->id;
+    r.idx = idx;
+    r.kobj = kobj;
+    r.op = op;
+    r.pk = pk;
+    r.what = what;
+    r.ordered = ordered ? 1 : 0;
+    r.sys = (uint8_t)((acq == HSA_FENCE_SCOPE_SYSTEM ? 1 : 0) | (rel == HSA_FENCE_SCOPE_SYSTEM ? 2 : 0));
+    r.b = r.e = 0;
+    if (!done->handle && c->sig[i]) {
+        done->handle = c->sig[i];
+        r.sig = c->sig[i];
+        r.src = tl::sOwn;
+    } else {
+        r.sig = done->handle;
+        r.src = own ? tl::sPool : what == tl::wDrain ? tl::sDrain : tl::sNone;
+    }
+    r.st.store(tl::stNoted, std::memory_order_release);
+    if (own) tl_track(own, s->ord, i);
+    return i;
+}
+
+/* A drain's record takes its wait signal's timestamps, which the thread's next drain overwrites. */
+void tl_drained(int ord, int64_t rec, hsa_signal_t sig) {
+    tl::Rec* r = tl::rec(ord, rec);
+    if (!r || r->sig != sig.handle || r->st.load(std::memory_order_acquire) != tl::stNoted) return;
+    const amd_signal_t* a = reinterpret_cast<const amd_signal_t*>(sig.handle);
+    r->b = (int64_t)a->start_ts;
+    r->e = (int64_t)a->end_ts;
+    r->st.store(tl::stTicks, std::memory_order_release);
+}
+
+/* `what` and `own` are for the timeline (tl_packet): the barrier's job, and the pool signal `done`
+ * is, if it is one. `tl_rec` receives the record, -1 when none was taken. */
 int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
-            uint64_t* out_idx = nullptr) {
+            uint64_t* out_idx = nullptr, uint8_t what = tl::wNone, Sig* own = nullptr,
+            int64_t* tl_rec = nullptr) {
     s->lock();
     uint64_t idx = 0;
     const int rc = reserve(s, &idx);
@@ -1019,6 +1097,11 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
         s->last_sys_acq = (int64_t)idx;
         s->epoch = G().host_epoch.load(std::memory_order_acquire);
     }
+    const int64_t tr = tl::on() && tl::want()
+                           ? tl_packet(s, idx, &p->completion_signal, 0, -1, tl::kBarrier, what, true,
+                                       acq, rel, own)
+                           : -1;
+    if (tl_rec) *tl_rec = tr;
     publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0);
     s->unlock();
     return RAD_OK;
@@ -1068,12 +1151,19 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     if (capturing()) tape_note_dispatch(s, p, setup, ka, n, fence);
     /* Attach the ride after the tape copied the packet: a recorded packet carries no signal, and
      * a play attaches whichever ride is pending then (PlayRun::put). */
+    Sig* own = nullptr;
     if (s->ride.handle) {
         p->completion_signal = s->ride;
+        own = s->ride_sig;
         s->ride.handle = 0;
+        s->ride_sig = nullptr;
     }
     const int acq = acquire_scope(s, idx, (fence & kFenceAcquireSystem) != 0);
     const int rel = (fence & kFenceReleaseSystem) ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT;
+    /* MAINLOBE timeline: also after the tape's copy, so no tape holds a timeline signal. */
+    if (tl::on() && tl::want())
+        tl_packet(s, idx, &p->completion_signal, k->object, tl::t_op, tl::kKernel, tl::wNone, true,
+                  acq, rel, own);
     publish(s, idx, header(HSA_PACKET_TYPE_KERNEL_DISPATCH, acq, rel), setup);
     s->unlock();
     return RAD_OK;
@@ -1126,9 +1216,10 @@ struct PlayRun {
         return true;
     }
     /* `done`, when set, is the packet's completion signal and `rel_min` its minimum release
-     * scope, for a record riding on this dispatch (see a_tape_play). */
+     * scope, for a record riding on this dispatch (see a_tape_play); `done_sig` is its pool
+     * signal, for the timeline. */
     int put(const TapeRec& r, uint64_t* out_idx, hsa_signal_t done = hsa_signal_t{0},
-            int rel_min = HSA_FENCE_SCOPE_NONE) {
+            int rel_min = HSA_FENCE_SCOPE_NONE, Sig* done_sig = nullptr) {
         if (s != r.s) {
             end();
             s = r.s;
@@ -1150,7 +1241,9 @@ struct PlayRun {
          * dispatch, the ride waits for the next. */
         if (!done.handle && s->ride.handle) {
             done = s->ride;
+            done_sig = s->ride_sig;
             s->ride.handle = 0;
+            s->ride_sig = nullptr;
         }
         if (done.handle) p->completion_signal = done;
         const int acq = acquire_scope(s, idx, (r.fence & kFenceAcquireSystem) != 0);
@@ -1159,6 +1252,10 @@ struct PlayRun {
         /* A dispatch carrying a record keeps the bit: its completion must cover everything before
          * it on the queue, which an unordered dispatch's does not. */
         const bool ordered = foreign || !r.overlap || done.handle;
+        /* MAINLOBE timeline: after the bit is decided, which a timeline signal must not change. */
+        if (tl::on() && tl::want())
+            tl_packet(s, idx, &p->completion_signal, r.pkt.kernel_object, r.tl_op, tl::kKernel,
+                      tl::wNone, ordered, acq, rel, done_sig);
         const uint16_t h = header(HSA_PACKET_TYPE_KERNEL_DISPATCH, acq, rel, ordered);
         __atomic_store_n(reinterpret_cast<uint32_t*>(p), (uint32_t)h | ((uint32_t)r.pkt.setup << 16),
                          __ATOMIC_RELEASE);
@@ -1253,8 +1350,12 @@ int stream_drain(Stream* s) {
     if (!sig.handle) return RAD_E_DEVICE;
     hsa_signal_silent_store_relaxed(sig, 1);
     uint64_t idx = 0;
-    RAD_TRY(barrier(s, hsa_signal_t{0}, sig, HSA_FENCE_SCOPE_SYSTEM, HSA_FENCE_SCOPE_SYSTEM, &idx));
-    return host_wait(sig);
+    int64_t rec = -1;
+    RAD_TRY(barrier(s, hsa_signal_t{0}, sig, HSA_FENCE_SCOPE_SYSTEM, HSA_FENCE_SCOPE_SYSTEM, &idx,
+                    tl::wDrain, nullptr, &rec));
+    const int rc = host_wait(sig);
+    if (rec >= 0 && rc == RAD_OK) tl_drained(s->ord, rec, sig);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ where a pointer lives */
@@ -1493,7 +1594,29 @@ struct Sig {
     bool         irq = false;                              /* an interrupt signal */
     hsa_agent_t  agent{};                                  /* where it was recorded */
     std::vector<std::pair<uint32_t, uint64_t>> waiters;    /* queue id, packet index */
+    /* MAINLOBE timeline: the record of the packet this signal completes, as card << 40 | index,
+     * -1 for none. Its timestamps are copied there before the signal is reused (tl_keep). */
+    std::atomic<int64_t> tl{-1};
 };
+
+/* MAINLOBE timeline: `g` completes record `rec` of card `ord` (tl_packet). */
+void tl_track(Sig* g, int ord, int64_t rec) {
+    g->tl.store(((int64_t)ord << 40) | rec, std::memory_order_release);
+}
+
+/* MAINLOBE timeline: a recycled signal's timestamps, copied into the record it completed before the
+ * signal is armed again (a reused signal is timed afresh). With the pool lock held; a record the
+ * collect already settled is left alone. */
+void tl_keep(Sig* g) {
+    const int64_t key = g->tl.exchange(-1, std::memory_order_acq_rel);
+    if (key < 0) return;
+    tl::Rec* r = tl::rec((int)(key >> 40), key & (((int64_t)1 << 40) - 1));
+    if (!r || r->sig != g->h.handle || r->st.load(std::memory_order_acquire) != tl::stNoted) return;
+    const amd_signal_t* a = reinterpret_cast<const amd_signal_t*>(g->h.handle);
+    r->b = (int64_t)a->start_ts;
+    r->e = (int64_t)a->end_ts;
+    r->st.store(tl::stTicks, std::memory_order_release);
+}
 
 struct SigPool {
     std::mutex        mu;
@@ -1530,6 +1653,7 @@ Sig* sig_get(bool irq) {
         Sig* g = p.retiring.front();
         p.retiring.pop_front();
         g->waiters.clear();
+        if (g->tl.load(std::memory_order_acquire) >= 0) tl_keep(g);
         p.free[g->irq].push_back(g);
     }
     if (p.free[irq].empty()) {
@@ -1539,6 +1663,7 @@ Sig* sig_get(bool irq) {
             Sig* g = p.retiring[i];
             if (reusable(g)) {
                 g->waiters.clear();
+                if (g->tl.load(std::memory_order_acquire) >= 0) tl_keep(g);
                 p.free[g->irq].push_back(g);
             } else {
                 p.retiring[kept++] = g;
@@ -1643,7 +1768,7 @@ int a_event_record(RadEvent re, RadStream rs) {
     Sig* g = record_arm(e, s, &rel);
     if (!g) { device_set_error("rad_event_record: no signal could be made"); return RAD_E_DEVICE; }
     uint64_t idx = 0;
-    const int rc = barrier(s, hsa_signal_t{0}, g->h, HSA_FENCE_SCOPE_NONE, rel, &idx);
+    const int rc = barrier(s, hsa_signal_t{0}, g->h, HSA_FENCE_SCOPE_NONE, rel, &idx, tl::wRecord, g);
     if (rc < 0) return rc;               /* the queue faulted; the signal stays armed and unused */
     record_adopt(e, g);
     return RAD_OK;
@@ -1669,7 +1794,7 @@ int a_event_wait(RadStream rs, RadEvent re) {
      * or the host needs system scope. */
     const int acq = e->cur->agent.handle == s->agent.handle ? HSA_FENCE_SCOPE_AGENT
                                                             : HSA_FENCE_SCOPE_SYSTEM;
-    RAD_TRY(barrier(s, e->cur->h, hsa_signal_t{0}, acq, HSA_FENCE_SCOPE_NONE, &idx));
+    RAD_TRY(barrier(s, e->cur->h, hsa_signal_t{0}, acq, HSA_FENCE_SCOPE_NONE, &idx, tl::wWait));
     e->cur->waiters.emplace_back(s->id, idx);
     return RAD_OK;
 }
@@ -1852,7 +1977,7 @@ int a_tape_play(RadTape rt, int from, int to) {
                 break;
             }
             uint64_t idx = 0;
-            rc = run.put(r, &idx, g ? g->h : hsa_signal_t{0}, rel);
+            rc = run.put(r, &idx, g ? g->h : hsa_signal_t{0}, rel, g);
             if (rc < 0) break;
             bool found = false;
             for (auto& l : t->last)
@@ -2468,7 +2593,10 @@ int a_ride(RadStream rs, void** token) {
     hsa_signal_silent_store_relaxed(g->h, 1);
     s->lock();
     const bool busy = s->ride.handle != 0;
-    if (!busy) s->ride = g->h;
+    if (!busy) {
+        s->ride = g->h;
+        s->ride_sig = g;
+    }
     s->unlock();
     if (busy) {
         hsa_signal_silent_store_relaxed(g->h, 0);
@@ -2484,7 +2612,8 @@ int a_ride_wait(RadStream rs, void* token) {
     Sig* g = (Sig*)token;
     if (!s || !g) return RAD_E_INVAL;
     uint64_t idx = 0;
-    const int rc = barrier(s, g->h, hsa_signal_t{0}, HSA_FENCE_SCOPE_AGENT, HSA_FENCE_SCOPE_NONE, &idx);
+    const int rc = barrier(s, g->h, hsa_signal_t{0}, HSA_FENCE_SCOPE_AGENT, HSA_FENCE_SCOPE_NONE, &idx,
+                           tl::wRideWait);
     if (rc == RAD_OK) g->waiters.emplace_back(s->id, idx);
     sig_retire(g);
     return rc;
@@ -2529,7 +2658,7 @@ int a_stream_gate(RadStream rs, void** out) {
     hsa_signal_silent_store_relaxed(g->h, 1);
     uint64_t idx = 0;
     const int rc = barrier(s, g->h, hsa_signal_t{0}, HSA_FENCE_SCOPE_SYSTEM, HSA_FENCE_SCOPE_NONE,
-                           &idx);
+                           &idx, tl::wGate);
     if (rc < 0) {
         hsa_signal_silent_store_relaxed(g->h, 0);
         sig_retire(g);
@@ -2566,6 +2695,162 @@ int64_t a_gate_room(RadStream rs) {
     const int64_t lap = s->last_sys_acq + (int64_t)(kQueuePackets / 2) - (int64_t)s->wr;
     s->unlock();
     return std::max<int64_t>(0, std::min(cap, lap));
+}
+
+/* ---- MAINLOBE: the kernel timeline's calls (DeviceBackend::tl_*; see "the kernel timeline" above).
+ *
+ * The signals are GPU-only: no interrupt and no driver event, so they cost the process nothing but
+ * memory, and the host only ever loads their values. Each is created armed (1) and used once. */
+int a_tl_open(int ord, int64_t cap) {
+    tl::Card* c = tl::card(ord);
+    if (!c || ord >= (int)G().dev.size() || cap != c->cap) {
+        device_set_error("the timeline: card %d has no capture of %lld packets to make signals for",
+                         ord, (long long)cap);
+        return RAD_E_INVAL;
+    }
+    for (int64_t i = 0; i < cap; ++i) {
+        hsa_signal_t h{};
+        if (hsa_amd_signal_create(1, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, &h) != HSA_STATUS_SUCCESS) {
+            for (int64_t j = 0; j < i; ++j) {
+                hsa_signal_destroy(hsa_signal_t{c->sig[j]});
+                c->sig[j] = 0;
+            }
+            device_set_error("the timeline: signal %lld of %lld on card %d could not be made",
+                             (long long)i, (long long)cap, ord);
+            return RAD_E_NOMEM;
+        }
+        c->sig[i] = h.handle;
+    }
+    return RAD_OK;
+}
+
+int a_tl_name(RadStream rs, int lane, const char* role) {
+    Stream* s = ours(rs);
+    if (!s) return RAD_E_INVAL;
+    s->tl_lane = (int8_t)lane;
+    s->tl_role = role;
+    return RAD_OK;
+}
+
+/* System-clock ticks to ns, by the system timestamp frequency. */
+int64_t tl_sys_ns(uint64_t sys) {
+    const uint64_t f = G().ts_freq;
+    return f == 1000000000ull ? (int64_t)sys
+                              : (int64_t)((long double)sys * 1e9L / (long double)(f ? f : 1));
+}
+
+/* A raw GPU tick to ns on the system clock: the runtime's calibration of the card's counter (what
+ * hsa_amd_profiling_get_dispatch_time applies), then the frequency. */
+bool tl_ns(hsa_agent_t agent, int64_t tick, int64_t* ns) {
+    uint64_t sys = 0;
+    if (tick <= 0 || hsa_amd_profiling_convert_tick_to_system_domain(agent, (uint64_t)tick, &sys) !=
+                         HSA_STATUS_SUCCESS)
+        return false;
+    *ns = tl_sys_ns(sys);
+    return true;
+}
+
+/* Waits for the card's recorded packets (each taken record filled, each timed signal at 0) and
+ * reads the times still in their signals through the runtime (hsa_amd_profiling_get_dispatch_time).
+ * Records copied from a recycled signal or a drain hold raw ticks, converted as the runtime would;
+ * every runtime reading checks that conversion against its own raw ticks (Card::raw_mismatch).
+ * Then every record is in ns, and the queues and kernels are named. A packet not complete by the
+ * deadline is written untimed. */
+int a_tl_collect(int ord, int timeout_ms, int64_t* ts_freq) {
+    tl::Card* c = tl::card(ord);
+    if (!c || ord >= (int)G().dev.size()) return RAD_E_INVAL;
+    const hsa_agent_t agent = G().dev[(size_t)ord].agent;
+    const int64_t n = std::min(c->cap, c->n.load(std::memory_order_acquire));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    auto late = [&] { return std::chrono::steady_clock::now() >= deadline; };
+    auto timed_by_signal = [](const tl::Rec& r) { return r.src == tl::sOwn || r.src == tl::sPool; };
+    for (int64_t i = 0; i < n; ++i) {
+        tl::Rec& r = c->rec[i];
+        while (r.st.load(std::memory_order_acquire) == tl::stEmpty && !late()) _mm_pause();
+        if (!timed_by_signal(r)) continue;
+        while (r.st.load(std::memory_order_acquire) == tl::stNoted &&
+               hsa_signal_load_relaxed(hsa_signal_t{r.sig}) != 0 && !late())
+            _mm_pause();
+    }
+    c->raw_mismatch = 0;
+    {
+        /* Under the pool lock, so a noted pool signal is not recycled and re-armed meanwhile. */
+        SigPool& p = pool();
+        std::lock_guard<std::mutex> lk(p.mu);
+        for (int64_t i = 0; i < n; ++i) {
+            tl::Rec& r = c->rec[i];
+            if (r.st.load(std::memory_order_acquire) != tl::stNoted) continue;
+            hsa_amd_profiling_dispatch_time_t t{};
+            if (!timed_by_signal(r) || hsa_signal_load_scacquire(hsa_signal_t{r.sig}) != 0 ||
+                hsa_amd_profiling_get_dispatch_time(agent, hsa_signal_t{r.sig}, &t) != HSA_STATUS_SUCCESS ||
+                !t.start || t.end < t.start) {
+                r.st.store(tl::stUntimed, std::memory_order_release);
+                continue;
+            }
+            const amd_signal_t* a = reinterpret_cast<const amd_signal_t*>(r.sig);
+            int64_t rb = 0, re = 0;
+            if (!tl_ns(agent, (int64_t)a->start_ts, &rb) || !tl_ns(agent, (int64_t)a->end_ts, &re) ||
+                std::llabs(rb - tl_sys_ns(t.start)) > 1000 || std::llabs(re - tl_sys_ns(t.end)) > 1000)
+                ++c->raw_mismatch;
+            r.b = (int64_t)t.start;
+            r.e = (int64_t)t.end;
+            r.st.store(tl::stSystem, std::memory_order_release);
+        }
+    }
+    c->untimed = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        tl::Rec& r = c->rec[i];
+        const uint8_t st = r.st.load(std::memory_order_acquire);
+        int64_t b = 0, e = 0;
+        if (st == tl::stSystem) {
+            r.b = tl_sys_ns((uint64_t)r.b);
+            r.e = tl_sys_ns((uint64_t)r.e);
+            r.st.store(tl::stTimed, std::memory_order_release);
+        } else if (st == tl::stTicks && r.e >= r.b && tl_ns(agent, r.b, &b) && tl_ns(agent, r.e, &e)) {
+            r.b = b;
+            r.e = e;
+            r.st.store(tl::stTimed, std::memory_order_release);
+        } else if (st != tl::stTimed) {
+            r.st.store(tl::stUntimed, std::memory_order_release);
+        }
+        if (r.st.load(std::memory_order_acquire) != tl::stTimed) ++c->untimed;
+    }
+    c->queues.clear();
+    {
+        std::lock_guard<std::mutex> lk(G().streams_mu);
+        for (const Stream* s : G().streams) {
+            if (s->ord != ord) continue;
+            tl::Queue q;
+            q.id = s->id;
+            q.lane = s->tl_lane;
+            q.role = s->tl_role ? s->tl_role : fmt("q%u", s->id);
+            c->queues.push_back(q);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> nl(g_names_mu);
+        for (int64_t i = 0; i < n; ++i) {
+            const uint64_t k = c->rec[i].kobj;
+            if (!k || c->kname.count(k)) continue;
+            const auto it = g_names.find(k);
+            c->kname[k] = it != g_names.end() ? tl::short_kernel_name(it->second)
+                                              : fmt("%#" PRIx64, k);
+        }
+    }
+    c->collected = true;
+    if (ts_freq) *ts_freq = (int64_t)G().ts_freq;
+    return RAD_OK;
+}
+
+/* Only once nothing can still complete the signals: a packet holding one writes it on completion. */
+void a_tl_close(int ord) {
+    tl::Card* c = tl::card(ord);
+    if (!c) return;
+    for (int64_t i = 0; i < c->cap; ++i)
+        if (c->sig[i]) {
+            hsa_signal_destroy(hsa_signal_t{c->sig[i]});
+            c->sig[i] = 0;
+        }
 }
 
 /* Waits for the mark, then for the card's link gate if a collective has ever held it (under TP
@@ -2688,7 +2973,7 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
         hsa_signal_silent_store_relaxed(in->h, 1);
         hsa_signal_silent_store_relaxed(out->h, 1);
         int rc = barrier(s, hsa_signal_t{0}, in->h, HSA_FENCE_SCOPE_NONE,
-                         card ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_NONE);
+                         card ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_NONE, nullptr, tl::wDmaIn, in);
         if (rc != RAD_OK) {
             /* The queue has faulted and nothing was submitted: `in` will never complete. */
             sig_retire(in);
@@ -2743,7 +3028,7 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
         if (rc != RAD_OK) hsa_signal_store_screlease(out->h, 0);
         uint64_t idx = 0;
         const int br = barrier(s, out->h, hsa_signal_t{0}, HSA_FENCE_SCOPE_SYSTEM,
-                               HSA_FENCE_SCOPE_NONE, &idx);
+                               HSA_FENCE_SCOPE_NONE, &idx, tl::wDmaWait);
         if (br == RAD_OK) {
             /* `in` is read by the engine, which is done with it once `out` is written. */
             in->waiters.emplace_back(s->id, idx);
@@ -2799,7 +3084,8 @@ int a_link_hold(RadStream rs, int on) {
     }
     /* Update the state only after the barrier is accepted. */
     if (on != 2)
-        RAD_TRY(barrier(s, hsa_signal_t{0}, dq->gate, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_NONE));
+        RAD_TRY(barrier(s, hsa_signal_t{0}, dq->gate, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_NONE,
+                        nullptr, tl::wHold));
     dq->held = on == 1;
     dq->ever_held = dq->ever_held || on == 1;
     return RAD_OK;
@@ -3445,6 +3731,10 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.stream_gate = a_stream_gate;
         g_aql.gate_open = a_gate_open;
         g_aql.gate_room = a_gate_room;
+        g_aql.tl_open = a_tl_open;          /* MAINLOBE kernel timeline */
+        g_aql.tl_name = a_tl_name;
+        g_aql.tl_collect = a_tl_collect;
+        g_aql.tl_close = a_tl_close;
         return &g_aql;
     }();
     return b;
