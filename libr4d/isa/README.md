@@ -1,6 +1,6 @@
 # libr4d/isa: reading the machine code the kernels became
 
-Nine scripts and six microbenchmarks. A wall-clock timer cannot tell "this kernel is slow" from
+Ten scripts and six microbenchmarks. A wall-clock timer cannot tell "this kernel is slow" from
 "this kernel is at the memory wall"; the disassembly plus one calibration number can, without a GPU
 run. The trace tools are the exception: they need the GPU, and they are the only instruments here
 that report the geometry a kernel was launched with rather than every geometry it could have had.
@@ -9,6 +9,7 @@ that report the geometry a kernel was launched with rather than every geometry i
     BUILD=... ./dis.sh r4d_gemm_fp8a8 gemm_8a8_prefill_kernelILb0E
     BUILD=... ./waterfall.sh                        # divergent VGPR indices, per kernel
     ./loop.sh                                       # its K loop, classified
+    BUILD=... ./spin.sh r4d_hc_bf16 hc_one_         # its spin-waits: no invalidate or clock a poll
     ./trace.sh traces/dec -- ./bin/radiance ...     # then: ./tsum.sh traces/dec/k_kernel_trace.csv
 
 `res.sh` prints mangled names; the substring `dis.sh` takes picks one template instantiation, and
@@ -27,6 +28,7 @@ anchor, because a largest-loop search finds the epilogue, a long unrolled store 
 | `loop.sh` | isolates the working loop of that disassembly and classifies its body by instruction class |
 | `res.sh` | one row per device kernel in a build tree: VGPRs, SGPRs, LDS, scratch, spills, waves a SIMD, workgroup size |
 | `waterfall.sh` | every kernel that indexes a VGPR array with an index the compiler could not prove uniform |
+| `spin.sh` | whether a spin-wait (the innermost loop around an `s_sleep`) repeats a cache invalidate or a clock read every poll; ctest `r4d_isa_spin` runs it on hc_read in one launch |
 | `trace.sh` | runs a command under `rocprofv3 --kernel-trace` and leaves a CSV |
 | `tsum.sh` | summarises that CSV over a steady-state window: where device time goes, per (kernel, grid) |
 | `gaps.sh` | where the device is idle, and which op it was waiting for |

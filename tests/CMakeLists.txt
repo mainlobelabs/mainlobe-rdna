@@ -405,7 +405,8 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
 # ops and the MoE (r4d_model_bf16.hip, r4d_moe.hip), each against the same work clear of it, and the
 # loads-first row copies of embed_lookup and gather_rows.
 # hcread: MAINLOBE's hc_read in one launch (the tunable `launch` 1) against the split launches,
-# byte for byte, and the split launches against a host model of the read.
+# byte for byte, and the split launches against a host model of the read; every buffer between
+# guard pages, and the one launch again with 16 blocks at once on threads (emu_resident).
 # prefetch: the weight read beside the all-reduces (r4d_prefetch.hip, compiled into the test with
 # a stand-in for the tuned workgroup count): every word it should take once, nothing past it.
 # i6a8: MAINLOBE's W6A8 GEMMs (the int8 tiles over a 6-bit weight), the weight stored through
@@ -434,7 +435,7 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT RAD_ASAN AND NOT RAD_TSAN)
   target_compile_options(r4d_emu_kernels PRIVATE -ffp-contract=off -Wno-psabi)
   foreach(t ${R4D_EMU_TESTS})
     add_executable(r4d_emu_${t} ${R4D_EMU}/test_${t}.cpp)
-    target_link_libraries(r4d_emu_${t} PRIVATE r4d_emu_kernels ${CMAKE_DL_LIBS})
+    target_link_libraries(r4d_emu_${t} PRIVATE r4d_emu_kernels ${CMAKE_DL_LIBS} Threads::Threads)
     target_compile_options(r4d_emu_${t} PRIVATE -ffp-contract=off -Wno-psabi)
     set_target_properties(r4d_emu_${t} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
   endforeach()
@@ -478,7 +479,8 @@ else()
         list(APPEND objs ${dir}/${stem}.o)
       endif()
     endforeach()
-    # test_lora and test_kda open libref with dlopen to hold the emulated kernels to it.
+    # test_lora and test_kda open libref with dlopen to hold the emulated kernels to it, and the
+    # emulator runs blocks at once on threads when a test asks (test_hcread).
     set(dl "")
     foreach(l ${CMAKE_DL_LIBS})
       list(APPEND dl -l${l})
@@ -487,7 +489,7 @@ else()
     foreach(t ${R4D_EMU_TESTS})
       set(exe ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
       add_custom_command(OUTPUT ${exe}
-        COMMAND ${R4D_EMU_CXX} ${dir}/test_${t}.o ${objs} ${dl} -o ${exe}
+        COMMAND ${R4D_EMU_CXX} ${dir}/test_${t}.o ${objs} ${dl} -pthread -o ${exe}
         DEPENDS ${dir}/test_${t}.o ${objs}
         COMMENT "Linking r4d_emu_${t}"
         VERBATIM)
@@ -527,6 +529,30 @@ if(R4D_EMU_BUILT)
   # Flash-Next's 512 experts and top-10: about a minute and a half.
   add_test(NAME r4d_emu_moedec_sweep COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_moedec sweep)
   set_tests_properties(r4d_emu_moedec_sweep PROPERTIES LABELS "r4d_emu;slow" TIMEOUT 900)
+endif()
+
+# What the emulator cannot show: the card's caches and clock. libr4d/isa/spin.sh reads the gfx1201
+# code of hc_read in one launch (the hc_one_ kernels of r4d_hc_bf16.hip) and fails when a spin-wait
+# repeats a cache invalidate or a clock read every poll, the form that trapped on the card at eight
+# rows (mainlobe/HCREAD.md, "2026-10-25 GPU fault and fix"). It needs the built device code and
+# ROCm's LLVM tools, not a card, so it is not labelled gpu.
+if(RAD_HIP_FOUND AND TARGET libr4d)
+  get_target_property(R4D_SPIN_ARCH libr4d HIP_ARCHITECTURES)
+  get_target_property(R4D_SPIN_BUILD libr4d BINARY_DIR)
+  find_program(R4D_LLVM_OBJDUMP NAMES llvm-objdump NO_DEFAULT_PATH
+               HINTS ${RAD_ROCM_ROOT}/llvm/bin ${RAD_ROCM_ROOT}/lib/llvm/bin /opt/rocm/llvm/bin)
+  if("gfx1201" IN_LIST R4D_SPIN_ARCH AND R4D_LLVM_OBJDUMP)
+    # spin.sh and co.sh run $ROCM/llvm/bin/{llvm-objdump,llvm-objcopy,clang-offload-bundler}.
+    get_filename_component(R4D_SPIN_ROCM ${R4D_LLVM_OBJDUMP} DIRECTORY)
+    get_filename_component(R4D_SPIN_ROCM ${R4D_SPIN_ROCM} DIRECTORY)
+    get_filename_component(R4D_SPIN_ROCM ${R4D_SPIN_ROCM} DIRECTORY)
+    add_test(NAME r4d_isa_spin
+             COMMAND sh ${CMAKE_SOURCE_DIR}/libr4d/isa/spin.sh r4d_hc_bf16 hc_one_)
+    set_tests_properties(r4d_isa_spin PROPERTIES
+      LABELS "r4d_isa"
+      TIMEOUT ${RAD_TEST_TIMEOUT}
+      ENVIRONMENT "BUILD=${R4D_SPIN_BUILD};ROCM=${R4D_SPIN_ROCM};ISA_OUT=${CMAKE_CURRENT_BINARY_DIR}/r4d_isa")
+  endif()
 endif()
 
 # ================================================================== the document as a test

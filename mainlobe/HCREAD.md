@@ -83,8 +83,10 @@ guarantees.
   are already running, and they wait only on smaller tickets still. So no grid barrier and no
   cooperative launch are needed, and residency doesn't matter for correctness. This is
   rocPRIM's ordered-block-id argument.
-- A wait that hasn't finished after 2 s traps, as the all-reduce's push check does. Nothing should
-  ever reach it.
+- A wait polls with a relaxed device-scope load and acquires once when its count is there. A wait
+  that hasn't finished after 2^24 polls (at least 2.5 s) traps. Nothing should ever reach it. Until
+  2026-10-25 every poll was an acquire load plus a clock read against a 2 s deadline, and that
+  trapped on the card at 8 rows (§8).
 - **What the one launch buys:**
   - It removes the dependent launches: 1 a read per-row, 3 a read tiled.
   - B and U workgroups issue their whole `mix_up` slice into registers before they wait (B:
@@ -195,7 +197,7 @@ First build `radiance-mainlobe:hc` and `radiance-mainlobe:hc-build`:
      3-4× the other MTP reads at the same rows and is unexplained.
 4. **Watch for:**
    - any GPU trap or a hang ("no queue has advanced"), which would mean a role waited on something
-     that never came;
+     that never came (kern1's window trapped at 8 rows; §8 has the cause and the fix);
    - the first request after start (the counter block's first use).
 
 ## 7. Next, if the window confirms
@@ -210,3 +212,91 @@ First build `radiance-mainlobe:hc` and `radiance-mainlobe:hc-build`:
   block (RefEngine's `PF_MALL`; upstream's `prefetch_beside`). Warm reads run at 1.4-1.8 TB/s against
   0.5-0.6 cold, which attacks the 1.17 ms of streaming itself. It needs the core runtime port.
 - **Chained launches** (upstream ab2b3be), for the other ~1,000 dependent pairs a step.
+
+## 8. 2026-10-25 GPU fault and fix
+
+Branch `mainlobe/hcfix`, on `mainlobe/kern1` (5eef13f).
+
+**Fault.** In kern1's window (`radiance-mainlobe:kern1-build`, 34fe975),
+`r4d_selftest --case hc_read_e4m3` passed every per-row case (1-7 rows). Then the first tiled case
+stopped with `HSA_STATUS_ERROR_EXCEPTION` (0x1016) in `hc_one_tile_kernel<32, true>`: 8 rows, int8
+codes, the attention-side read. The context was poisoned for the rest of the run. ROCr returns 0x1016
+for a wave trap (a memory violation has its own status, and the kernel log showed no VM fault). The
+kernel's only `s_trap`s are `one_wait`'s deadline (kern1 `r4d_hc_bf16.hip:3301`), so a wait ran
+past 2 s of wall clock.
+
+**Cause (most probable; the card's side can't be observed off it): the poll.** Every iteration of
+kern1's `one_wait` (`:3296-3306`) did three things:
+- an acquire load: `global_load scope:SCOPE_DEV`, then `s_wait_loadcnt 0`, then `global_inv
+  scope:SCOPE_DEV`, which invalidates the CU's L0 in order with the CU's memory stream;
+- `s_sleep 1`;
+- a clock message, `s_sendmsg_rtn_b64 MSG_RTN_GET_REALTIME`.
+
+At 8 rows the grid is 317 workgroups (8 S, 138 D, 11 R, 160 U). 192 of them are resident, and 184 of
+those wait: 138 D on the 8 S, 11 R and 35 U. The S workgroups that every wait depends on share their
+WGPs with that traffic. The per-row form, which passed, has at most 47 waiters among its 128
+resident.
+
+The deadline had a second flaw: it counted time a wave spent off the card, and after the sleep it
+tested the clock without polling again.
+
+The ticket protocol itself checks out (below).
+
+**Why no test caught it.** The emulator ran blocks one after another, so every wait found its count
+already there. `wall_clock64()` was 0, `s_sleep` did nothing, and there are no caches, memory
+pipeline or message path. `r4d_emu_hcread` now adds:
+- guard pages after, then before, every buffer, including the unit's own counter blocks;
+- a pass with 16 blocks at once on threads, with jittered starts, so roles really wait through real
+  atomics;
+- the 8-row attention case.
+
+These cover bounds and the protocol, but kern1's kernel passes them too (108 of 108). The guard is
+therefore static: `libr4d/isa/spin.sh`, run as ctest `r4d_isa_spin` in the image's host test stage.
+It fails a spin loop in the gfx1201 code that repeats a cache invalidate or a clock read. All 22 of
+kern1's poll loops fail it, and all 44 of the fix's pass.
+
+**Fix, in `one_wait` only (`r4d_hc_bf16.hip:3305-3316`).**
+- Poll with a relaxed device-scope load: still `global_load scope:SCOPE_DEV`, served by L2.
+- `s_sleep 2` between polls.
+- After the count is seen, one acquire fence, so the `global_inv` leaves the loop. The all-reduce
+  handshakes poll this way (`r4d_ar_wide.h`).
+- Trap after `R4D_ONE_SPIN_MAX` = 2^24 polls (at least 2.5 s), not after a clock deadline.
+
+gfx1201 with VOPD off, against kern1: 97 of the unit's 107 functions are instruction-identical,
+every split-launch kernel among them. The 10 that differ are the `hc_one_` kernels. Their resources
+are unchanged:
+
+| Kernel | VGPRs | SGPRs | Waves a SIMD | LDS (bytes) |
+|---|---|---|---|---|
+| row | 166 | 92-94 | 9 | 5424-8496 |
+| tile<32> | 111 | 103 | 12 | 13320 |
+| tile<64> | 133 | 104 | 10 | 17672 |
+
+No scratch, no spills.
+
+**GPU check, next window.** First build the image with
+`mainlobe/build-image.sh -r mainlobe/hcfix -T hcfix-build --target build`. Then, with production
+stopped, run the following. A trap leaves a GPU core in `~/hcfix-cores`.
+
+    DEV=(--device /dev/kfd); for bus in 0000:4b:00.0 0000:4e:00.0; do
+      DEV+=(--device "$(readlink -f /dev/dri/by-path/pci-$bus-render)" --device "$(readlink -f /dev/dri/by-path/pci-$bus-card)"); done
+    GRP=(--group-add "$(getent group render | cut -d: -f3)" --group-add "$(getent group video | cut -d: -f3)")
+    mkdir -p "$HOME/hcfix-cores"
+    RUN=(docker run --rm "${DEV[@]}" "${GRP[@]}" --security-opt seccomp=unconfined --ulimit core=-1
+         -v "$HOME/hcfix-cores:/cores" -e HSA_COREDUMP_PATTERN=/cores/gpucore.%p radiance-mainlobe:hcfix-build)
+    ST='RADIANCE_HOME=/build/radiance_home /build/bin/r4d_selftest /build/radiance_home/kernels/libr4d.so'
+    "${RUN[@]}" sh -c "$ST --case hc_read_e4m3"
+    "${RUN[@]}" sh -c "$ST --perfhc1 8 30"
+    "${RUN[@]}" sh -c "$ST --perfhc1 32 30"
+
+**Pass:**
+- `--case hc_read_e4m3` exits 0 and every one-launch case is `ok`, at 8-64 rows as at 1-7. No
+  `FAIL`, no `HW Exception`.
+- Both `--perfhc1` runs complete, showing µs a read, split against one launch.
+
+Only after a pass do `mainlobe/gpu-tests.sh hc-ab` and then `hc-profile` follow. Build their `hc` and
+`hc-build` tags from this branch first.
+
+A second trap would mean a wait went 2^24 polls without its count, which rules out the poll. In that
+case run `rocgdb /build/bin/r4d_selftest -core /cores/gpucore.<pid>` in the same image, with the same
+mount: the wave's PC names the wait, and the counter block holds the counts.

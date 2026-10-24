@@ -16,9 +16,18 @@
  * reference's narrowing points): relative L2 under 2e-2 and every value finite. And a request the
  * one launch does not serve (lowrank 256, hc 3) must fall back to the split launches' bytes.
  *
- * The emulator runs blocks one after another in launch order, which is ticket order, so a role's
- * wait finds the roles before it already done; the deadlock argument (a wait is only on smaller
- * tickets) is the kernel's, not this test's. */
+ * Every buffer the launch sees -- the inputs, the outputs, the scratch, and the counter blocks the
+ * unit allocates for itself (emu/hip/hip_runtime.h's hipMalloc) -- ends at an inaccessible page,
+ * so a read or write past any of them faults; a second pass puts the page before each buffer
+ * instead. The card would not fault on most such accesses (the next allocation is usually mapped).
+ *
+ * The emulator runs blocks one after another in launch order, which is ticket order, so there a
+ * role's wait finds the roles before it already done. So each case the one launch serves runs a
+ * second time with 16 blocks resident at once on their own threads (emu_resident), each block's
+ * start delayed at random so tickets are drawn out of grid order: the roles then really wait on
+ * each other, through real atomics, with most of a tiled read's grid not resident, which is the
+ * deadlock argument (a wait is only on smaller tickets) under test. What the emulator cannot show
+ * is the card's own behaviour under that load: caches, the memory pipeline, the clock. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
 #include "r4d_plugin.h"
@@ -30,12 +39,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
 
 /* The emulator's count of grids run and the last kernel's name (emu/emu.cpp), to tell which form a
  * launch took: the one launch is a single grid of hc_one_*, the split launches two or four. */
 extern int emu_grids;
 extern const char* emu_last_kernel;
+extern int emu_resident;
+extern int emu_jitter_us;
 
 namespace {
 
@@ -69,6 +82,36 @@ struct Outputs {
     std::vector<uint16_t> x, inj;
     std::vector<uint8_t>  q, rq;
     std::vector<float>    qs, rqs;
+};
+
+/* A buffer flush against an inaccessible page: after its last byte, or (g_guard_before) before
+ * its first. Placed after, a buffer whose size is a multiple of 16 starts 16-byte aligned, as the
+ * launcher's tiled path requires of h and the mixing matrices. */
+bool g_guard_before = false;
+struct Guarded {
+    char*  map = nullptr;
+    size_t len = 0;
+    void*  p = nullptr;
+    size_t n = 0;
+    explicit Guarded(size_t bytes) : n(bytes) {
+        const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+        const size_t body = ((bytes ? bytes : 1) + pg - 1) / pg * pg;
+        len = body + 2 * pg;
+        map = (char*)mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (map == (char*)MAP_FAILED || mprotect(map, pg, PROT_NONE) != 0 ||
+            mprotect(map + pg + body, pg, PROT_NONE) != 0) {
+            std::perror("guard page");
+            std::abort();
+        }
+        p = g_guard_before ? (void*)(map + pg) : (void*)(map + pg + body - bytes);
+    }
+    template <class T> explicit Guarded(const std::vector<T>& v) : Guarded(v.size() * sizeof(T)) {
+        std::memcpy(p, v.data(), n);
+    }
+    template <class T> void to(std::vector<T>& v) const { std::memcpy(v.data(), p, n); }
+    ~Guarded() { munmap(map, len); }
+    Guarded(const Guarded&) = delete;
+    Guarded& operator=(const Guarded&) = delete;
 };
 
 constexpr uint16_t kPoison16 = 0xA5A5;
@@ -142,18 +185,20 @@ int run(const Case& c, Inputs& in, int launch, int upw, Outputs& o) {
     o.qs.assign((size_t)(M * nkb), -7.0f);
     o.rqs.assign((size_t)(M * nkb), -7.0f);
 
+    const Guarded gh(in.h), gw(in.w), gdn(in.down), gup(in.up), giw(in.injw);
+    const Guarded gx(o.x), ginj(o.inj), gq(o.q), gqs(o.qs), grq(o.rq), grqs(o.rqs);
     std::vector<RadTensor> ts = {
-        ten(in.h.data(), RAD_BF16, M, HN, hp),
-        vec(in.w.data(), RAD_F32, HN),
-        ten(in.down.data(), RAD_F8E4M3, lr, HN, HN),
-        ten(in.up.data(), RAD_F8E4M3, HN, lr, lr),
-        c.inject ? ten(in.injw.data(), RAD_BF16, hc, HN, HN) : RadTensor{},
-        ten(o.x.data(), RAD_BF16, M, n, xp),
-        c.inject ? ten(o.inj.data(), RAD_BF16, M, hc, hc) : RadTensor{},
-        c.quant ? ten(o.q.data(), c.i8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3, M, n, n) : RadTensor{},
-        c.quant ? ten(o.qs.data(), RAD_F32, M, nkb, nkb) : RadTensor{},
-        c.rotate ? ten(o.rq.data(), RAD_F8E4M3, M, n, n) : RadTensor{},
-        c.rotate ? ten(o.rqs.data(), RAD_F32, M, nkb, nkb) : RadTensor{},
+        ten(gh.p, RAD_BF16, M, HN, hp),
+        vec(gw.p, RAD_F32, HN),
+        ten(gdn.p, RAD_F8E4M3, lr, HN, HN),
+        ten(gup.p, RAD_F8E4M3, HN, lr, lr),
+        c.inject ? ten(giw.p, RAD_BF16, hc, HN, HN) : RadTensor{},
+        ten(gx.p, RAD_BF16, M, n, xp),
+        c.inject ? ten(ginj.p, RAD_BF16, M, hc, hc) : RadTensor{},
+        c.quant ? ten(gq.p, c.i8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3, M, n, n) : RadTensor{},
+        c.quant ? ten(gqs.p, RAD_F32, M, nkb, nkb) : RadTensor{},
+        c.rotate ? ten(grq.p, RAD_F8E4M3, M, n, n) : RadTensor{},
+        c.rotate ? ten(grqs.p, RAD_F32, M, nkb, nkb) : RadTensor{},
     };
     std::vector<RadParam> ps = {
         pint("M", c.band ? c.band : M), pint("n", n), pint("hc", hc), pint("lowrank", lr),
@@ -168,13 +213,15 @@ int run(const Case& c, Inputs& in, int launch, int upw, Outputs& o) {
     a.n_p = (int)ps.size();
     const int64_t need = r4d_rad_hc_read_scratch(&a);
     if (need <= 0) return RAD_E_SCRATCH;
-    std::vector<uint8_t> scratch((size_t)need, 0x5Au);
-    a.scratch = scratch.data();
+    const Guarded scratch((size_t)need);
+    std::memset(scratch.p, 0x5A, (size_t)need);
+    a.scratch = scratch.p;
     a.scratch_bytes = need;
     const int g0 = emu_grids;
     const int rc = r4d_rad_hc_read(&a, (RadStream)(uintptr_t)0x1000);
     grids = emu_grids - g0;
     kernel = emu_last_kernel ? emu_last_kernel : "";
+    gx.to(o.x); ginj.to(o.inj); gq.to(o.q); gqs.to(o.qs); grq.to(o.rq); grqs.to(o.rqs);
     return rc;
 }
 
@@ -325,6 +372,32 @@ void check(const Case& c, std::initializer_list<int> upws, bool model = true) {
                         one_ran ? "one grid" : "declined: the split launches");
         }
     }
+    if (!served(c)) return;
+    /* The one launch again at its first width: with the guard pages before every buffer, then with
+     * 16 blocks resident at once and their starts jittered (the guard pages after). */
+    const int upw = *upws.begin();
+    for (int pass = 0; pass < 2; ++pass) {
+        Outputs one;
+        g_guard_before = pass == 0;
+        emu_resident = pass == 1 ? 16 : 0;
+        emu_jitter_us = pass == 1 ? 50 : 0;
+        const int rc1 = run(c, in, 1, upw, one);
+        g_guard_before = false;
+        emu_resident = 0;
+        emu_jitter_us = 0;
+        ++cases;
+        std::string bad = rc1 == RAD_OK ? diff(ref, one) : std::string(" (refused)");
+        if (grids != 1 || kernel.find("hc_one_") == std::string::npos)
+            bad += " (ran " + std::to_string(grids) + " grids, last " + kernel + ")";
+        const char* how = pass == 0 ? "guard pages before every buffer" : "16 blocks at once, jittered";
+        if (!bad.empty()) {
+            ++fails;
+            std::printf("FAIL %s, launch 1 upw %d, %s: differs from the split launches in%s\n",
+                        c.what, upw, how, bad.c_str());
+        } else {
+            std::printf("ok   %s, launch 1 upw %d, %s: byte-identical\n", c.what, upw, how);
+        }
+    }
 }
 
 }  // namespace
@@ -340,6 +413,8 @@ int main() {
     check({ "flash-next ffn read, 1 row", 2560, 4, 320, 1, 1, 1, 1, 1, 0, 0, 0 }, { 0, 1 });
     check({ "flash-next mixer, 1 row", 2560, 4, 320, 1, 0, 0, 0, 0, 0, 0, 0 }, { 0 });
     check({ "flash-next ffn read, 8 rows", 2560, 4, 320, 8, 1, 1, 1, 1, 0, 0, 0 }, { 0 });
+    /* The first tiled case of r4d_selftest's hc_read_one, where the card trapped (2026-10-25). */
+    check({ "flash-next attn read, 8 rows", 2560, 4, 320, 8, 1, 1, 0, 1, 0, 0, 0 }, { 0 }, false);
     check({ "flash-next attn read, 32 rows", 2560, 4, 320, 32, 1, 1, 0, 1, 0, 0, 0 }, { 0 }, false);
     check({ "flash-next ffn read, 32 rows", 2560, 4, 320, 32, 1, 1, 1, 1, 0, 0, 4096 }, { 0 }, false);
     check({ "flash-next mixer, 32 rows", 2560, 4, 320, 32, 0, 0, 0, 0, 0, 0, 0 }, { 0 }, false);
