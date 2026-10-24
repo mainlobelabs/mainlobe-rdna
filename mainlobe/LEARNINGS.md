@@ -130,7 +130,29 @@ Names used throughout:
 - **Restore production on any exit with a trap.**
 - **Keep the agent test's own transcripts out of calibration data.**
 
+## Live context budget (the 2026-10-24 window, `$ML_RESULTS/livekv/RESULTS.md`)
+
+- **8 live 232K streams run at 201 tok/s total (25 a stream) on production, and 231 with the vision tower in RAM.**
+  - That's far better than the 45 the 2026-10-23 model predicted. Routing is skewed enough that 88-91 % of routed picks hit VRAM even when only a third of the expert bytes fit.
+  - Absolute numbers come from copy-heavy summaries at ~3 tokens a step a stream; prose is roughly ×0.75.
+- **The knee is about 1M live tokens.**
+  - Below it, total throughput grows with streams: 4 x 232K 360, 8 x 116K 528.
+  - Past it, the step goes link-bound: 122 ms, 16 GB/s of zero-copy expert reads.
+  - At equal live tokens, more and shorter streams give more total throughput, and fewer and longer ones give faster streams.
+- **Past the knee, queue rather than run everything.** 4 slots finish 8 x 232K in 25 s against 42-47 s with 8 slots, and both median and worst latency improve. Below the knee, 4 slots lose (6 x 145K: 19 s vs 14.5 s). So admit by live KV, not by a static `--max-num-seqs`.
+- **Past the knee, drafts cost more than they give.** At 8 x 232K, no drafts runs 260 tok/s against 231 with 3 drafts (8 rows a step instead of 32: 96.5 % hits, 31 ms steps). At 4 x 232K, 3 drafts win by 74 %. Draft depth should follow live load.
+- **Smaller findings:**
+  - `--vision-tower-placement ram` is a free 0.86 GiB a card of experts.
+  - `--prefill-interleave 2` barely helps decoders (+5 %) and slows agent turns.
+  - `--checkpoint-slots 160` shows no effect: the `store_full` evictions in agent replay are stale sessions.
+- **RefEngine, at equal acceptance, runs 20-30 % shorter steps at every depth up to its pool limit, and its 4-row verify costs it only +2.7 ms.**
+  - Its lead is kernel time. Its 461K / 676K pools can't hold 8 x 232K.
+  - pc-rc1's native prefix cache works (87K warm TTFT 0.69 s), but it runs without MTP, at about half speed.
+
 ## Backlog
+
+- Live-KV-aware admission (~1M) and load-aware draft depth (the two biggest 8 x 262K levers, measured 2026-10-24).
+- Repeat the low-N long-context cells: sd2 + vision-ram vs sd3 + vision-ram, to settle #209's cost.
 
 - `--max-num-batched-tokens 6144` and `--prefill-interleave` for concurrent prompt reading.
 - The R1 T=1 slow path.
