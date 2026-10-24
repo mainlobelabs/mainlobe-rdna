@@ -3193,6 +3193,974 @@ static int hc_pf2_launch(bool f8, bool i8, const unsigned short* h, const float*
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
+/* ==================================================== hc_read in one launch (MAINLOBE)
+ *
+ * At decode the read is two launches (rows below kDecMinRows: kernel A, then hc_up_mix_kernel) or
+ * four (the decode tiles: hc_norm_scale, hc_down_tiled, hc_down_reduce, hc_up_mix_tiled), each
+ * waiting on the last with nothing beside it. The tunable `launch` 1 (RADIANCE_TUNE=hc_read:launch=1;
+ * 0, the split launches, is the default) issues a read of up to kOneMaxRows rows over E4M3 mixing
+ * matrices at lowrank 64 * kOneNQ as ONE kernel. Its workgroups take their roles in the order they
+ * start, from a ticket:
+ *
+ *   per-row   A  kernel A's body: the norm, d = silu(W_down N / hc), the gains, the scales
+ *             B  hc_up_mix_kernel's body, `upw` (1, 2 or 4; 0 = 4) of its 64-row passes a
+ *                workgroup: the up product, the mix, the codes
+ *   tiled     S  the norm scales, one workgroup a row (kernel A's prologue)
+ *             D  hc_down_tiled_kernel's body, the split-K down product
+ *             R  hc_down_reduce_kernel's body (only when the down product splits)
+ *             U  hc_up_mix_tiled_kernel's body: the up product, the mix, the codes
+ *
+ * A role's first thread waits until every workgroup of the role before it has counted itself
+ * done. A role is taken by ticket and a wait is only ever on an earlier role, so every workgroup a
+ * waiting one depends on drew a smaller ticket: it is already running and itself waits only on
+ * earlier ones. No co-residency is needed (what the kernel boundary bought, see the file header) and
+ * there is no cooperative launch. A wait that has not finished in 2 s traps rather than hang the
+ * queue.
+ *
+ * Before its wait a B or U workgroup loads its whole slice of mix_up (B: upw x 5 uint4 a thread; U:
+ * every k step's codes) and a D workgroup the first kOnePreD k steps of its mix_down tile, so the
+ * weight stream overlaps the norm and the down product instead of following a launch boundary.
+ * Four-pass B workgroups (40 at n 2560) keep A and B resident together at one and four rows.
+ *
+ * Bit-identical to the split launches: each role is its kernel's arithmetic over the same elements
+ * in the same order (the per-thread strides, wave_sum, the WMMA chains, the split and its reduce
+ * order, the narrowing points, the scale groups and their amax). Only where a load is issued and
+ * which workgroup runs a piece move. tests/r4d_emu/test_hcread.cpp holds every output byte to the
+ * split launches; r4d_selftest compares them on the card.
+ *
+ * Counters: one block per stream, as hc_mix_ctr's: a ticket, a done count per role, the last
+ * role's finish count, then the finishers' arrival slots. The last workgroup of the last role
+ * returns the header to zero, so the next launch on the stream (ordered behind this one, as every
+ * hc_read is behind the write it reads) starts clean. */
+enum { kOneTicket = 0, kOneDone0 = 1, kOneDone1 = 2, kOneDone2 = 3, kOneFin = 4, kOneHdr = 8 };
+constexpr unsigned kOneSlots   = 2048;    /* finisher slots after the header */
+constexpr long     kOneMaxRows = 64;      /* the decode tiles' band; wider reads keep the split launches */
+constexpr int      kOneNQ      = 5;       /* sixteen-code loads a mix_up quarter: lowrank 320 */
+constexpr int      kOneRgMax   = 8;       /* rows a B workgroup takes, hc_up_rg's ceiling */
+constexpr int      kOnePreD    = 4;       /* k steps of its mix_down tile a D workgroup loads early */
+#ifndef R4D_ONE_DEADLINE
+#define R4D_ONE_DEADLINE 200000000ull     /* wall_clock64 ticks (100 MHz): 2 s */
+#endif
+
+/* The counter block of a stream, zeroed once; null when it cannot be had (the caller then runs the
+ * split launches). As hc_mix_ctr, with its own blocks. */
+unsigned int* hc_one_ctr(RadStream s) {
+    static std::mutex m;
+    struct Slot { std::atomic<RadStream> key{nullptr}; std::atomic<unsigned int*> ctr{nullptr}; };
+    static Slot slot[16][4];
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return nullptr;
+    for (int i = 0; i < 4; ++i)
+        if (slot[dev][i].key.load(std::memory_order_acquire) == s)
+            return slot[dev][i].ctr.load(std::memory_order_acquire);
+    std::lock_guard<std::mutex> lk(m);
+    for (int i = 0; i < 4; ++i)
+        if (slot[dev][i].key.load(std::memory_order_relaxed) == s)
+            return slot[dev][i].ctr.load(std::memory_order_relaxed);
+    int fi = -1;
+    for (int i = 0; i < 4; ++i)
+        if (slot[dev][i].ctr.load(std::memory_order_relaxed) == nullptr) { fi = i; break; }
+    if (fi < 0) return nullptr;
+    void* p = nullptr;
+    const size_t bytes = (size_t)(kOneHdr + kOneSlots) * sizeof(unsigned int);
+    if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
+    /* Zeroed before any launch reads it: under HIP's own runtime the memset queues on the null
+     * stream, which the caller's stream need not wait for (upstream #158), so wait here. */
+    if (hipMemset(p, 0, bytes) != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
+        (void)hipFree(p);
+        return nullptr;
+    }
+    slot[dev][fi].ctr.store((unsigned int*)p, std::memory_order_relaxed);
+    slot[dev][fi].key.store(s, std::memory_order_release);
+    return (unsigned int*)p;
+}
+
+/* The workgroup's ticket: drawn by thread 0, read by every thread. */
+__device__ __forceinline__ unsigned one_ticket(unsigned int* ctr, unsigned int& s_t) {
+    if (threadIdx.x == 0)
+        s_t = __hip_atomic_fetch_add(&ctr[kOneTicket], 1u, __ATOMIC_RELAXED,
+                                     __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
+    return s_t;
+}
+/* After a role's last store: every thread's stores reach device scope, then one count. The same
+ * fence-barrier-atomic order as the finishers' arrival. */
+__device__ __forceinline__ void one_done(unsigned int* ctr, int which) {
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0)
+        __hip_atomic_fetch_add(&ctr[which], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+}
+/* Before a role's first read of an earlier role's output: thread 0 waits for `want` counts, then
+ * every wave acquires, as a finisher does after its arrival. */
+__device__ __forceinline__ void one_wait(unsigned int* ctr, int which, unsigned want) {
+    if (threadIdx.x == 0) {
+        const unsigned long long t0 = wall_clock64();
+        while (__hip_atomic_load(&ctr[which], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < want) {
+            __builtin_amdgcn_s_sleep(1);
+            if (wall_clock64() - t0 > R4D_ONE_DEADLINE) __builtin_trap();
+        }
+    }
+    __syncthreads();
+    __threadfence();
+}
+/* The last role's end: its last workgroup returns the header to zero. Every workgroup of the
+ * launch has drawn its ticket and passed its waits by then. */
+__device__ __forceinline__ void one_finish(unsigned int* ctr, unsigned nlast) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned prev = __hip_atomic_fetch_add(&ctr[kOneFin], 1u, __ATOMIC_RELAXED,
+                                                     __HIP_MEMORY_SCOPE_AGENT);
+        if (prev + 1u == nlast)
+            for (int k = 0; k < kOneHdr; ++k)
+                __hip_atomic_store(&ctr[k], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+}
+
+/* e4m3x8_bf16 over codes already loaded. */
+__device__ __forceinline__ uint4 e4m3x8_bf16_of(uint2 c, float sc) {
+    float f[8];
+    e4m3x8(c.x, c.y, f);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) f[e] *= sc;
+    return f2bf8(f);
+}
+
+/* hc8_dot_up over a quarter already loaded (its kOneNQ sixteen-code loads and its scale), for a
+ * runtime row count: each row's sum runs over the same products in the same order. */
+__device__ __forceinline__ void hc8_up_rows(const float* __restrict__ sd, long lr,
+                                            const uint4 (&c)[kOneNQ], long k0, float sc, int rg,
+                                            float* acc) {
+#pragma unroll
+    for (int r = 0; r < kOneRgMax; ++r) acc[r] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kOneNQ; ++i) {
+        float wf[16];
+        e4m3x8(c[i].x, c[i].y, wf);
+        e4m3x8(c[i].z, c[i].w, wf + 8);
+#pragma unroll
+        for (int r = 0; r < kOneRgMax; ++r) {
+            if (r >= rg) break;
+            const float* dr = sd + (long)r * lr + k0 + 16 * i;
+#pragma unroll
+            for (int t = 0; t < 16; ++t) acc[r] = fmaf(wf[t], dr[t], acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kOneRgMax; ++r) {
+        if (r >= rg) break;
+        float v = acc[r] * sc;
+        v += __shfl_xor(v, 1);
+        v += __shfl_xor(v, 2);
+        acc[r] = v;
+    }
+}
+
+/* ---- the per-row form */
+
+/* hc8_dot16, hc8_dot_down and wave_dot_lds, restated for role A: the same loads and the same sums
+ * in the same order. Kernel A keeps its own instantiations to itself, because a second caller of
+ * those templates changes how the compiler inlines them into kernel A (an equivalent address split
+ * in its E4M3 dot, found by comparing the device assembly), and the split launches' machine code
+ * is meant to stay exactly as it was. */
+__device__ __forceinline__ float one_dot16(const unsigned short* __restrict__ sv, uint4 c) {
+    float wf[16], nf[16];
+    e4m3x8(c.x, c.y, wf);
+    e4m3x8(c.z, c.w, wf + 8);
+    bf16x8(*(const uint4*)sv, nf);
+    bf16x8(*(const uint4*)(sv + 8), nf + 8);
+    float p = 0.0f;
+#pragma unroll
+    for (int t = 0; t < 16; ++t) p = fmaf(wf[t], nf[t], p);
+    return p;
+}
+
+template <int kU>
+__device__ __forceinline__ float one_dot_down(const unsigned short* __restrict__ sv,
+                                              const unsigned char* __restrict__ wr, long K,
+                                              int lane) {
+    const float* __restrict__ sr = (const float*)(wr + K);
+    float acc = 0.0f;
+    long  j = 0;
+    for (; j + kHc8Step * kU <= K; j += kHc8Step * kU) {
+        uint4 c[kU];
+        float s[kU];
+#pragma unroll
+        for (int u = 0; u < kU; ++u) {
+            const long e = j + (long)u * kHc8Step + lane * 16;
+            c[u] = *(const uint4*)(wr + e);
+            s[u] = sr[e / r4d_hc8::kDownGroup];
+        }
+#pragma unroll
+        for (int u = 0; u < kU; ++u) {
+            const long e = j + (long)u * kHc8Step + lane * 16;
+            acc = fmaf(one_dot16(sv + e, c[u]), s[u], acc);
+        }
+    }
+    for (; j < K; j += kHc8Step) {
+        const long e = j + lane * 16;
+        acc = fmaf(one_dot16(sv + e, *(const uint4*)(wr + e)), sr[e / r4d_hc8::kDownGroup], acc);
+    }
+    return acc;
+}
+
+template <int kU>
+__device__ __forceinline__ float one_dot_lds(const unsigned short* __restrict__ sv,
+                                             const unsigned short* __restrict__ wr, long HN,
+                                             int lane, unsigned short* stage) {
+    constexpr long kPer = kWave * 8;
+    float acc = 0.0f;
+    long  j = 0;
+    if (((uintptr_t)wr & 15u) == 0u) {
+        if (kU > 1) {
+            for (; j + kPer * kU <= HN; j += kPer * kU) {
+                uint4 v[kU > 1 ? kU : 1];
+#pragma unroll
+                for (int u = 0; u < kU; ++u)
+                    v[u] = *(const uint4*)(wr + j + (long)u * kPer + lane * 8);
+#pragma unroll
+                for (int u = 0; u < kU; ++u) {
+                    *(uint4*)(stage + lane * 8) = v[u];
+                    R4D_EMU_WAVE_SYNC();
+#pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        const int jj = lane + t * kWave;
+                        acc += sv_at(sv, j + (long)u * kPer + jj) * bf2f(stage[jj]);
+                    }
+                    R4D_EMU_WAVE_SYNC();
+                }
+            }
+        }
+        for (; j + kPer <= HN; j += kPer) {
+            *(uint4*)(stage + lane * 8) = *(const uint4*)(wr + j + lane * 8);
+            R4D_EMU_WAVE_SYNC();
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int jj = lane + t * kWave;
+                acc += sv_at(sv, j + jj) * bf2f(stage[jj]);
+            }
+            R4D_EMU_WAVE_SYNC();
+        }
+    }
+    for (long i = j + lane; i < HN; i += kWave) acc += sv_at(sv, i) * bf2f(wr[i]);
+    return acc;
+}
+
+struct HcOneRowArgs {
+    const unsigned short* h;
+    const float*          w;
+    const void*           down;
+    const void*           up;
+    const unsigned short* injw;
+    unsigned short*       dbuf;
+    float*                scale;
+    unsigned short*       inj;
+    unsigned short*       x;
+    unsigned char*        q;
+    float*                qs;
+    unsigned char*        rq;
+    float*                rqs;
+    unsigned int*         ctr;
+    long  dld, uld, rows, n, lr, ta, hrow, irow, xrow, qrow, srow, rqrow, rsrow;
+    int   hc, rg;
+    float eps, wadd;
+    unsigned nax, na;      /* A workgroups a row (column blocks and the gains' block), and in all */
+    unsigned nbx, nb;      /* B workgroups a row group, and in all */
+};
+
+/* Role A: hc_read_a_kernel<true>'s body for row `r`, column block `bx`. The last block owns no
+ * columns; it publishes the scales and computes the gains. */
+__device__ __forceinline__ void one_a_role(const HcOneRowArgs& a, long bx, long r,
+                                           unsigned short* __restrict__ sN,
+                                           float (&s_part)[kWaves][kHcMax],
+                                           float (&s_scale)[kHcMax],
+                                           unsigned short (&s_stage)[kWaves][kWave * 8]) {
+    const long n  = a.n;
+    const int  hc = a.hc;
+    const long HN = (long)hc * n;
+    const bool pub = (bx == (long)a.nax - 1);
+    const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const unsigned short* hp = a.h + r * a.hrow;
+
+    constexpr int kPreSs = 8;
+    for (int c = 0; c < hc; ++c) {
+        const long cb = (long)c * n;
+        float acc = 0.0f;
+        long  i = tid;
+        for (; i + (long)(kPreSs - 1) * kThreads < n; i += (long)kPreSs * kThreads) {
+            uint32_t hv[kPreSs];
+#pragma unroll
+            for (int p = 0; p < kPreSs; ++p) hv[p] = bfw(hp + cb + i + (long)p * kThreads);
+#pragma unroll
+            for (int p = 0; p < kPreSs; ++p) { const float v = bfw_f(hv[p]); acc += v * v; }
+        }
+        for (; i < n; i += kThreads) { const float v = bf2f(hp[cb + i]); acc += v * v; }
+        acc = wave_sum(acc);
+        if (lane == 0) s_part[wave][c] = acc;
+    }
+    __syncthreads();
+    if (tid < hc) {
+        float ss = 0.0f;
+        for (int k = 0; k < kWaves; ++k) ss += s_part[k][tid];
+        s_scale[tid] = __frsqrt_rn(ss / (float)n + a.eps);
+        if (pub) a.scale[r * kHcMax + tid] = s_scale[tid];
+    }
+    __syncthreads();
+
+    for (int c = 0; c < hc; ++c) {
+        const long  cb = (long)c * n;
+        const float sc = s_scale[c];
+        constexpr int kPreScale = 8;
+        long i = tid;
+        for (; i + (long)(kPreScale - 1) * kThreads < n; i += (long)kPreScale * kThreads) {
+            float    wv[kPreScale];
+            uint32_t hv[kPreScale];
+#pragma unroll
+            for (int p = 0; p < kPreScale; ++p) {
+                wv[p] = a.w[cb + i + (long)p * kThreads];
+                hv[p] = bfw(hp + cb + i + (long)p * kThreads);
+            }
+#pragma unroll
+            for (int p = 0; p < kPreScale; ++p)
+                sN[cb + i + (long)p * kThreads] = f2bf(bfw_f(hv[p]) * sc * (wv[p] + a.wadd));
+        }
+        for (; i < n; i += kThreads)
+            sN[cb + i] = f2bf(bf2f(hp[cb + i]) * sc * (a.w[cb + i] + a.wadd));
+    }
+    __syncthreads();
+
+    const float inv_hc = 1.0f / (float)hc;
+    const long  k0 = bx * a.ta;
+    for (long k = k0 + wave; k < k0 + a.ta && k < a.lr; k += kWaves) {
+        float acc = one_dot_down<kDotU>(sN, (const unsigned char*)a.down + k * a.dld, HN, lane);
+        acc = wave_sum(acc);
+        if (lane == 0) a.dbuf[r * a.lr + k] = f2bf(siluf_(acc * inv_hc));
+    }
+    if (pub && a.injw && a.inj) {
+        for (int c = wave; c < hc; c += kWaves) {
+            const unsigned short* wr = a.injw + (long)c * HN;
+            float acc = one_dot_lds<kDotU>(sN, wr, HN, lane, s_stage[wave]);
+            acc = wave_sum(acc);
+            if (lane == 0) a.inj[r * a.irow + c] = f2bf(2.0f * sigmoidf_(acc * inv_hc));
+        }
+    }
+}
+
+/* Role B: hc_up_mix_kernel<RG, true, I8>'s body over P of its 64-row passes (P * 64 / hc
+ * channels), every pass's quarter of mix_up loaded before the wait for A. */
+template <int P, bool I8>
+__device__ __forceinline__ void one_b_role(const HcOneRowArgs& a, unsigned b,
+                                           float* __restrict__ sd, unsigned short* __restrict__ s_u,
+                                           unsigned int& s_arrived) {
+    const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const int  hc  = a.hc;
+    const long n = a.n, lr = a.lr;
+    const int  ipb = kUpRows / hc;                  /* channels a pass covers */
+    const int  cpw = P * ipb;                       /* channels this workgroup owns */
+    const unsigned bx = b % a.nbx, by = b / a.nbx;
+    const long r0 = (long)by * a.rg;
+    const long i0 = (long)bx * cpw;
+
+    /* Row t of pass p is sub-stream t / ipb of channel i0 + p * ipb + t % ipb; four threads a row,
+     * a quarter (one scale group) each, as hc_up_mix_kernel. */
+    const int  t = tid >> 2, q4 = tid & 3;
+    const long k0 = (long)q4 * (lr / 4);
+    uint4 cw[P][kOneNQ];
+    float cs[P];
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        const long j = (long)(t / ipb) * n + i0 + (long)p * ipb + t % ipb;
+        const unsigned char* wr = (const unsigned char*)a.up + j * a.uld;
+#pragma unroll
+        for (int i = 0; i < kOneNQ; ++i) cw[p][i] = *(const uint4*)(wr + k0 + 16 * i);
+        cs[p] = ((const float*)(wr + lr))[q4];
+    }
+
+    one_wait(a.ctr, kOneDone0, a.na);
+
+    for (long k = tid; k < (long)a.rg * lr; k += kThreads) {
+        const long r = k / lr;
+        sd[k] = (r0 + r < a.rows) ? bf2f(a.dbuf[(r0 + r) * lr + (k - r * lr)]) : 0.0f;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        float acc[kOneRgMax];
+        hc8_up_rows(sd, lr, cw[p], k0, cs[p], a.rg, acc);
+#pragma unroll
+        for (int r = 0; r < kOneRgMax; ++r)
+            if (r < a.rg && q4 == 0)
+                s_u[(p * kOneRgMax + r) * kUpRows + t] = f2bf(sigmoidf_(acc[r]));
+    }
+    __syncthreads();
+
+    const float inv_hc = 1.0f / (float)hc;
+    for (int idx = tid; idx < a.rg * cpw; idx += kThreads) {
+        const int  rl = idx / cpw, ii = idx - rl * cpw;
+        const long r  = r0 + rl;
+        if (r >= a.rows) continue;
+        const int  p = ii / ipb, iw = ii - p * ipb;
+        const long i = i0 + ii;
+        float acc = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            const long j = (long)c * n + i;
+            const float Nv = nbf(bf2f(a.h[r * a.hrow + j]) * a.scale[r * kHcMax + c]
+                                 * (a.w[j] + a.wadd));
+            acc += bf2f(s_u[(p * kOneRgMax + rl) * kUpRows + c * ipb + iw]) * Nv;
+        }
+        acc *= inv_hc;
+        a.x[r * a.xrow + i] = f2bf(acc);
+    }
+
+    if (a.q) {
+        /* The group's last workgroup quantises it: kUpTB / cpw of them cover one group of a row
+         * group. One wave a row, as hc_up_mix_kernel's finisher. */
+        const int nbw = kUpTB / cpw;
+        __threadfence();
+        __syncthreads();
+        const unsigned slot = kOneHdr + by * (unsigned)(n / kUpTB) + (unsigned)(i0 / kUpTB);
+        if (tid == 0)
+            s_arrived = __hip_atomic_fetch_add(&a.ctr[slot], 1u, __ATOMIC_ACQ_REL,
+                                               __HIP_MEMORY_SCOPE_AGENT);
+        __syncthreads();
+        if (s_arrived + 1u == (unsigned)nbw) {
+            if (tid == 0)
+                __hip_atomic_store(&a.ctr[slot], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __threadfence();
+            const long r = r0 + wave;
+            if (wave < a.rg && r < a.rows) {
+                const long base = (i0 / kUpTB) * kUpTB;
+                const unsigned short* const xr = a.x + r * a.xrow + base;
+                float m = 0.0f;
+                for (int tt = lane; tt < kUpTB; tt += kWave) m = fmaxf(m, fabsf(bf2f(xr[tt])));
+                m = r4d_wave_max(m);
+                const float sc  = m > 0.0f ? m * (1.0f / q8_top<I8>()) : 1.0f;
+                const float inv = 1.0f / sc;
+                if (lane == 0) a.qs[r * a.srow + base / kUpTB] = sc;
+                for (int d = lane; d < kUpTB / 4; d += kWave) {
+                    const int c4 = d * 4;
+                    const uint32_t pk = q8_pack4<I8>(bf2f(xr[c4 + 0]), bf2f(xr[c4 + 1]),
+                                                     bf2f(xr[c4 + 2]), bf2f(xr[c4 + 3]), inv);
+                    *(unsigned*)(a.q + r * a.qrow + base + c4) = (unsigned)pk;
+                }
+                if (a.rq) {
+                    float v[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) v[j] = bf2f(xr[lane * 4 + j]);
+                    hc_rot_group(v, lane, a.rq + r * a.rqrow + base,
+                                 a.rqs + r * a.rsrow + base / kUpTB);
+                }
+            }
+        }
+    }
+    one_finish(a.ctr, a.nb);
+}
+
+/* Nine waves a SIMD as kernel A's E4M3 form, whose code dominates; B's preloaded quarters (P * 20
+ * VGPRs) fit beside it. */
+template <int P, bool I8>
+__global__ __launch_bounds__(kThreads)
+__attribute__((amdgpu_waves_per_eu(9, 9)))
+void hc_one_row_kernel(const HcOneRowArgs a) {
+    R4D_DYN_LDS(r4d_u32x4, s_dyn);   /* A: N, [hc * n] bf16; B: d, [rg * lr] f32 */
+    __shared__ float s_part[kWaves][kHcMax];
+    __shared__ float s_scale[kHcMax];
+    __shared__ __align__(16) unsigned short s_stage[kWaves][kWave * 8];
+    __shared__ unsigned short s_u[P * kOneRgMax * kUpRows];
+    __shared__ unsigned int s_t, s_arrived;
+    const unsigned t = one_ticket(a.ctr, s_t);
+    if (t < a.na) {
+        one_a_role(a, (long)(t % a.nax), (long)(t / a.nax), (unsigned short*)s_dyn, s_part,
+                   s_scale, s_stage);
+        one_done(a.ctr, kOneDone0);
+    } else {
+        one_b_role<P, I8>(a, t - a.na, (float*)s_dyn, s_u, s_arrived);
+    }
+}
+
+/* ---- the tiled form */
+
+struct HcOneTileArgs {
+    const unsigned short* h;
+    const float*          w;
+    const void*           down;
+    const void*           up;
+    const unsigned short* injw;
+    unsigned short*       dbuf;
+    float*                scale;
+    unsigned short*       inj;
+    float*                part;         /* split-K partials, or null when ks is 1 */
+    unsigned short*       x;
+    unsigned char*        q;
+    float*                qs;
+    unsigned char*        rq;
+    float*                rqs;
+    unsigned int*         ctr;
+    long  dld, uld, rows, n, lr, ncol, kc, hrow, irow, xrow, qrow, srow, rqrow, rsrow;
+    int   hc, ks;
+    float eps, wadd;
+    unsigned ns, nd, nr, nu;     /* workgroups of S, D, R and U */
+    unsigned ndx, ndy;           /* D: column tiles, row tiles (the split is the rest) */
+    unsigned nux;                /* U: channel blocks a row tile */
+};
+
+/* Role S: one row's norm scales, every stream summed in hc_norm_scale_kernel's order (thread t over
+ * elements t, t + 256, ... ascending in eights as kernel A's prologue loads them; wave_sum; the
+ * waves in order), so the same bits. The streams' loads issue together, one round trip a batch for
+ * the row rather than one a batch and stream, since one workgroup takes the whole row. */
+__device__ __forceinline__ void one_s_role(const HcOneTileArgs& a, long r,
+                                           float (&s_part)[kWaves][kHcMax]) {
+    const long n  = a.n;
+    const int  hc = a.hc;
+    const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const unsigned short* hp = a.h + r * a.hrow;
+    constexpr int kPreSs = 8;
+    float acc[kHcMax];
+#pragma unroll
+    for (int c = 0; c < kHcMax; ++c) acc[c] = 0.0f;
+    long i = tid;
+    for (; i + (long)(kPreSs - 1) * kThreads < n; i += (long)kPreSs * kThreads) {
+        uint32_t hv[kHcMax][kPreSs];
+#pragma unroll
+        for (int c = 0; c < kHcMax; ++c)
+            if (c < hc)
+#pragma unroll
+                for (int p = 0; p < kPreSs; ++p)
+                    hv[c][p] = bfw(hp + (long)c * n + i + (long)p * kThreads);
+#pragma unroll
+        for (int c = 0; c < kHcMax; ++c)
+            if (c < hc)
+#pragma unroll
+                for (int p = 0; p < kPreSs; ++p) { const float v = bfw_f(hv[c][p]); acc[c] += v * v; }
+    }
+    for (; i < n; i += kThreads)
+#pragma unroll
+        for (int c = 0; c < kHcMax; ++c)
+            if (c < hc) { const float v = bf2f(hp[(long)c * n + i]); acc[c] += v * v; }
+#pragma unroll
+    for (int c = 0; c < kHcMax; ++c) {
+        if (c >= hc) break;
+        const float t = wave_sum(acc[c]);
+        if (lane == 0) s_part[wave][c] = t;
+    }
+    __syncthreads();
+    if (tid < hc) {
+        float ss = 0.0f;
+        for (int k = 0; k < kWaves; ++k) ss += s_part[k][tid];
+        a.scale[r * kHcMax + tid] = __frsqrt_rn(ss / (float)n + a.eps);
+    }
+}
+
+/* Role D: hc_down_tiled_kernel<RT, kTNT, true>'s body for tile `d`, the first kOnePreD k steps'
+ * B vectors loaded before the wait for S (codes and their group's scale for a mix_down column,
+ * the bf16 row for an inject column), the rest in the loop as there. */
+template <int RT>
+__device__ __forceinline__ void one_d_role(const HcOneTileArgs& a, unsigned d,
+                                           unsigned short* __restrict__ sA,
+                                           unsigned short* __restrict__ sB) {
+    constexpr int NT = kTNT;
+    constexpr int MT = RT / 16, NT16 = NT / 16;
+    constexpr int WM = (MT < kWaves) ? MT : kWaves, WN = kWaves / WM;
+    constexpr int AM = (MT + WM - 1) / WM, AN = (NT16 + WN - 1) / WN;
+    constexpr int kVB = NT * (kTKT / 8) / kThreads;       /* B vectors a thread stages a k step */
+    static_assert(kVB * kThreads == NT * (kTKT / 8), "whole B vectors a thread");
+
+    const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const long n = a.n, lr = a.lr, ncol = a.ncol, rows = a.rows;
+    const int  hc = a.hc;
+    const long HN = (long)hc * n;
+    const unsigned bx = d % a.ndx, by = (d / a.ndx) % a.ndy, bz = d / (a.ndx * a.ndy);
+    const long r0 = (long)by * RT;
+    const long c0 = (long)bx * NT;
+    const long ka = (long)bz * a.kc;
+    const long kb = (ka + a.kc < HN) ? ka + a.kc : HN;
+    const bool live = r0 < rows && c0 < ncol && ka < HN;
+
+    uint4 pv[kOnePreD][kVB];
+    float ps[kOnePreD][kVB];
+#pragma unroll
+    for (int s = 0; s < kOnePreD; ++s) {
+        const long k0 = ka + (long)s * kTKT;
+#pragma unroll
+        for (int v = 0; v < kVB; ++v) {
+            pv[s][v] = make_uint4(0u, 0u, 0u, 0u);
+            ps[s][v] = 0.0f;
+            if (!live || k0 >= kb) continue;
+            const int idx = tid + v * kThreads, tt = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
+            long col = c0 + tt; if (col >= ncol) col = ncol - 1;
+            const long k = k0 + k8;
+            if (col < lr) {
+                const unsigned char* row = (const unsigned char*)a.down + col * a.dld;
+                const uint2 cc = *(const uint2*)(row + k);
+                pv[s][v] = make_uint4(cc.x, cc.y, 0u, 0u);
+                ps[s][v] = ((const float*)(row + HN))[k / r4d_hc8::kDownGroup];
+            } else {
+                pv[s][v] = *(const uint4*)(a.injw + (col - lr) * HN + k);
+            }
+        }
+    }
+
+    one_wait(a.ctr, kOneDone0, a.ns);
+    if (!live) return;
+
+    v8f acc[AM][AN];
+#pragma unroll
+    for (int im = 0; im < AM; ++im)
+#pragma unroll
+        for (int in = 0; in < AN; ++in) acc[im][in] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    /* The k loop as there. The first kOnePreD steps stage B from the registers loaded above,
+     * picked by compare-and-select so the arrays stay in registers; the rest load it here. */
+    int s = 0;
+    for (long k0 = ka; k0 < kb; k0 += kTKT, ++s) {
+        const int c = (int)(k0 / n);
+        __syncthreads();
+        for (int idx = tid; idx < RT * (kTKT / 8); idx += kThreads) {
+            const int rr = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
+            long r = r0 + rr; if (r >= rows) r = rows - 1;
+            const float sc = a.scale[r * kHcMax + c];
+            const float* wp = a.w + k0 + k8;
+            float f8v[8];
+            bf8_f(*(const uint4*)(a.h + r * a.hrow + k0 + k8), f8v);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) f8v[e] = f8v[e] * sc * (wp[e] + a.wadd);
+            *(uint4*)(sA + rr * kTAP + k8) = f2bf8(f8v);
+        }
+        if (s < kOnePreD) {
+#pragma unroll
+            for (int v = 0; v < kVB; ++v) {
+                uint4 pvv = pv[0][v];
+                float psv = ps[0][v];
+#pragma unroll
+                for (int q = 1; q < kOnePreD; ++q)
+                    if (s == q) { pvv = pv[q][v]; psv = ps[q][v]; }
+                const int idx = tid + v * kThreads, tt = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
+                long col = c0 + tt; if (col >= ncol) col = ncol - 1;
+                *(uint4*)(sB + tt * kTAP + k8) =
+                    col < lr ? e4m3x8_bf16_of(make_uint2(pvv.x, pvv.y), psv) : pvv;
+            }
+        } else {
+            for (int idx = tid; idx < NT * (kTKT / 8); idx += kThreads) {
+                const int tt = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
+                long col = c0 + tt; if (col >= ncol) col = ncol - 1;
+                const long k = k0 + k8;
+                if (col < lr) {
+                    const unsigned char* row = (const unsigned char*)a.down + col * a.dld;
+                    *(uint4*)(sB + tt * kTAP + k8) =
+                        e4m3x8_bf16(row + k, ((const float*)(row + HN))[k / r4d_hc8::kDownGroup]);
+                } else {
+                    *(uint4*)(sB + tt * kTAP + k8) = *(const uint4*)(a.injw + (col - lr) * HN + k);
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int im = 0; im < AM; ++im) {
+            const int mt = wave / WN + im * WM;
+            if (mt >= MT) continue;
+#pragma unroll
+            for (int in = 0; in < AN; ++in) {
+                const int nt = wave % WN + in * WN;
+                if (nt >= NT16) continue;
+                acc[im][in] = gemm<kTKT / 16>(sA, kTAP, mt, sB, kTAP, nt, lane, acc[im][in]);
+            }
+        }
+    }
+
+    const float inv_hc = 1.0f / (float)hc;
+    const int   e0 = 8 * (lane >> 4), nn = lane & 15;
+#pragma unroll
+    for (int im = 0; im < AM; ++im) {
+        const int mt = wave / WN + im * WM;
+        if (mt >= MT) continue;
+#pragma unroll
+        for (int in = 0; in < AN; ++in) {
+            const int nt = wave % WN + in * WN;
+            if (nt >= NT16) continue;
+            const long col = c0 + nt * 16 + nn;
+            if (col >= ncol) continue;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const long r = r0 + mt * 16 + e0 + e;
+                if (r >= rows) continue;
+                const float v = acc[im][in][e];
+                if (a.part)     a.part[((long)bz * rows + r) * ncol + col] = v;
+                else if (col < lr) a.dbuf[r * lr + col] = f2bf(siluf_(v * inv_hc));
+                else            a.inj[r * a.irow + (col - lr)] = f2bf(2.0f * sigmoidf_(v * inv_hc));
+            }
+        }
+    }
+}
+
+/* Role R: hc_down_reduce_kernel's body for its block `rb`, behind every D workgroup. */
+__device__ __forceinline__ void one_r_role(const HcOneTileArgs& a, unsigned rb) {
+    one_wait(a.ctr, kOneDone1, a.nd);
+    const long i   = (long)rb * kThreads + threadIdx.x;
+    const long tot = a.rows * a.ncol;
+    if (i >= tot) return;
+    const int ksplit = a.ks;
+    float s = 0.0f;
+    int   z = 0;
+    for (; z + 8 <= ksplit; z += 8) {
+        float v[8];
+#pragma unroll
+        for (int t = 0; t < 8; ++t) v[t] = a.part[(long)(z + t) * tot + i];
+#pragma unroll
+        for (int t = 0; t < 8; ++t) s += v[t];
+    }
+    for (; z < ksplit; ++z) s += a.part[(long)z * tot + i];
+    const float inv_hc = 1.0f / (float)a.hc;
+    const long r = i / a.ncol, col = i - r * a.ncol;
+    if (col < a.lr) a.dbuf[r * a.lr + col] = f2bf(siluf_(s * inv_hc));
+    else            a.inj[r * a.irow + (col - a.lr)] = f2bf(2.0f * sigmoidf_(s * inv_hc));
+}
+
+/* Role U: hc_up_mix_tiled_kernel<RT, kTNT, true, I8>'s body for block `u`, every k step's codes
+ * loaded before the wait for `d`. s_u and s_N take the tiles' bytes once the WMMAs are done. */
+template <int RT, bool I8>
+__device__ __forceinline__ void one_u_role(const HcOneTileArgs& a, unsigned u,
+                                           unsigned short* __restrict__ sA,
+                                           unsigned short* __restrict__ sB,
+                                           unsigned int& s_arrived) {
+    constexpr int NT = kTNT;
+    constexpr int MT = RT / 16, NT16 = NT / 16;
+    constexpr int WM = (MT < kWaves) ? MT : kWaves, WN = kWaves / WM;
+    constexpr int AM = (MT + WM - 1) / WM, AN = (NT16 + WN - 1) / WN;
+    constexpr int kVB = NT * (kTKT / 8) / kThreads;
+    static_assert(2 * RT * NT <= (RT + NT) * kTAP, "s_u and s_N fit in the tiles' bytes");
+
+    const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const long n = a.n, lr = a.lr, rows = a.rows;
+    const int  hc  = a.hc;
+    const int  ipb = NT / hc;                       /* channels this workgroup owns */
+    const unsigned bx = u % a.nux, by = u / a.nux;
+    const long r0 = (long)by * RT;
+    const long i0 = (long)bx * ipb;
+
+    uint2 pc[kOneNQ][kVB];
+    float pcs[kOneNQ][kVB];
+#pragma unroll
+    for (int s = 0; s < kOneNQ; ++s)
+#pragma unroll
+        for (int v = 0; v < kVB; ++v) {
+            const int idx = tid + v * kThreads, tt = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
+            const long j = (long)(tt % hc) * n + i0 + tt / hc;
+            const long k = (long)s * kTKT + k8;
+            const unsigned char* row = (const unsigned char*)a.up + j * a.uld;
+            pc[s][v]  = *(const uint2*)(row + k);
+            pcs[s][v] = ((const float*)(row + lr))[k / r4d_hc8::up_group(lr)];
+        }
+
+    if (a.nr > 0) one_wait(a.ctr, kOneDone2, a.nr);
+    else          one_wait(a.ctr, kOneDone1, a.nd);
+
+    v8f acc[AM][AN];
+#pragma unroll
+    for (int im = 0; im < AM; ++im)
+#pragma unroll
+        for (int in = 0; in < AN; ++in) acc[im][in] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int s = 0; s < kOneNQ; ++s) {
+        const long k0 = (long)s * kTKT;
+        __syncthreads();
+        for (int idx = tid; idx < RT * (kTKT / 8); idx += kThreads) {
+            const int rr = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
+            long r = r0 + rr; if (r >= rows) r = rows - 1;
+            const long kk = k0 + k8;
+            uint4 va = make_uint4(0u, 0u, 0u, 0u);
+            if (kk + 8 <= lr) va = *(const uint4*)(a.dbuf + r * lr + kk);
+            *(uint4*)(sA + rr * kTAP + k8) = va;
+        }
+#pragma unroll
+        for (int v = 0; v < kVB; ++v) {
+            uint2 pcv = pc[0][v];
+            float psv = pcs[0][v];
+#pragma unroll
+            for (int q = 1; q < kOneNQ; ++q)
+                if (s == q) { pcv = pc[q][v]; psv = pcs[q][v]; }
+            const int idx = tid + v * kThreads, tt = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
+            *(uint4*)(sB + tt * kTAP + k8) = e4m3x8_bf16_of(pcv, psv);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int im = 0; im < AM; ++im) {
+            const int mt = wave / WN + im * WM;
+            if (mt >= MT) continue;
+#pragma unroll
+            for (int in = 0; in < AN; ++in) {
+                const int nt = wave % WN + in * WN;
+                if (nt >= NT16) continue;
+                acc[im][in] = gemm<kTKT / 16>(sA, kTAP, mt, sB, kTAP, nt, lane, acc[im][in]);
+            }
+        }
+    }
+    /* The tiles are read by the last WMMAs; s_u and s_N are written over them. */
+    __syncthreads();
+    unsigned short* const s_u = sA;
+    unsigned short* const s_N = sA + RT * NT;
+
+    for (int idx = tid; idx < RT * NT; idx += kThreads) {
+        const int  rl = idx / NT, rem = idx - rl * NT;
+        const int  c  = rem / ipb, ii = rem - c * ipb;
+        const long r  = r0 + rl;
+        if (r >= rows) continue;
+        const long j = (long)c * n + i0 + ii;
+        s_N[rl * NT + ii * hc + c] =
+            f2bf(bf2f(a.h[r * a.hrow + j]) * a.scale[r * kHcMax + c] * (a.w[j] + a.wadd));
+    }
+    const int e0 = 8 * (lane >> 4), nn = lane & 15;
+#pragma unroll
+    for (int im = 0; im < AM; ++im) {
+        const int mt = wave / WN + im * WM;
+        if (mt >= MT) continue;
+#pragma unroll
+        for (int in = 0; in < AN; ++in) {
+            const int nt = wave % WN + in * WN;
+            if (nt >= NT16) continue;
+            const int  t = nt * 16 + nn;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const long r = r0 + mt * 16 + e0 + e;
+                if (r >= rows) continue;
+                s_u[(r - r0) * NT + t] = f2bf(sigmoidf_(acc[im][in][e]));
+            }
+        }
+    }
+    __syncthreads();
+
+    const float inv_hc = 1.0f / (float)hc;
+    for (int idx = tid; idx < RT * ipb; idx += kThreads) {
+        const int  rl = idx / ipb, ii = idx - rl * ipb;
+        const long r  = r0 + rl;
+        if (r >= rows) continue;
+        const unsigned short* const up_ = s_u + rl * NT + ii * hc;
+        const unsigned short* const np_ = s_N + rl * NT + ii * hc;
+        float acc2 = 0.0f;
+        for (int c = 0; c < hc; ++c) acc2 += bf2f(up_[c]) * bf2f(np_[c]);
+        a.x[r * a.xrow + i0 + ii] = f2bf(acc2 * inv_hc);
+    }
+
+    if (a.q) {
+        /* The group's last workgroup quantises it, as hc_up_mix_tiled_kernel's finisher. A row of
+         * the tile past the step still takes part in the cross-lane max (its lanes add nothing to
+         * a live row's group), so every lane of a wave meets it. */
+        const int nbw = kUpTB / ipb;
+        __threadfence();
+        __syncthreads();
+        const unsigned slot = kOneHdr + by * (unsigned)(n / kUpTB) + (unsigned)(i0 / kUpTB);
+        if (tid == 0)
+            s_arrived = __hip_atomic_fetch_add(&a.ctr[slot], 1u, __ATOMIC_ACQ_REL,
+                                               __HIP_MEMORY_SCOPE_AGENT);
+        __syncthreads();
+        if (s_arrived + 1u == (unsigned)nbw) {
+            if (tid == 0)
+                __hip_atomic_store(&a.ctr[slot], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __threadfence();
+            const long gb = (i0 / kUpTB) * kUpTB;
+            if (a.rq) {
+                for (int rl = wave; rl < RT; rl += kWaves) {
+                    const long r = r0 + rl;
+                    if (r >= rows) break;
+                    const unsigned short* const xr = a.x + r * a.xrow + gb;
+                    float v[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) v[j] = bf2f(xr[lane * 4 + j]);
+                    hc_rot_group(v, lane, a.rq + r * a.rqrow + gb, a.rqs + r * a.rsrow + gb / kUpTB);
+                }
+            }
+            constexpr int kTPR = kThreads / RT;             /* threads a row; RT divides kThreads */
+            const int  rl = tid / kTPR, lr_ = tid % kTPR;
+            const long r  = r0 + rl;
+            const bool rlive = r < rows;
+            const unsigned short* const xr = a.x + (rlive ? r : r0) * a.xrow + gb;
+            float m = 0.0f;
+            if (rlive)
+                for (int tt = lr_; tt < kUpTB; tt += kTPR) m = fmaxf(m, fabsf(bf2f(xr[tt])));
+            m = r4d_xor_max<kTPR>(m);
+            if (rlive) {
+                const float sc  = m > 0.0f ? m * (1.0f / q8_top<I8>()) : 1.0f;
+                const float inv = 1.0f / sc;
+                if (lr_ == 0) a.qs[r * a.srow + gb / kUpTB] = sc;
+                for (int d = lr_; d < kUpTB / 4; d += kTPR) {
+                    const int c4 = d * 4;
+                    const uint32_t pk = q8_pack4<I8>(bf2f(xr[c4 + 0]), bf2f(xr[c4 + 1]),
+                                                     bf2f(xr[c4 + 2]), bf2f(xr[c4 + 3]), inv);
+                    *(unsigned*)(a.q + r * a.qrow + gb + c4) = (unsigned)pk;
+                }
+            }
+        }
+    }
+    one_finish(a.ctr, a.nu);
+}
+
+template <int RT, bool I8>
+__global__ __launch_bounds__(kThreads)
+void hc_one_tile_kernel(const HcOneTileArgs a) {
+    /* The A and B tiles, shared by D and U; U's s_u and s_N take them after its WMMAs. */
+    __shared__ __align__(16) unsigned short s_tile[(RT + kTNT) * kTAP];
+    __shared__ float s_part[kWaves][kHcMax];
+    __shared__ unsigned int s_t, s_arrived;
+    unsigned short* const sA = s_tile;
+    unsigned short* const sB = s_tile + RT * kTAP;
+    const unsigned t = one_ticket(a.ctr, s_t);
+    if (t < a.ns) {
+        one_s_role(a, (long)t, s_part);
+        one_done(a.ctr, kOneDone0);
+    } else if (t < a.ns + a.nd) {
+        one_d_role<RT>(a, t - a.ns, sA, sB);
+        one_done(a.ctr, kOneDone1);
+    } else if (t < a.ns + a.nd + a.nr) {
+        one_r_role(a, t - a.ns - a.nd);
+        one_done(a.ctr, kOneDone2);
+    } else {
+        one_u_role<RT, I8>(a, t - a.ns - a.nd - a.nr, sA, sB, s_arrived);
+    }
+}
+
+/* B workgroup passes for the `upw` axis (0 = 4) where the shape takes them: P * 64 / hc channels a
+ * workgroup must divide a scale group and the width. 0 when none does. */
+static inline int hc_one_passes(long long upw, long long n, int hc) {
+    if (hc <= 0 || kUpRows % hc) return 0;
+    const long long ipb = kUpRows / hc;
+    for (int p : { 4, 2, 1 }) {
+        if (upw > 0 && p != upw) continue;
+        const long long cpw = p * ipb;
+        if (kUpTB % cpw == 0 && n % cpw == 0) return p;
+    }
+    return 0;
+}
+
+static inline int hc_one_row_launch(int P, bool i8, const HcOneRowArgs& oa, unsigned grid,
+                                    size_t lds, RadStream s) {
+    int rc = RAD_OK;
+#define HC_ONE_ROW(P_, I8_)                                                                      \
+    rc = R4D_EMIT(s, (hc_one_row_kernel<P_, I8_>), dim3(grid), dim3(kThreads), lds, oa)
+    switch (P) {
+        case 4:  if (i8) HC_ONE_ROW(4, true); else HC_ONE_ROW(4, false); break;
+        case 2:  if (i8) HC_ONE_ROW(2, true); else HC_ONE_ROW(2, false); break;
+        default: if (i8) HC_ONE_ROW(1, true); else HC_ONE_ROW(1, false); break;
+    }
+#undef HC_ONE_ROW
+    return rc;
+}
+
+static inline int hc_one_tile_launch(int rt, bool i8, const HcOneTileArgs& oa, unsigned grid,
+                                     RadStream s) {
+    int rc = RAD_OK;
+#define HC_ONE_TILE(RT_, I8_)                                                                    \
+    rc = R4D_EMIT(s, (hc_one_tile_kernel<RT_, I8_>), dim3(grid), dim3(kThreads), 0, oa)
+    if (rt == 32) { if (i8) HC_ONE_TILE(32, true); else HC_ONE_TILE(32, false); }
+    else          { if (i8) HC_ONE_TILE(64, true); else HC_ONE_TILE(64, false); }
+#undef HC_ONE_TILE
+    return rc;
+}
+
+/* Static LDS of hc_one_row_kernel beside the dynamic region, at the widest P; the launcher bounds
+ * hc * n with it as kernel A's own launch does. */
+constexpr long kOneRowStaticLds = (long)(kWaves * kHcMax + kHcMax) * (long)sizeof(float)
+                                + (long)kWaves * kWave * 8 * (long)sizeof(unsigned short)
+                                + 4L * kOneRgMax * kUpRows * (long)sizeof(unsigned short) + 16;
+
 }  // namespace
 
 // ============================================================== the plugin ABI entry points
@@ -3549,6 +4517,92 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
                           && (((uintptr_t)h->data & 15u) == 0u)
                           && (((uintptr_t)down->data & 15u) == 0u)
                           && (((uintptr_t)up->data & 15u) == 0u);
+    /* MAINLOBE: the tunable `launch` 1 issues a decode or verify read as one kernel (see "hc_read
+     * in one launch"), byte-identical to the forms below. A read it does not take -- another
+     * lowrank, bf16 mixing matrices, hc 3, more than kOneMaxRows rows, no counter block (the null
+     * stream) -- runs the split launches as with 0. */
+    if (r4d_geti_or(a, "launch", 0) == 1 && f8 && lr == 64LL * kOneNQ && rows <= kOneMaxRows &&
+        kUpRows % hc == 0 && kTNT % hc == 0) {
+        unsigned int* const octr = hc_one_ctr(s);
+        const long ipb = (long)(kUpRows / hc);       /* channels a 64-row pass or tile covers */
+        if (octr && rows < kDecMinRows) {
+            const int  P  = hc_one_passes(r4d_geti_or(a, "upw", 0), n, (int)hc);
+            const long rg = hc_up_rg(rows, lr);
+            const long nrg = (long)((rows + rg - 1) / rg);
+            if (P > 0 && rg <= kOneRgMax && HN * 2 + kOneRowStaticLds <= 65536 &&
+                nrg * (long)(n / kUpTB) <= (long)kOneSlots) {
+                /* Kernel A's column ladder, as below: its blocks and their work are unchanged. */
+                long long ta = kDownTAMax;
+                while (ta > 4 && ((lr + ta - 1) / ta) * rows < 2 * want_wg()) ta >>= 1;
+                HcOneRowArgs oa{};
+                oa.h = (const unsigned short*)h->data;  oa.w = (const float*)w->data;
+                oa.down = down->data;  oa.up = up->data;
+                oa.injw = injw ? (const unsigned short*)injw->data : nullptr;
+                oa.dbuf = dbuf;  oa.scale = scale;
+                oa.inj = inj ? (unsigned short*)inj->data : nullptr;
+                oa.x = (unsigned short*)x->data;
+                oa.q = q ? (unsigned char*)q->data : nullptr;
+                oa.qs = q ? (float*)qs->data : nullptr;
+                oa.rq = rq ? (unsigned char*)rq->data : nullptr;
+                oa.rqs = rq ? (float*)rqs->data : nullptr;
+                oa.ctr = octr;
+                oa.dld = (long)dld;  oa.uld = (long)uld;  oa.rows = (long)rows;  oa.n = (long)n;
+                oa.lr = (long)lr;  oa.ta = (long)ta;  oa.hrow = (long)hrow;  oa.irow = (long)irow;
+                oa.xrow = (long)xrow;  oa.qrow = (long)qrow;  oa.srow = (long)srow;
+                oa.rqrow = (long)rqrow;  oa.rsrow = (long)rsrow;
+                oa.hc = (int)hc;  oa.rg = (int)rg;  oa.eps = eps;  oa.wadd = wadd;
+                oa.nax = (unsigned)((lr + ta - 1) / ta) + 1u;
+                oa.na  = oa.nax * (unsigned)rows;
+                oa.nbx = (unsigned)(n / ((long long)P * ipb));
+                oa.nb  = oa.nbx * (unsigned)nrg;
+                const long long dlds = HN * 2 > rg * lr * 4 ? HN * 2 : rg * lr * 4;
+                if (hc_one_row_launch(P, i8, oa, oa.na + oa.nb, (size_t)dlds, s) != RAD_OK)
+                    return R4D_NO(RAD_E_DEVICE);
+                return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+            }
+        } else if (octr && can_tile && rows >= kDecMinRows) {
+            const int  rt   = hc_down_rt(rows);
+            const bool fold = injw != nullptr && inj != nullptr;
+            const long ncol = fold ? lr + hc : lr;
+            const long nrt  = (rows + rt - 1) / rt;
+            const long kc   = hc_down_kchunk(lr, HN, nrt);
+            const int  ks   = (int)((HN + kc - 1) / kc);
+            if (rt <= 64 && (kUpTB % ipb) == 0 && (n % ipb) == 0 &&
+                nrt * (long)(n / kUpTB) <= (long)kOneSlots) {
+                if (ks > 1 && a->scratch_bytes < fixed + (long long)ks * rows * ncol * 4)
+                    return R4D_NO(RAD_E_SCRATCH);
+                HcOneTileArgs oa{};
+                oa.h = (const unsigned short*)h->data;  oa.w = (const float*)w->data;
+                oa.down = down->data;  oa.up = up->data;
+                oa.injw = fold ? (const unsigned short*)injw->data : nullptr;
+                oa.dbuf = dbuf;  oa.scale = scale;
+                oa.inj = fold ? (unsigned short*)inj->data : nullptr;
+                oa.part = ks > 1 ? (float*)((unsigned char*)a->scratch + fixed) : nullptr;
+                oa.x = (unsigned short*)x->data;
+                oa.q = q ? (unsigned char*)q->data : nullptr;
+                oa.qs = q ? (float*)qs->data : nullptr;
+                oa.rq = rq ? (unsigned char*)rq->data : nullptr;
+                oa.rqs = rq ? (float*)rqs->data : nullptr;
+                oa.ctr = octr;
+                oa.dld = (long)dld;  oa.uld = (long)uld;  oa.rows = (long)rows;  oa.n = (long)n;
+                oa.lr = (long)lr;  oa.ncol = ncol;  oa.kc = kc;  oa.hrow = (long)hrow;
+                oa.irow = (long)irow;  oa.xrow = (long)xrow;  oa.qrow = (long)qrow;
+                oa.srow = (long)srow;  oa.rqrow = (long)rqrow;  oa.rsrow = (long)rsrow;
+                oa.hc = (int)hc;  oa.ks = ks;  oa.eps = eps;  oa.wadd = wadd;
+                oa.ns  = (unsigned)rows;
+                oa.ndx = (unsigned)((ncol + kTNT - 1) / kTNT);
+                oa.ndy = (unsigned)nrt;
+                oa.nd  = oa.ndx * oa.ndy * (unsigned)ks;
+                oa.nr  = ks > 1 ? (unsigned)((rows * ncol + kThreads - 1) / kThreads) : 0u;
+                oa.nux = (unsigned)(n / ipb);
+                oa.nu  = oa.nux * (unsigned)nrt;
+                if (hc_one_tile_launch(rt, i8, oa, oa.ns + oa.nd + oa.nr + oa.nu, s) != RAD_OK)
+                    return R4D_NO(RAD_E_DEVICE);
+                return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+            }
+        }
+    }
+
     /* The row count picks the form. The per-row kernels read both mixing matrices once per row:
      * four rows is hidden by an issue-bound kernel, but 32 (eight sequences at depth 3) is 210 MB
      * per connection. So from kDecMinRows the products run tiled, 128 rows when there are enough

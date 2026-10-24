@@ -4793,6 +4793,33 @@ static const RadTunable tMv[] = {
   { "rb", kMvRb, NELEM(kMvRb), 0, "rows of the weight one wave owns. 0 = libr4d's own rule" },
 };
 
+/* ------------------------------------------------------------------------------- gated residual
+ * MAINLOBE: `launch` 1 issues a decode or verify read (up to 64 rows; E4M3 mixing matrices at
+ * lowrank 320; hc 2 or 4) as one kernel instead of two or four, its workgroups taking the split
+ * launches' roles in ticket order (r4d_hc_bf16.hip, "hc_read in one launch"); any other read keeps
+ * the split launches. `upw` is that form's up-product workgroup width in 64-row passes of mix_up
+ * (0 = 4, the width that keeps both roles resident at one and four rows). No axis changes the
+ * result: every output byte equals the split launches'. */
+static const int64_t kHcLaunch[] = { 0, 1 };
+static const int64_t kHcUpw[]    = { 0, 1, 2, 4 };
+static const RadTunable tHcRead[] = {
+  { "launch", kHcLaunch, NELEM(kHcLaunch), 0,
+    "1 = a decode or verify read in one kernel; 0 = the split launches" },
+  { "upw",    kHcUpw,    NELEM(kHcUpw),    0,
+    "one-launch up-product workgroup width in 64-row passes of mix_up. 0 = 4" },
+};
+/* `upw` means nothing to the split launches, so the tuner skips it there. */
+static int r4d_tune_valid_hc_read(const RadParam* p, int n_p, const RadParam* c, int n_c) {
+    (void)p; (void)n_p;
+    long long launch = 0, upw = 0;
+    for (int i = 0; i < n_c; ++i) {
+        if (c[i].kind != RAD_P_INT) continue;
+        if      (!std::strcmp(c[i].key, "launch")) launch = c[i].ival;
+        else if (!std::strcmp(c[i].key, "upw"))    upw = c[i].ival;
+    }
+    return (launch == 1 || upw == 0) ? 1 : 0;
+}
+
 /* ==================================================================================== the rows */
 
 /* ------------------------------------------- the small model ops and the sampler chain -------
@@ -6574,13 +6601,14 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
 
 { "hc_read_e4m3", "hc_read", "norm",
   "hc_read with the two mixing matrices stored as E4M3 rows -- half their bytes, the largest "
-  "weight stream a decode step reads after the experts -- in the same two launches",
+  "weight stream a decode step reads after the experts -- in the same two launches, or (tunable "
+  "`launch` 1, MAINLOBE) a decode or verify read at lowrank 320 in one",
   "any M; n a multiple of 512 and at most 7552; hc 2..4; lowrank a multiple of 64 up to 512; "
   "group 0 or 128",
   "bf16 stream, E4M3 mixing matrices with f32 scales in each row (128-column groups for "
   "mix_down, a quarter row for mix_up), f32 gain, bf16 out, E4M3 + f32 scale for the twin",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cHcReadE4m3), NOTUNE,
+  ROW(cHcReadE4m3), ROW(tHcRead), r4d_tune_valid_hc_read,
   nullptr, nullptr, r4d_rad_hc_read, r4d_rad_hc_read_scratch,
   r4d_rad_layout_hc_e4m3, r4d_rad_relayout_hc_e4m3,
   r4d_shape_hc_read, r4d_rad_unrelayout_hc_e4m3 },
