@@ -38,8 +38,8 @@ timed. The timeline gives every packet one, for the steps it records:
 | Link hold (staged prefill only) | the link gate, a counter | not timed (noted, `b`/`e` null) |
 
 - **Timeline signals** are created at startup, `cap` per card, GPU-only (no interrupt, no driver
-  event), each used once. `cap` defaults to max(65536, N × 4096). A step at 8 users is ~1,500
-  packets a card (verify, three draft passes, sampler, glue).
+  event), each used once. `cap` defaults to max(65536, N × 4096). A step at 8 users should be about
+  1,500 packets a card (verify, three draft passes, sampler, glue; an estimate from the graph).
 - **Read back once, after the window**, not a ring reused step by step: reading a step back means
   host work on the issuing threads (or a wait for its last packets) while later steps are issued,
   which is what the timeline must not disturb. Used once, the signals cost memory instead.
