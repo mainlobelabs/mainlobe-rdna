@@ -173,6 +173,44 @@ Names used throughout:
   abort waited on a `docker stop` of a hung server and cost ~17 min of production. To recover, `docker kill` the test
   container.
 
+## Kernel window 1 (2026-10-25, `$ML_RESULTS/kern1/RESULTS.md`)
+
+- **rowkern is exact and at parity.** T=0 texts are byte-identical, and the GPU selftest passes the cliff cases. Step time is
+  a median −0.5 % against sd4 (range −1.4 to +0.4 %), as its estimate said: ~0.05 ms a step, plus the rare cliff shapes.
+- **The emulator does not prove a kernel safe on gfx1201.** hc_read in one launch was byte-identical on 62 emulator
+  cases and on the card at M=1-7, then raised a hardware exception at M=8, its first tiled shape
+  (`hc_one_tile_kernel<32, true>`, 0x1016). Run `r4d_selftest --case <row>` on a card before any engine arm turns a new
+  kernel on. A faulting row stays in its own child process, so the rest of the catalogue still runs.
+- **Weight reads on lane 1 make the all-reduces ~30x slower.**
+  - With `RADIANCE_PREFETCH=1`, `ar_hc_write` and `ar_gather_hc_write` went from 14-17 µs to 440-456 µs a call.
+  - The reads themselves cost 29 µs and did speed up the trunk GEMMs: 18.1 → 13.4 µs and 23.9 → 15.0 µs a call.
+  - At 8 x 58K the step grew 43 %, even though only the MTP head's passes read there. With `=hc`, steps run 2-2.5x slower
+    for ~45 s after a start, and there is no gain after that.
+  - The mechanism is open (`mainlobe/arpf2`). Lane 1 is created at normal priority, so it is not queue priority.
+- **Batched T=0 output is not reproducible on the same engine.** Eight prompts sent at once differ run to run in 6-7 of 8
+  texts (P-2 vs P-1), because arrival timing changes batch composition. Kernel exactness is judged on prompts sent alone,
+  which match across every arm.
+- **One T=1 speed cell can be 5-14 % off** (upward outliers, e.g. 17.22 vs 15.88 ms). Two passes in reverse order, judged
+  on the faster pass, give a median spread of 0.9 %. Fixed-prompt T=0 cells (`port/t0fixed.py`) should do better: the
+  same tokens means the same expert hits.
+- **Memory on this host now limits restarts.**
+  - `/tmp` is tmpfs. It held 69 GB that is not ours (41 GB `/tmp/pytest-of-user`), and swap was full.
+  - So the 122 GB container no longer stays in the page cache across engine restarts.
+  - A cold start re-reads ~54 GB: the n-gram copy took 162 s against 16 s, and an arm took ~6 min to start against ~1.
+    Production's own restart after the window took ~6 min.
+- **RefEngine's lead is unchanged in the same window:** steps 14-32 % shorter at equal acceptance (1 user −28 % story / −29 %
+  code; 8 users −16 % / −14 %).
+- **Where a 1-user step goes** (`--profile-ops`, kern1 defaults):
+
+  | Op | Share |
+  |---|---|
+  | moe_gemm_q | 21 % |
+  | trunk gemm_nt_q | 17 % |
+  | out projection | 6 % |
+  | hc_read | 15.5 % (31.6 µs a call) |
+  | reducing writes | 8 % |
+  | router | 3.6 % |
+
 ## Backlog
 
 - Draft-off v2: skip the history pass too, and measure acceptance after resume. v1 (`--draft-live-kv`, which keeps the history
@@ -180,7 +218,7 @@ Names used throughout:
 
 - `--max-num-batched-tokens 6144` and `--prefill-interleave` for concurrent prompt reading.
 - The R1 T=1 slow path.
-- `hc_read` (14-16 % of a step).
-- INT6 trunk, MALL prefetch, mixed 3-bit experts.
+- `hc_read` (14-16 % of a step): the one-launch form needs its M>=8 fault fixed (`mainlobe/hcfix`).
+- INT6 trunk (`mainlobe/int6`, in kern2: conversion and KL gate pending), MALL prefetch (`mainlobe/arpf2`), mixed 3-bit experts.
 - MTP distillation on the 3090.
 - 300 W cap.
