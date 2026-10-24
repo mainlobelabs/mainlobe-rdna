@@ -59,6 +59,7 @@
 #include <mutex>
 #include "r4d.h"
 #include "r4d_emit.h"
+#include "r4d_launch.h"
 #include "r4d_gdn_args.h"
 #include "r4d_common.h"
 #include "r4d_gdn_wmma.h"
@@ -294,6 +295,14 @@ void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short*
     }
 }
 
+/* The staged dots below rely on a wave's lanes running in lockstep: a lane reads stage slots its
+ * neighbours wrote one instruction earlier, with no barrier. The host emulator (tests/r4d_emu) runs
+ * lanes as fibers that switch only at barriers, so it defines R4D_EMU_WAVE_SYNC as a wave barrier;
+ * a build defines nothing, and the device code is unchanged. */
+#ifndef R4D_EMU_WAVE_SYNC
+#define R4D_EMU_WAVE_SYNC() ((void)0)
+#endif
+
 /* A wave's dot product of the LDS vector with a contiguous bf16 row, using 512-byte loads but
  * summing in the scalar form's order.
  *
@@ -335,21 +344,25 @@ __device__ __forceinline__ float wave_dot_lds(const SV* __restrict__ sv,
 #pragma unroll
                 for (int u = 0; u < kU; ++u) {
                     *(uint4*)(stage + lane * 8) = v[u];
+                    R4D_EMU_WAVE_SYNC();
 #pragma unroll
                     for (int t = 0; t < 8; ++t) {
                         const int jj = lane + t * kWave;
                         acc += sv_at(sv, j + (long)u * kPer + jj) * bf2f(stage[jj]);
                     }
+                    R4D_EMU_WAVE_SYNC();
                 }
             }
         }
         for (; j + kPer <= HN; j += kPer) {
             *(uint4*)(stage + lane * 8) = *(const uint4*)(wr + j + lane * 8);
+            R4D_EMU_WAVE_SYNC();
 #pragma unroll
             for (int t = 0; t < 8; ++t) {
                 const int jj = lane + t * kWave;
                 acc += sv_at(sv, j + jj) * bf2f(stage[jj]);
             }
+            R4D_EMU_WAVE_SYNC();
         }
     }
     for (long i = j + lane; i < HN; i += kWave) acc += sv_at(sv, i) * bf2f(wr[i]);
@@ -454,6 +467,7 @@ __device__ __forceinline__ void wave_dot_hc(const unsigned short* __restrict__ s
 #pragma unroll
                 for (int u = 0; u < kU; ++u) {
                     *(uint4*)(stage + lane * 8) = v[u];
+                    R4D_EMU_WAVE_SYNC();
 #pragma unroll
                     for (int t = 0; t < 8; ++t) {
                         const int  jj = lane + t * kWave;
@@ -462,11 +476,13 @@ __device__ __forceinline__ void wave_dot_hc(const unsigned short* __restrict__ s
                         for (int c = 0; c < hc; ++c)
                             acc[c] += bf2f(sv[(long)c * svstride + jg]) * wv;
                     }
+                    R4D_EMU_WAVE_SYNC();
                 }
             }
         }
         for (; j + kPer <= n; j += kPer) {
             *(uint4*)(stage + lane * 8) = *(const uint4*)(wr + j + lane * 8);
+            R4D_EMU_WAVE_SYNC();
 #pragma unroll
             for (int t = 0; t < 8; ++t) {
                 const int  jj = lane + t * kWave;
@@ -475,6 +491,7 @@ __device__ __forceinline__ void wave_dot_hc(const unsigned short* __restrict__ s
                 for (int c = 0; c < hc; ++c)
                     acc[c] += bf2f(sv[(long)c * svstride + jg]) * wv;
             }
+            R4D_EMU_WAVE_SYNC();
         }
     }
     for (long i = j + lane; i < n; i += kWave) {
@@ -544,7 +561,7 @@ void mtp_enter_kernel(const unsigned short* __restrict__ h, const unsigned short
                       unsigned short* __restrict__ x,
                       long rows, long n, int hc, int flat, float eps, float wadd,
                       long hrow, long erow, long xrow) {
-    extern __shared__ unsigned short sM[];        /* [hc * n] nh, then [n] ne */
+    R4D_DYN_LDS(unsigned short, sM);              /* [hc * n] nh, then [n] ne */
     __shared__ float s_part[kWaves][kHcMax];
     __shared__ float s_pe[kWaves];
     __shared__ float s_scale[kHcMax];
@@ -724,7 +741,7 @@ void hc_read_a_kernel(const unsigned short* __restrict__ h, const float* __restr
                       float* __restrict__ scaleout,
                       long rows, long n, int hc, long lr, long ta, long hrow, long irow,
                       float eps, float wadd) {
-    extern __shared__ unsigned short sN[];          /* [hc * n], transposed per 256-element chunk */
+    R4D_DYN_LDS(unsigned short, sN);                /* [hc * n], transposed per 256-element chunk */
     __shared__ float s_part[kWaves][kHcMax];
     __shared__ float s_scale[kHcMax];
     /* One 256-entry staging slot per wave (4 KiB); no barrier, a wave uses only its own. */
@@ -895,6 +912,7 @@ __device__ __forceinline__ void wave_dot_lds_rows(const float* __restrict__ sv, 
     if (((uintptr_t)wr & 15u) == 0u) {
         for (; j + kPer <= HN; j += kPer) {
             *(uint4*)(stage + lane * 8) = *(const uint4*)(wr + j + lane * 8);
+            R4D_EMU_WAVE_SYNC();
 #pragma unroll
             for (int t = 0; t < 8; ++t) {
                 const int   jj = lane + t * kWave;
@@ -902,6 +920,7 @@ __device__ __forceinline__ void wave_dot_lds_rows(const float* __restrict__ sv, 
 #pragma unroll
                 for (int r = 0; r < RG; ++r) acc[r] += sv_at(sv, (long)r * sv_ld + j + jj) * wv;
             }
+            R4D_EMU_WAVE_SYNC();
         }
     }
     for (long i = j + lane; i < HN; i += kWave) {
@@ -916,7 +935,7 @@ __global__ __launch_bounds__(kThreads)
 void hc_up_kernel(const void* __restrict__ upv, long uld, const unsigned short* __restrict__ dbuf,
                   unsigned short* __restrict__ ubuf, long rows, long hn, long lr) {
     const unsigned short* __restrict__ up = (const unsigned short*)upv;
-    extern __shared__ float sd[];                   /* [RG * lr] */
+    R4D_DYN_LDS(float, sd);                         /* [RG * lr] */
     __shared__ unsigned short s_stage[kWaves][kWave * 8];   /* wave_dot_lds, one slot a wave */
     const long r0 = (long)blockIdx.y * RG;
     if (r0 >= rows) return;
@@ -1003,7 +1022,7 @@ void hc_up_mix_kernel(const void* __restrict__ upv, long uld,
                       float* __restrict__ rqs, unsigned int* __restrict__ ctr,
                       long rows, long n, int hc, long lr, long hrow, long xrow,
                       long qrow, long srow, long rqrow, long rsrow, float wadd) {
-    extern __shared__ float sd[];                   /* [RG * lr] */
+    R4D_DYN_LDS(float, sd);                         /* [RG * lr] */
     __shared__ unsigned short s_stage[kWaves][kWave * 8];   /* wave_dot_lds, one slot a wave */
     __shared__ unsigned short s_u[RG * kUpRows];
     const unsigned short* __restrict__ up = (const unsigned short*)upv;
