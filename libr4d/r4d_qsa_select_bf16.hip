@@ -916,7 +916,7 @@ __global__ __launch_bounds__(kLocalThreads) void qsa_local_kernel(
     const int32_t* __restrict__ nc, const int32_t* __restrict__ pos,
     const int32_t* __restrict__ cu,
     uint32_t* __restrict__ ck, int32_t* __restrict__ ci, int32_t* __restrict__ cc,
-    int nb, int topk, int ratio, int nseq, int s_ld, int t_ld, int chunk) {
+    int nb, int topk, int ratio, int nseq, int s_ld, int t_ld, int chunk, int rows) {
 
     constexpr int LT = kLocalThreads;
     __shared__ uint32_t hist[kBins], suf[kBins], wsum[LT / kWave];
@@ -926,6 +926,9 @@ __global__ __launch_bounds__(kLocalThreads) void qsa_local_kernel(
 
     const int m = (int)blockIdx.y, c = (int)blockIdx.x;
     const int t = (int)threadIdx.x, lane = t & (kWave - 1), wave = t >> 5;
+    /* A query row the launch added past the full-card cliff (r4d_cliff_rows): it owns no scratch
+     * slot, so it leaves before writing its count. Block-uniform. */
+    if (m >= rows) return;
 
     if (t == 0) { sh_seq = 0; cc[(size_t)m * kParWMax + c] = 0; }
     __syncthreads();
@@ -1120,12 +1123,16 @@ static int r4d_qsa_select_bf16_emit(long score, long bt, long nc, long pos, long
         uint32_t* ck = (uint32_t*)scratch;
         int32_t*  ci = (int32_t*)(ck + (size_t)kParM * kParWMax * topk);
         int32_t*  cc = ci + (size_t)kParM * kParWMax * topk;
+        /* The local pass is nchunk x M workgroups of sixteen waves: at eight sequences' verify (32
+         * rows) and 48-64K of context, four chunks, exactly one full card. Its rows step past the
+         * cliff (r4d_cliff_rows); an added row leaves at once. */
+        const unsigned gm = r4d_cliff_rows((uint32_t)M, (uint32_t)nchunk, kLocalThreads / kWave);
         const int rc = R4D_EMIT(stream, qsa_local_kernel<Signed>,
-                                dim3((unsigned)nchunk, (unsigned)M), dim3(kLocalThreads),
+                                dim3((unsigned)nchunk, gm), dim3(kLocalThreads),
                                 (size_t)chunk * sizeof(uint32_t),
                                 (const float*)score, (const int32_t*)bt, (const int32_t*)nc,
                                 (const int32_t*)pos, (const int32_t*)cu, ck, ci, cc, nb, topk,
-                                ratio, nseq, s_ld, t_ld, chunk);
+                                ratio, nseq, s_ld, t_ld, chunk, M);
         if (rc != RAD_OK) return rc;
         return R4D_EMIT(stream, qsa_merge_kernel<Signed>, dim3((unsigned)M), dim3(kMergeThreads),
                         (size_t)nchunk * topk * sizeof(uint32_t), (const uint32_t*)ck,

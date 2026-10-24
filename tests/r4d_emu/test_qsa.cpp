@@ -379,9 +379,9 @@ Fix fix_wide(int dist) {
 
 /* r4d_selftest's qsa_select_split_one at emulator size: three chunks, 96 distinct scores so the
  * tie rule decides, one page in 64 dead, `per` draft rows a sequence. */
-Fix fix_split(int S, int per) {
+Fix fix_split(int S, int per, int nb = 12001, int n = 11000) {
     Fix f; f.name = "split: " + std::to_string(S) + " seq x " + std::to_string(per) + " rows, 96 scores";
-    const int M = S * per, nb = 12001, topk = 512, ratio = 4, pages = 8192, n = 11000;
+    const int M = S * per, topk = 512, ratio = 4, pages = 8192;
     f.shape(S, M, nb, nb, topk, ratio);
     for (int s = 0; s < S; ++s) {
         const int ns = n - s * 1300;
@@ -393,6 +393,16 @@ Fix fix_split(int S, int per) {
     f.cu[S] = M;
     for (int m = 0; m < M; ++m)
         for (int b = 0; b < nb; ++b) f.score(m, b) = (float)((b * 31 + m * 17) % 96) * 0.125f;
+    return f;
+}
+
+/* Eight sequences' verify, 32 rows, over 13001 blocks: four chunks, so the split path's local pass
+ * is 4 x 32 workgroups of sixteen waves, exactly one full card (2048 waves). The launcher steps its
+ * rows past that cliff (r4d_cliff_rows); the row it adds must leave every table, count and scratch
+ * slot alone. */
+Fix fix_split_cliff() {
+    Fix f = fix_split(8, 4, 13001, 12500);
+    f.name = "split: 32 rows x 4 chunks, one full card";
     return f;
 }
 
@@ -611,7 +621,8 @@ int main(int argc, char** argv) {
         for (int i = 0; i < n; ++i) fixtures.push_back([i] { return as_signed(fix_random(i), -1.0f, true); });
     } else {
         fixtures = { fix_decode, fix_prefill, fix_few_live, fix_wide_launch,
-                     [] { return fix_split(1, 4); }, [] { return fix_split(2, 4); }, fix_split_sparse, fix_big_topk,
+                     [] { return fix_split(1, 4); }, [] { return fix_split(2, 4); }, fix_split_cliff,
+                     fix_split_sparse, fix_big_topk,
                      [] { return fix_no_split(true); }, [] { return fix_no_split(false); } };
         for (int d = 0; d < 5; ++d) fixtures.push_back([d] { return fix_wide(d); });
         for (int i = 0; i < 150; ++i) fixtures.push_back([i] { return fix_sweep(i); });

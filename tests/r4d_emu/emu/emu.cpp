@@ -267,9 +267,11 @@ static void lds_reserve(size_t bytes) {
 
 int emu_grids = 0;
 int emu_last_block = 0;
+dim3 emu_last_grid;
 const char* emu_last_kernel = "";
 void emu_run_grid(dim3 grid, dim3 block, void (*body)(void*), void* ctx, size_t dyn_lds) {
     ++emu_grids;
+    emu_last_grid = grid;
     const int n = (int)(block.x * block.y * block.z);
     emu_last_block = n;
     if (block.y != 1 || block.z != 1 || n % 32 || n > 1024) { std::fprintf(stderr, "emu: block shape\n"); std::abort(); }

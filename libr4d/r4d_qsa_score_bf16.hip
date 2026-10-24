@@ -371,7 +371,12 @@ static int r4d_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, l
         const long long qt = (M + kMxQ - 1) / kMxQ, tiles = (nb + 15) / 16;
         long long tpw = (tiles * qt + kMxWavesTarget - 1) / kMxWavesTarget;
         if (tpw < kMxMinTiles) tpw = kMxMinTiles;
-        const unsigned gx = (unsigned)((tiles + tpw * kMxWaves - 1) / (tpw * kMxWaves));
+        /* Sized to about kMxWavesTarget waves, the grid can land on a whole number of cards: at
+         * five or more sequences' verify (two query tiles) over 254K of context, 256 x 2 blocks of
+         * four waves are exactly one. It steps past that cliff (r4d_cliff_rows); a wave whose
+         * block range starts past `nb` leaves at the head. */
+        const unsigned gx = r4d_cliff_rows(
+            (uint32_t)((tiles + tpw * kMxWaves - 1) / (tpw * kMxWaves)), (uint32_t)qt, kMxWaves);
         const int vec = (out_ld % 4 == 0) && ((out & 15) == 0);
 #define RAD_QSA_MX(H)                                                                             \
         emit_rc = R4D_EMIT(stream, (qsa_score_mx_kernel<H>), dim3(gx, (unsigned)qt),          \

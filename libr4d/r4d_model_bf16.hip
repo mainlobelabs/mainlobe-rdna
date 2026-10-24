@@ -151,6 +151,77 @@ __global__ __launch_bounds__(kThreads) void gather_rows_kernel(
     for (uint32_t i = threadIdx.x; i < n; i += kThreads) dst[i] = src[i];
 }
 
+// ---------------------------------------------------------------- the row copies, loads first
+// embed_lookup and gather_rows copy a row of n bf16 a workgroup. In the element loops above a lane
+// loads two bytes a step and stores them before its next load goes out, so a row costs one round
+// trip a step: in the gfx1201 code five for the 2560-wide embedding (its loop unrolls by two) and
+// ten for the 10240-wide stream gather_rows copies (by four), the first over the link where the
+// table is the pinned token embedding (--embedding-placement ram, the default).
+// Where both rows are 16-byte aligned and n is whole 8-element vectors, a lane instead loads all of
+// its NV vectors (v = tid, tid + kThreads, ...) before it stores any, so a row costs one round
+// trip. A vector past the row re-reads the row's last one and is not stored; NV is the launch's
+// ceil(n / 8 / kThreads). A copy, and the zero rows are zero, so the bytes are the element loop's.
+//
+// Each vector is held in its registers after the last load goes out (an empty asm that reads and
+// writes it). Used only by its guarded store, a load is otherwise sunk into that store's branch,
+// which puts the round trip back between every pair: without the asm the gfx1201 code is a load, a
+// wait and a store per vector.
+template <uint32_t NV>
+__device__ __forceinline__ void row_copy_v(const r4d_u32x4* __restrict__ src,
+                                           r4d_u32x4* __restrict__ dst, uint32_t nv) {
+    r4d_u32x4 v[NV];
+#pragma unroll
+    for (uint32_t j = 0; j < NV; ++j) {
+        const uint32_t i = threadIdx.x + j * kThreads;
+        v[j] = src[i < nv ? i : nv - 1u];
+    }
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+    for (uint32_t j = 0; j < NV; ++j) asm volatile("" : "+v"(v[j]));
+#endif
+#pragma unroll
+    for (uint32_t j = 0; j < NV; ++j) {
+        const uint32_t i = threadIdx.x + j * kThreads;
+        if (i < nv) dst[i] = v[j];
+    }
+}
+__device__ __forceinline__ void row_zero_v(r4d_u32x4* __restrict__ dst, uint32_t nv) {
+    for (uint32_t i = threadIdx.x; i < nv; i += kThreads) dst[i] = (r4d_u32x4)(0u);
+}
+
+// embed_lookup's copy (mult 1) on vectors: `nv` vectors a row, the table's row pitch.
+template <uint32_t NV>
+__global__ __launch_bounds__(kThreads) void embed_lookup_v_kernel(
+    const int32_t* __restrict__ tok, const r4d_u32x4* __restrict__ wte,
+    r4d_u32x4* __restrict__ x, uint32_t nv, int32_t n_vocab, int32_t vocab_off, uint32_t x_ld4,
+    uint32_t M) {
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;   // a row the launch added past the full-card cliff (r4d_cliff_rows)
+    const int32_t id = tok[m] - vocab_off;
+    r4d_u32x4* __restrict__ dst = x + (size_t)m * x_ld4;
+    if (id < 0 || id >= n_vocab) {
+        row_zero_v(dst, nv);
+        return;
+    }
+    row_copy_v<NV>(wte + (size_t)id * nv, dst, nv);
+}
+
+// gather_rows on vectors: pitches in vectors.
+template <uint32_t NV>
+__global__ __launch_bounds__(kThreads) void gather_rows_v_kernel(
+    const r4d_u32x4* __restrict__ x, const int32_t* __restrict__ idx, r4d_u32x4* __restrict__ y,
+    uint32_t nv, int32_t src_rows, uint32_t x_ld4, uint32_t y_ld4, uint32_t M) {
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;   // a row the launch added past the full-card cliff (r4d_cliff_rows)
+    const int32_t r = idx[m];
+    r4d_u32x4* __restrict__ dst = y + (size_t)m * y_ld4;
+    if (r < 0 || r >= src_rows) {
+        row_zero_v(dst, nv);
+        return;
+    }
+    row_copy_v<NV>(x + (size_t)r * x_ld4, dst, nv);
+}
+
 // ---------------------------------------------------------------- byte row gather / scatter
 //
 // ref_gather_rows and ref_scatter_rows at dtype u8. Separate from the bf16 pair because these move
@@ -209,9 +280,10 @@ __device__ __forceinline__ float act_f32(float v) { return v; }
 template <bool WF32, uint32_t THR, typename TX = uint16_t>
 __global__ __launch_bounds__(THR) void rmsnorm_kernel(
     const TX* __restrict__ x, const void* __restrict__ w, uint16_t* __restrict__ y,
-    uint32_t n, float eps, float wadd, float mult, uint32_t x_ld, uint32_t y_ld) {
+    uint32_t n, float eps, float wadd, float mult, uint32_t x_ld, uint32_t y_ld, uint32_t M) {
     __shared__ float lds[THR / kWave];
     const uint32_t m = blockIdx.x;
+    if (m >= M) return;   // a row the launch added past the full-card cliff (r4d_cliff_rows)
     const TX* __restrict__ xr = x + (size_t)m * x_ld;
     uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
 
@@ -231,9 +303,10 @@ __global__ __launch_bounds__(THR) void rmsnorm_kernel(
 // rmsnorm does, so the two agree bit for bit where rmsnorm's gain is one.
 __global__ __launch_bounds__(kThreads) void rmsnorm_p_kernel(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
-    uint32_t n, float eps, uint32_t x_ld, uint32_t y_ld) {
+    uint32_t n, float eps, uint32_t x_ld, uint32_t y_ld, uint32_t M) {
     __shared__ float lds[kThreads / kWave];
     const uint32_t m = blockIdx.x;
+    if (m >= M) return;   // a row the launch added past the full-card cliff (r4d_cliff_rows)
     const uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
     uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
     float ss = 0.0f;
@@ -657,12 +730,41 @@ __global__ __launch_bounds__(kThreads) void kv_store_fp8v4_kernel(
 // Pitches are in elements; 0 means tight. Pointers are bf16 except the index arrays, which are i32
 // (the core's derived buffers are all i32, core/sched/batch.cpp).
 
+/* The vectors a lane carries in the loads-first row copy (row_copy_v), or 0 where the element loop
+ * serves: a row that is not whole 16-byte vectors, aligned at both ends, or is past eight vectors a
+ * lane (16384 bf16). Pitches are in elements. */
+static uint32_t row_copy_nv(long src, long long src_ld, long dst, long long dst_ld, long long n) {
+    if (n % 8 || src_ld % 8 || dst_ld % 8 || (((uintptr_t)src | (uintptr_t)dst) & 15u)) return 0;
+    const long long per = (n / 8 + kThreads - 1) / kThreads;
+    return per <= 8 ? (uint32_t)per : 0u;
+}
+#define R4D_ROWV_CASES(X) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8)
+
 /* The plugin entry and r4d.h's long-stream entry share this body. */
 static int embed_lookup_bf16_emit(long tok, long wte, long x, int M, int n_embd, int n_vocab,
                                   int vocab_off, int x_ld, float mult, RadStream stream) {
     if (!tok || !wte || !x) return -1;
     if (M <= 0 || n_embd <= 0 || n_vocab <= 0 || vocab_off < 0) return -2;
     if (!x_ld) x_ld = n_embd;
+    /* A copy (mult 1) takes the loads-first rows where they fit, its rows stepped past the
+     * full-card cliff (r4d_cliff_rows). */
+    const uint32_t nvl = mult == 1.0f ? row_copy_nv(wte, n_embd, x, x_ld, n_embd) : 0u;
+    if (nvl) {
+        const dim3 grid(r4d_cliff_rows((uint32_t)M, 1, kWaves));
+        int rc = RAD_E_INVAL;
+        switch (nvl) {
+#define R4D_ELV(NV)                                                                              \
+            case NV:                                                                             \
+                rc = R4D_EMIT(stream, embed_lookup_v_kernel<NV>, grid, dim3(kThreads), 0,         \
+                              (const int32_t*)tok, (const r4d_u32x4*)wte, (r4d_u32x4*)x,          \
+                              (uint32_t)(n_embd / 8), (int32_t)n_vocab, (int32_t)vocab_off,       \
+                              (uint32_t)(x_ld / 8), (uint32_t)M);                                 \
+                break;
+            R4D_ROWV_CASES(R4D_ELV)
+#undef R4D_ELV
+        }
+        return rc == RAD_OK ? 0 : -4;
+    }
     return R4D_EMIT(stream, embed_lookup_kernel, dim3((uint32_t)M), dim3(kThreads), 0,
                     (const int32_t*)tok, (const uint16_t*)wte,
                     (uint16_t*)x, (uint32_t)n_embd, (int32_t)n_vocab, (int32_t)vocab_off,
@@ -683,7 +785,9 @@ static int embed_lookup_q_emit(const int32_t* tok, const void* wte, bool q, cons
     const bool quad = n_embd % 4 == 0 && x_ld % 4 == 0 && r4d_aligned(x, 8) &&
                       r4d_aligned(wte, q ? 4 : 8);
     const uint64_t threads = (uint64_t)M * (uint64_t)(quad ? n_embd / 4 : n_embd);
-    const dim3 grid((uint32_t)((threads + kThreads - 1) / kThreads));
+    /* Stepped past the full-card cliff (r4d_cliff_rows): the n-gram gather of 101 or 102 tokens
+     * is 253 or 255 workgroups of eight waves. A thread past the last entry leaves at the head. */
+    const dim3 grid(r4d_cliff_rows((uint32_t)((threads + kThreads - 1) / kThreads), 1, kWaves));
 #define R4D_ELQ(V, Q)                                                                             \
     R4D_EMIT(stream, (embed_lookup_q_kernel<V, Q>), grid, dim3(kThreads), 0, tok, wte, sc,      \
              (uint32_t)(sc_f32 ? 1u : 0u), x, (uint32_t)M, (uint32_t)n_embd, (int32_t)n_vocab,   \
@@ -707,6 +811,26 @@ static int gather_rows_bf16_emit(long x, long idx, long y, int M, int n, int src
     if (M <= 0 || n <= 0 || src_rows <= 0) return -2;
     if (!x_ld) x_ld = n;
     if (!y_ld) y_ld = n;
+    /* The loads-first rows where they fit (row_copy_v), stepped past the full-card cliff
+     * (r4d_cliff_rows). */
+    const uint32_t nvl = row_copy_nv(x, x_ld, y, y_ld, n);
+    if (nvl) {
+        const dim3 grid(r4d_cliff_rows((uint32_t)M, 1, kWaves));
+        int rc = RAD_E_INVAL;
+        switch (nvl) {
+#define R4D_GRV(NV)                                                                              \
+            case NV:                                                                             \
+                rc = R4D_EMIT(stream, gather_rows_v_kernel<NV>, grid, dim3(kThreads), 0,          \
+                              (const r4d_u32x4*)x, (const int32_t*)idx, (r4d_u32x4*)y,            \
+                              (uint32_t)(n / 8),                                                  \
+                              (int32_t)src_rows, (uint32_t)(x_ld / 8), (uint32_t)(y_ld / 8),      \
+                              (uint32_t)M);                                                       \
+                break;
+            R4D_ROWV_CASES(R4D_GRV)
+#undef R4D_GRV
+        }
+        return rc == RAD_OK ? 0 : -4;
+    }
     return R4D_EMIT(stream, gather_rows_kernel, dim3((uint32_t)M), dim3(kThreads), 0,
                     (const uint16_t*)x, (const int32_t*)idx,
                     (uint16_t*)y, (uint32_t)n, (int32_t)src_rows,
@@ -771,10 +895,12 @@ extern "C" int r4d_rmsnorm_mult_bf16(long x, long w, long y, int M, int n, float
     // columns a thread folds into the sum of squares and the fused kernel must be byte-identical
     // to this one followed by the quantiser.
     const int thr = r4d_act_threads(M, n);
+    // A drafter's 256-row head norm at 256 threads is exactly a full card; step past the cliff.
 #define R4D_RN_T(wf, T)                                                                         \
-    hipLaunchKernelGGL((rmsnorm_kernel<wf, T>), dim3((uint32_t)M), dim3(T), 0,                  \
+    hipLaunchKernelGGL((rmsnorm_kernel<wf, T>), dim3(r4d_cliff_rows((uint32_t)M, 1, T / kWave)),  \
+                       dim3(T), 0,                                                              \
                        (hipStream_t)stream, (const uint16_t*)x, (const void*)w, (uint16_t*)y,   \
-                       (uint32_t)n, eps, wadd, mult, (uint32_t)x_ld, (uint32_t)y_ld)
+                       (uint32_t)n, eps, wadd, mult, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)M)
 #define R4D_RN(wf)                                                                              \
     do { if (thr == 1024)     R4D_RN_T(wf, 1024);                                               \
          else if (thr == 512) R4D_RN_T(wf, 512);                                                \
@@ -800,9 +926,10 @@ extern "C" int r4d_rmsnorm_p_bf16(long x, long y, int M, int n, float eps,
     if (M <= 0 || n <= 0) return -2;
     if (!x_ld) x_ld = n;
     if (!y_ld) y_ld = n;
-    hipLaunchKernelGGL(rmsnorm_p_kernel, dim3((uint32_t)M), dim3(kThreads), 0, (hipStream_t)stream,
+    hipLaunchKernelGGL(rmsnorm_p_kernel, dim3(r4d_cliff_rows((uint32_t)M, 1, kThreads / kWave)),
+                       dim3(kThreads), 0, (hipStream_t)stream,
                        (const uint16_t*)x, (uint16_t*)y, (uint32_t)n, eps,
-                       (uint32_t)x_ld, (uint32_t)y_ld);
+                       (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)M);
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
@@ -1351,7 +1478,7 @@ static int rmsnorm_x_f32(const float* x, const void* w, uint16_t* y, int M, int 
 #define R4D_RNF_T(wf, T)                                                                        \
     hipLaunchKernelGGL((rmsnorm_kernel<wf, T, float>), dim3((uint32_t)M), dim3(T), 0,          \
                        (hipStream_t)stream, x, w, y, (uint32_t)n, eps, wadd, mult,              \
-                       (uint32_t)x_ld, (uint32_t)y_ld)
+                       (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)M)
 #define R4D_RNF(wf)                                                                             \
     do { if (thr == 1024)     R4D_RNF_T(wf, 1024);                                              \
          else if (thr == 512) R4D_RNF_T(wf, 512);                                               \

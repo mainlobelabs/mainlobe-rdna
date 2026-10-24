@@ -33,6 +33,7 @@ inline hipError_t hipGetLastError() { return 0; }
 /* one device, with the R9700's 64 KiB of LDS a workgroup, which launchers size dynamic LDS by */
 struct hipDeviceProp_t { size_t sharedMemPerBlock; };
 inline hipError_t hipGetDevice(int* d) { *d = 0; return hipSuccess; }
+inline hipError_t hipSetDevice(int) { return hipSuccess; }
 /* no graphs: a stream never captures */
 enum hipStreamCaptureStatus { hipStreamCaptureStatusNone = 0 };
 inline hipError_t hipStreamIsCapturing(hipStream_t, hipStreamCaptureStatus* s) {
@@ -166,6 +167,7 @@ emu_v8s emu_load_tr_b128(const void* p);
 int emu_cvt_pk_fp8(float a, float b, int old, bool hi);
 #define __builtin_amdgcn_cvt_pk_fp8_f32(a, b, old, hi) emu_cvt_pk_fp8((a), (b), (old), (hi))
 extern int emu_last_block;     /* threads a block of the last grid had: which kernel ran */
+extern dim3 emu_last_grid;     /* the last launch's grid, as the launcher sized it */
 
 /* Blocks run one after another on one OS thread, so a fence orders nothing that is not already in
  * order and an atomic is a plain read-modify-write. Enough for the split-K arrival pattern
@@ -188,10 +190,14 @@ inline hipError_t hipMemsetAsync(void* p, int v, size_t n, hipStream_t) { std::m
 inline hipError_t hipMemset(void* p, int v, size_t n) { std::memset(p, v, n); return 0; }
 inline hipError_t hipFree(void* p) { std::free(p); return 0; }
 
+struct alignas(4)  uchar4 { unsigned char x, y, z, w; };
 struct alignas(8)  uint2  { unsigned x, y; };
 struct alignas(16) uint4  { unsigned x, y, z, w; };
 struct alignas(16) int4   { int x, y, z, w; };
 struct alignas(16) float4 { float x, y, z, w; };
+inline uchar4 make_uchar4(unsigned char a, unsigned char b, unsigned char c, unsigned char d) {
+    return uchar4{a, b, c, d};
+}
 inline uint4 make_uint4(unsigned a, unsigned b, unsigned c, unsigned d) { return uint4{a, b, c, d}; }
 inline uint2 make_uint2(unsigned a, unsigned b) { return uint2{a, b}; }
 inline float4 make_float4(float a, float b, float c, float d) { return float4{a, b, c, d}; }
@@ -264,3 +270,4 @@ int emu_emit(const char* name, void (*k)(P...), dim3 g, dim3 b, size_t lds, cons
  * past the end faults */
 void* emu_dyn_lds();
 #define R4D_DYN_LDS(type, name) type* const name = (type*)emu_dyn_lds()
+#define R4D_DYN_LDS_A16(type, name) R4D_DYN_LDS(type, name)
