@@ -96,6 +96,9 @@ def main():
     check(timeline.label(golden) == "gemm_nt_q N=2560 K=3072 group=128 dtype=fp8a8", "label of the pinned line")
     check(timeline.pass_of(golden) == "trunk", "pass of the pinned line")
     check(timeline.lane_of(golden) == "lane0", "lane of the pinned line")
+    check(all(timeline.collective(o) for o in ("all_reduce", "all_gather", "ar_gather_hc_write",
+                                               "ar_rmsnorm_quant_i8")), "collectives")
+    check(not any(timeline.collective(o) for o in ("gather_rows", "moe_gather", None, "")), "not collectives")
 
     with tempfile.TemporaryDirectory() as d:
         for r in (0, 1):

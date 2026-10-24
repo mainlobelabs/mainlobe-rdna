@@ -15,7 +15,9 @@ So the AQL backend times its own packets.
 
 **Switch:** `RADIANCE_TIMELINE=N[,SKIP]` records N steps after SKIP warm steps (default 64), and
 writes one JSONL file a rank to `RADIANCE_TIMELINE_DIR` (default the working directory).
-`RADIANCE_TIMELINE_CAP` overrides the packets a card can hold. Unset, nothing changes.
+`RADIANCE_TIMELINE_CAP` overrides the packets a card can hold. Unset, nothing changes. A value the
+engine cannot serve (malformed, or on the host backend, which times no packets) stops startup, by
+name, before anything loads.
 
 ## 1. How a packet is timed
 
@@ -99,8 +101,9 @@ There's one capture buffer a card and one file a rank. Not visible:
    The window opens at the first pass of step SKIP (the trunk is issued ahead, during step SKIP - 1).
 2. After the scheduler commits step SKIP + N - 1 it stops recording, waits up to 3 s for the recorded
    packets to complete (the next step, issued ahead, keeps the cards busy meanwhile), converts the
-   ticks, writes the files and logs one line:
-   `MAINLOBE timeline: steps 128..159 (32) ... -> DIR/timeline-<stamp>-rank0.jsonl, -rank1.jsonl`.
+   ticks, writes the files and logs one line: `MAINLOBE timeline: steps 200..231, 51234 and 51190
+   packets (0 untimed), written to DIR/timeline-<stamp>-rank0.jsonl, DIR/timeline-<stamp>-rank1.jsonl
+   in 0.62 s`.
 3. A card whose buffer fills ends the window at that step; the header says so. An engine stopped
    inside the window writes what it has, marked partial.
 
@@ -133,8 +136,9 @@ Then one line a packet, in issue order a queue:
 **Off** (`RADIANCE_TIMELINE` unset): every hook is behind one relaxed load of a flag that stays 0.
 No signal is created or attached, no packet or record is written, and the tapes, the declared graph
 and every packet are as before; arch_test's pinned hashes hold, and so does the output. The fields
-added on the way (`TapeRec::tl_op`, `Sig::tl`, `Stream::ride_sig`) are written but never read
-off.
+added on the way change no decision: `TapeRec::tl_op` stays -1 and tape comparison ignores it,
+`Stream::ride_sig` only follows `ride`, and `Sig::tl` stays -1, so its test when the pool recycles a
+signal is never taken.
 
 **On, outside the window:** a thread-local store per issue (the op), the flag test per packet, and
 the capture's memory: at the default cap, 131,072 records of 72 bytes (9 MB) and as many runtime
@@ -152,7 +156,8 @@ written (estimated 0.3-1 s for 2 × 50K packets). The engine then serves as befo
 
 ## 7. Reading it: `mainlobe/timeline.py`
 
-`mainlobe/timeline.py FILE... [--md]` takes one file a rank. A step's period on a card runs from the
+`mainlobe/timeline.py FILE|DIR... [--json]` takes one file a rank, or a directory (its newest
+capture). Markdown by default, in prof-analyze.py's style. A step's period on a card runs from the
 first packet of that step to the first packet of the next; every packet on the card's queues that
 starts in the period belongs to it. Steps are grouped by their trunk pass's kind and rows (`verify
 4` is one user with three drafts, `verify 32` eight). Per group, rank and lane it reports:
@@ -164,11 +169,18 @@ starts in the period belongs to it. Steps are grouped by their trunk pass's kind
 - the top ops by kernel time;
 - the long gaps' neighbours, and each rank's estimated all-reduce spin.
 
+How to read the launch cost: a gap is only the part of a dependent launch between two packets. The
+rest (dispatch, wave launch, fences) sits inside each packet's interval, so inside busy time. The
+self-check splits the 2.14 µs floor into the two for a 16-byte fill; kernels a step times its
+in-packet part estimates the launch cost hidden in busy time.
+
 ## 8. Tests
 
 - `tests/timeline_test.cpp` (host): the switch's parsing, the window, the capture buffer under
   concurrent writers and when full, the kernel names, and the record format, line for line.
 - `tests/timeline_script_test.py` (host): `timeline.py` on synthetic files with known answers.
+- `tests/engine_e2e_test.cpp` (host): the engine refuses `RADIANCE_TIMELINE` by name on the host
+  backend, and a malformed value, before anything loads.
 - `tests/device_test.cpp`, on a card only (`device_test_card`, `ctest -L gpu`): a chain of known
   kernels on one card, timed, in order, with positive durations, and a join to a second queue; the
   cost of a timeline signal per dependent launch; whether unordered played dispatches still overlap

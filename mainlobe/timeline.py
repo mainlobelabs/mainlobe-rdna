@@ -30,7 +30,6 @@ from collections import defaultdict
 FORMAT = "radiance-timeline/1"
 LAUNCH_NS = 20_000                      # a gap under this is the launch path's, at or above it a wait
 WAITS = ("wait", "dma-wait", "drain", "ride-wait", "gate")
-AR_OPS = ("all_reduce", "all_gather", "ar_hc_write", "ar_gather_hc_write", "ar_gemm_hc_write")
 BINS_US = (0, 1, 2, 3, 4, 6, 8, 12, 20, 50, 100, 500)
 KERNEL = ("kernel", "blit")
 
@@ -82,6 +81,11 @@ def pass_of(p):
     if p["draft"] > 0:
         return f"draft round {p['draft']}"
     return "trunk" if p["kind"] != "none" else "other"
+
+
+def collective(op):
+    """A cross-rank op: all_reduce, all_gather, or a fused all-reduce (ar_hc_write, ar_rmsnorm_*...)."""
+    return bool(op) and (op in ("all_reduce", "all_gather") or op.startswith("ar_"))
 
 
 def lane_of(p):
@@ -181,7 +185,7 @@ def ar_spin(ranks, lo, hi):
     for r, (_, pk) in ranks.items():
         seq = defaultdict(list)
         for p in pk:
-            if p["pk"] in KERNEL and p["b"] is not None and p.get("op") in AR_OPS and lo <= p["step"] < hi:
+            if p["pk"] in KERNEL and p["b"] is not None and collective(p.get("op")) and lo <= p["step"] < hi:
                 seq[(p["step"], p["opi"])].append(p)
         runs[r] = {}
         for k, lst in seq.items():
@@ -337,8 +341,9 @@ def markdown(s, ranks):
     print("Busy is the union of kernel intervals on a card (all its queues); idle = the step's period "
           "minus busy. A gap is a dependent kernel's start minus the end of the kernel before it on its "
           "queue: launch (< 20 µs), long (≥ 20 µs: host work, the scheduler, a host-site op) or barrier "
-          "(a lane join, DMA or drain wait between them). All-reduce spin: time inside all-reduce "
-          "kernels before the later rank arrived.\n")
+          "(a lane join, DMA or drain wait between them). A gap is only the part of a launch between "
+          "two packets; the rest is inside each kernel's interval (TIMELINE.md §7). All-reduce spin: "
+          "time inside all-reduce kernels before the later rank arrived.\n")
     for h in heads:
         note = []
         if h.get("full_at") is not None:
