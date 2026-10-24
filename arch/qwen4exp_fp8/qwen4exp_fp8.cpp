@@ -1408,6 +1408,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.b_mtp_hw   = decl_b(b, nm.f("mtp_hw"),   g.act_dtype, {T, HN});
         m.b_mtp_e    = decl_b(b, nm.f("mtp_e"),    g.act_dtype, {T, g.n_embd});
         m.b_mtp_hout = decl_b(b, nm.f("mtp_hout"), g.act_dtype, {g.max_logit_rows, g.n_embd});
+        /* MAINLOBE RADIANCE_DRAFT_SELECT (rad_block_mtp_hc.h, MtpHcBlock::dsel): read here,
+         * since it decides the head's pair planes too. */
+        const int dsw = draft_select_switch();
+        const bool dsel = dsw == 1 && rad_op_declared(b, "draft_select");
+        if (g.rank == 0 && !ctx->shape_probe) {
+            if (dsw < 0)
+                fprintf(stderr, "radiance: qwen4exp: RADIANCE_DRAFT_SELECT=%s is not 0 or 1: the "
+                                "draft chains as they are\n", std::getenv("RADIANCE_DRAFT_SELECT"));
+            else if (dsw == 1 && !dsel)
+                fprintf(stderr, "radiance: qwen4exp: RADIANCE_DRAFT_SELECT: no kernel library "
+                                "serves `draft_select`: the draft chains as they are\n");
+        }
         /* The 2-bit draft head, when the model holds one: asked once here, since the answer
          * decides the head's buffers and the block reads it back from them. */
         if (mtp_draft_head_q2(b, MtpHcBlock::head_name(nm), nm.ckpt("lm_head.weight"))) {
@@ -1419,7 +1431,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * reassembles it (rad_arch.h). */
             m.b_mtp_dlog = decl_b(b, nm.f("mtp_dlog"), g.act_dtype,
                                   {g.max_logit_rows, vocab_head_rows(g)});
-            if (vocab_head_sharded(g)) {
+            /* MAINLOBE sampled drafts: `draft_support` candidates a draft row over all ranks, `sr`
+             * a rank, within what the chains serve (R <= 32 in row_topk and logit_rerank;
+             * draft_select's 64 under RADIANCE_DRAFT_SELECT). Under that switch a served support
+             * makes the run's planes the head's only pair planes. */
+            const int64_t sup  = ctx->draft_support;
+            const int64_t smax = dsel ? kDraftSelectMaxR : 32;
+            const int64_t sr   = sup > 0 && g.world > 0 ? sup / g.world : 0;
+            const bool sr_ok = sup > 0 && (vocab_head_sharded(g) || g.world <= 1) &&
+                               sup % g.world == 0 && sr >= kDraftTopR && sr <= smax;
+            const bool runs_only = dsel && sr_ok;
+            if (vocab_head_sharded(g) && !runs_only) {
                 m.b_mtp_dpair = decl_b(b, nm.f("mtp_dpair"), RAD_F32,
                                        {g.max_logit_rows, kDraftTopR, 2});
                 m.b_mtp_dgath = decl_b(b, nm.f("mtp_dgath"), RAD_F32,
@@ -1432,18 +1454,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.b_mtp_didx = decl_b(b, nm.f("mtp_didx"), RAD_I32, {g.max_logit_rows, kDraftTopR});
             m.b_mtp_dval = decl_b(b, nm.f("mtp_dval"), RAD_F32, {g.max_logit_rows, kDraftTopR});
 
-            /* MAINLOBE sampled drafts (--draft-sampling sampled): `draft_support` candidates a
-             * draft row over all ranks, `sr` a rank. Only where the greedy chain reranks (a
-             * sharded head, or one rank), and within row_topk's and logit_rerank's R <= 32. A
-             * support this head cannot meet is noted and the core drafts greedily. */
-            const int64_t sup = ctx->draft_support;
+            /* MAINLOBE sampled drafts (--draft-sampling sampled): the wide chain's planes, `sr`
+             * (above) candidates a rank. Only where the greedy chain reranks (a sharded head, or
+             * one rank). A support this head cannot meet is noted and the core drafts greedily.
+             * Under RADIANCE_DRAFT_SELECT the run needs only the pair planes. */
             if (sup > 0) {
-                const bool shard = vocab_head_sharded(g);
-                const int64_t sr = sup / g.world;
-                if ((shard || g.world <= 1) && sup % g.world == 0 && sr >= kDraftTopR && sr <= 32) {
+                if (sr_ok) {
                     m.mtp_sr = sr;
-                    m.b_mtp_sidx = decl_b(b, nm.f("mtp_sidx"), RAD_I32, {g.max_logit_rows, sr});
-                    m.b_mtp_sval = decl_b(b, nm.f("mtp_sval"), RAD_F32, {g.max_logit_rows, sr});
+                    if (!dsel) {
+                        m.b_mtp_sidx = decl_b(b, nm.f("mtp_sidx"), RAD_I32, {g.max_logit_rows, sr});
+                        m.b_mtp_sval = decl_b(b, nm.f("mtp_sval"), RAD_F32, {g.max_logit_rows, sr});
+                    }
                     m.b_mtp_spair = decl_b(b, nm.f("mtp_spair"), RAD_F32,
                                            {g.max_logit_rows, sr, 2},
                                            g.world <= 1 ? RAD_BUF_PERSIST : RAD_BUF_TRANSIENT);
@@ -1453,10 +1474,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                RAD_BUF_PERSIST);
                 } else {
                     rad_note(b, "sampled drafts: a support of %lld candidates is %lld a rank at "
-                                "--tp %d; this head serves %lld..32 a rank on a vocabulary-sharded "
-                                "head. Drafting greedily.", (long long)sup,
+                                "--tp %d; this head serves %lld..%lld a rank on a "
+                                "vocabulary-sharded head. Drafting greedily.", (long long)sup,
                              (long long)(sup / (g.world > 0 ? g.world : 1)), g.world,
-                             (long long)kDraftTopR);
+                             (long long)kDraftTopR, (long long)smax);
                 }
             }
         }
@@ -1541,8 +1562,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
 
         m.mtp.media = m.media;
+        m.mtp.dsel  = dsel;
         RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)g.n_layer, m.kv_full, &m.kv_qsa_bkey, m.n_rot,
                                    m.w_tok, m.w_lm_head, m.hccfg, g.max_spec, tw, ts));
+        if (m.mtp.op_xsel)
+            rad_note(b, "RADIANCE_DRAFT_SELECT: a draft round's candidates in one draft_select, "
+                        "%lld a rank (the greedy draft the best of the first %lld), one gather",
+                     (long long)m.mtp.xr, (long long)kDraftTopR);
+        else if (dsel)
+            rad_note(b, "RADIANCE_DRAFT_SELECT: this head keeps the draft chains (no pair plane "
+                        "for a run here)");
         /* A head pass refills the rope table ahead of the head's ops (step), while the carry
          * `mtp_hin` still holds the rows the previous pass left. The refill is the trunk's
          * `rope_table` op, so the table's planned life would end at its last declared reader,

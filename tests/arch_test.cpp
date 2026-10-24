@@ -8420,6 +8420,136 @@ TEST(flashnext_prefetch_reads_the_next_weights_beside_each_all_reduce_on_lane_on
     }
 }
 
+/* MAINLOBE RADIANCE_DRAFT_SELECT (rad_block_mtp_hc.h, MtpHcBlock::dsel). With the switch on the
+ * MTP head declares one draft_select a round over its coarse plane and the trunk's head (R the
+ * sampled support a rank, else kDraftTopR; G kDraftTopR), one all_gather of the runs at two ranks,
+ * and row_topk_merge at R = 1 with `run` into column 0 of the proposal plane: no row_topk, no
+ * logit_rerank, no second gather. Under sampled drafts the gathered runs are the candidate plane
+ * (rad_drafter_candidates, world_size * R wide), and a support of 64 a rank is served, which the
+ * chains refuse. In the head's history pass and rounds each is issued once over the pass's
+ * drafting rows, and every pass lints clean. Unset, `0`, an unknown value, or no library serving
+ * draft_select: the graph the chains declare. At one rank without sampled drafts the head has no
+ * pair plane for a run and keeps the chains. */
+TEST(flashnext_draft_select_takes_the_head_chains_in_one_op_a_round) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    auto count = [](const RadBuilder& b, const char* op) {
+        int n = 0;
+        for (const RecOp& o : b.ops) n += o.op == op;
+        return n;
+    };
+    auto first = [](const RadBuilder& b, const char* op) -> const RecOp* {
+        for (const RecOp& o : b.ops) if (o.op == op) return &o;
+        return nullptr;
+    };
+    auto pint = [](const RecOp* o, const char* k) -> int64_t {
+        if (o) for (const RecParam& p : o->p) if (p.key == k) return p.ival;
+        return -1;
+    };
+    auto ops_of = [](const RadBuilder& b) {
+        std::vector<std::string> v;
+        for (const RecOp& o : b.ops) v.push_back(o.op);
+        return v;
+    };
+    for (int64_t sr : { 0, 32, 64 })
+        for (int world : { 1, 2 })
+            for (int rank = 0; rank < world; ++rank) {
+                RadBuildCtx ctx = q4_ctx(rank, world);
+                ctx.draft_support = sr * world;
+                RadBuilder off, on, zero, bogus, nolib;
+                for (RadBuilder* b : { &off, &on, &zero, &bogus, &nolib })
+                    b->encs = { { "draft_head", u2_head() } };
+                nolib.undeclared.insert("draft_select");
+                {
+                    ScopedEnv e("RADIANCE_DRAFT_SELECT", nullptr);
+                    REQUIRE_EQ(qwen4exp_fp8::declare(&off, &meta, &ctx), RAD_OK);
+                }
+                {
+                    ScopedEnv e("RADIANCE_DRAFT_SELECT", "0");
+                    REQUIRE_EQ(qwen4exp_fp8::declare(&zero, &meta, &ctx), RAD_OK);
+                }
+                {
+                    ScopedEnv e("RADIANCE_DRAFT_SELECT", "fast");
+                    REQUIRE_EQ(qwen4exp_fp8::declare(&bogus, &meta, &ctx), RAD_OK);
+                }
+                {
+                    ScopedEnv e("RADIANCE_DRAFT_SELECT", "1");
+                    REQUIRE_EQ(qwen4exp_fp8::declare(&nolib, &meta, &ctx), RAD_OK);
+                    REQUIRE_EQ(qwen4exp_fp8::declare(&on, &meta, &ctx), RAD_OK);
+                }
+                CHECK(ops_of(zero) == ops_of(off));
+                CHECK(ops_of(bogus) == ops_of(off));
+                CHECK(ops_of(nolib) == ops_of(off));
+                CHECK_EQ(count(off, "draft_select"), 0);
+                const bool runs = sr > 0 || world > 1;
+                if (!runs) {
+                    CHECK(ops_of(on) == ops_of(off));
+                    continue;
+                }
+                const int64_t R = sr > 0 ? sr : 8;
+                CHECK_EQ(count(on, "draft_select"), 1);
+                CHECK_EQ(count(on, "row_topk"), 0);
+                CHECK_EQ(count(on, "logit_rerank"), 0);
+                const RecOp* sel = first(on, "draft_select");
+                CHECK_EQ(pint(sel, "R"), R);
+                CHECK_EQ(pint(sel, "G"), (int64_t)8);
+                CHECK_EQ(pint(sel, "vocab_off"),
+                         world > 1 ? (int64_t)rank * pint(sel, "n_vocab") : (int64_t)0);
+                REQUIRE(sel != nullptr);
+                REQUIRE_EQ(sel->w.size(), (size_t)1);
+                CHECK(wname(on, sel->w[0]).find("output.weight") != std::string::npos);
+                const RecOp* mg = first(on, "row_topk_merge");
+                CHECK_EQ(count(on, "row_topk_merge"), 1);
+                CHECK_EQ(pint(mg, "R"), (int64_t)1);
+                CHECK_EQ(pint(mg, "run"), R);
+                CHECK_EQ(pint(mg, "world_size"), (int64_t)world);
+                /* The head's gathers: the run's at two ranks, against the greedy chain's and (where
+                 * served) the wide chain's. */
+                const int g_on = count(on, "all_gather"), g_off = count(off, "all_gather");
+                const int head_off = world > 1 ? 1 + (sr > 0 && sr <= 32 ? 1 : 0) : 0;
+                CHECK_EQ(g_on, g_off - head_off + (world > 1 ? 1 : 0));
+                /* The proposal plane is the same buffer (by name: the run's mode declares fewer
+                 * planes, so handles shift), read at the same pitch. */
+                REQUIRE(on.drafter.proposal != 0 && off.drafter.proposal != 0);
+                CHECK(on.bufs[on.drafter.proposal - 1].name ==
+                      off.bufs[off.drafter.proposal - 1].name);
+                CHECK_EQ(on.drafter.proposal_pitch, (int64_t)8);
+                if (sr > 0) {
+                    CHECK(on.drafter_cand != 0);
+                    CHECK_EQ(on.drafter_cand_width, R * world);
+                    /* the chains serve at most 32 a rank */
+                    CHECK_EQ(off.drafter_cand != 0, sr <= 32);
+                } else {
+                    CHECK_EQ(on.drafter_cand, (rad_buf)0);
+                }
+                /* A verify of four sequences, the head's history pass and two rounds. */
+                const auto ver = kit(on, std::vector<int>(4, 4), {});
+                const auto his = history_pass(on, *ver);
+                const auto r2 = round_pass(on, 4, 2), r3 = round_pass(on, 4, 3);
+                const auto v = run_passes(on, qwen4exp_fp8::step,
+                                          { ver.get(), his.get(), r2.get(), r3.get() }, rank,
+                                          world);
+                CHECK_PASSES(on, v);
+                CHECK_EQ(issues_of(on, *v[0], "draft_select").size(), (size_t)0);
+                for (size_t p = 1; p < v.size(); ++p) {
+                    const auto s = issues_of(on, *v[p], "draft_select");
+                    const auto m = issues_of(on, *v[p], "row_topk_merge");
+                    REQUIRE_EQ(s.size(), (size_t)1);
+                    REQUIRE_EQ(m.size(), (size_t)1);
+                    CHECK_EQ(s[0]->n, (int64_t)4);
+                    CHECK_EQ(m[0]->n, (int64_t)4);
+                    REQUIRE_EQ(s[0]->opd.size(), (size_t)4);
+                    CHECK_EQ((int)s[0]->opd[1].kind, (int)RAD_OPK_WEIGHT);
+                    CHECK_EQ(s[0]->opd[2].rows, (int64_t)4);
+                    CHECK_EQ(s[0]->opd[3].rows, (int64_t)4);
+                    CHECK_EQ(issues_of(on, *v[p], "row_topk").size(), (size_t)0);
+                    CHECK_EQ(issues_of(on, *v[p], "logit_rerank").size(), (size_t)0);
+                    CHECK_EQ(issues_of(on, *v[p], "all_gather").size(),
+                             (size_t)(world > 1 ? 1 : 0));
+                }
+            }
+}
+
 /* Sparse attention issues one row per query, chunked by the split-KV scratch it declared, never
  * by `max_seqs`: with four sequences allowed, a 1024-token chunk after a long history is one
  * launch of the gated form, or four of 256 rows where only the plain form resolves. Rows of four

@@ -90,6 +90,18 @@ namespace arch {
  * restriction. */
 static constexpr int64_t kDraftTopR = 8;
 
+/* MAINLOBE: RADIANCE_DRAFT_SELECT, read by the plugin at declare (MtpHcBlock::dsel). Unset, empty,
+ * `0` or `off` is the chains above (the default); `1` or `on` is one draft_select a round; -1 for
+ * any other value, which the plugin reports and treats as unset. The widest run it serves is
+ * kDraftSelectMaxR a rank (libr4d's draft_select; draft_sample takes world_size * R <= 128). */
+static constexpr int64_t kDraftSelectMaxR = 64;
+inline int draft_select_switch() {
+    const char* e = std::getenv("RADIANCE_DRAFT_SELECT");
+    if (!e || !*e || !std::strcmp(e, "0") || !std::strcmp(e, "off")) return 0;
+    if (!std::strcmp(e, "1") || !std::strcmp(e, "on")) return 1;
+    return -1;
+}
+
 struct MtpHcBlock {
     struct Wire {
         /* [max_tok, hc * n_embd] the trunk's wide stream for the step just run; a pass names the
@@ -140,6 +152,11 @@ struct MtpHcBlock {
     int     depth  = 0;    /* rounds this deployment runs; decides whether the carry is needed */
     int64_t ngroup = 0;    /* the pre-fc norm's groups: hc, one rsqrt per sub-stream */
     bool    q2     = false;
+    /* MAINLOBE RADIANCE_DRAFT_SELECT: a draft round's candidates in one `draft_select` a rank, its
+     * pair run gathered once and the greedy proposal merged from the runs' first pairs, in place of
+     * the greedy chain and the wide chain's top-k and rerank (same drafts, bit for bit). Set by the
+     * plugin before declare; the old chains where the head cannot take it. */
+    bool    dsel   = false;
     /* The 2-bit draft head's name. The plugin passes it to mtp_draft_head_q2 (which declares the
      * map) and declares the head's buffers if that returns true. */
     static const char* head_name(Names& nm) { return nm.f("mtp.draft_head.weight"); }
@@ -172,9 +189,20 @@ struct MtpHcBlock {
     rad_op op_dgather = 0, op_dmerge = 0;
     /* MAINLOBE: the wide chain for sampled drafts (Wire::sidx..sgath). */
     rad_op op_stopk = 0, op_srerank = 0, op_sgather = 0;
+    /* MAINLOBE RADIANCE_DRAFT_SELECT: draft_select, its gather and the greedy merge, over `xpair`
+     * (spair under sampled drafts, else dpair) and `xgath` (sgath or dgath), `xr` pairs a rank. */
+    rad_op op_xsel = 0, op_xgather = 0, op_xmerge = 0;
+    rad_buf xpair = 0, xgath = 0;
+    int64_t xr = 0;
     /* The plane rad_drafter_candidates names, and its width; 0 when the chain is not declared. */
-    rad_buf cand_plane() const { return op_srerank ? (op_sgather ? w.sgath : w.spair) : 0; }
-    int64_t cand_width() const { return op_srerank ? (op_sgather ? g.world * w.sr : w.sr) : 0; }
+    rad_buf cand_plane() const {
+        if (op_xsel) return w.sr > 0 ? (op_xgather ? xgath : xpair) : 0;
+        return op_srerank ? (op_sgather ? w.sgath : w.spair) : 0;
+    }
+    int64_t cand_width() const {
+        if (op_xsel) return w.sr > 0 ? (op_xgather ? g.world * xr : xr) : 0;
+        return op_srerank ? (op_sgather ? g.world * w.sr : w.sr) : 0;
+    }
 
     /* rad_arch.h's vocab-head rule, asked through the block by whoever sizes `dlog` and the pair
      * planes. */
@@ -350,7 +378,10 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         /* Vocab-parallel when possible (159 MB a round instead of 318). Bypassing the sampler, it
          * uses the same three ops as rad_block_dspark.h: a top-R reporting global ids, an
          * all_gather of (id, value) pairs, and a merge giving exactly the unsharded top-R. */
-        const bool dh_shard = head_sharded(g) && w.dpair && w.dgath;
+        /* MAINLOBE: under RADIANCE_DRAFT_SELECT with sampled drafts the run's planes (spair,
+         * sgath) are the only pair planes, and the plugin declares no greedy ones. */
+        const bool dh_shard = head_sharded(g) &&
+                              ((w.dpair && w.dgath) || (dsel && w.sr > 0 && w.spair && w.sgath));
         const int  dh_split = dh_shard ? RAD_SHARD_ROW : RAD_SHARD_NONE;
         const int64_t hrows = dh_shard ? g.n_vocab : g.n_vocab_all;
         /* Its own stored weight made from the trunk's lm_head by the recipe (`u2*f16+u8[1x128]`),
@@ -362,6 +393,8 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         w_dhs = decl_view(b, nm.f("mtp.draft_head.scale"), dhn, "scale,zero", RAD_F16,
                           {hrows, g.n_embd}, RAD_ACCESS_PER_TOKEN, dh_split, grp_layer(l));
         if (!w_dh || !w_dhs) return RAD_E_INVAL;
+        /* Where the head reranks (every candidate is one this rank can score). */
+        const bool rerank = dh_shard || g.world <= 1;
 
         op_dquant = rw(b, RAD_OP(b, "quant_act_i8",
                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
@@ -375,112 +408,153 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                       RAD_INT("group", MTP_W2_GROUP), RAD_STR("dtype", "w2a8")),
                            RAD_WEIGHTS(w_dh, w_dhs)),
                        {w.dq, w.ds, w.dsum}, {w.dlog});
-        /* Sharded, the top-R runs over this rank's plane, reports global ids and also writes the
-         * pair plane the gather moves. Replicated, `vocab_off` is omitted: an optional parameter
-         * present with value 0 is a different declaration from an absent one. */
-        op_dtopk = dh_shard
-            ? rw(b, RAD_OP(b, "row_topk",
-                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("N", hrows),
-                               RAD_INT("R", kDraftTopR), RAD_INT("vocab_off", g.vocab_off),
-                               RAD_STR("dtype", g.dtype)),
-                    RAD_NOWEIGHTS),
-                 {w.dlog}, {w.didx, w.dval, w.dpair})
-            : rw(b, RAD_OP(b, "row_topk",
-                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("N", hrows),
-                               RAD_INT("R", kDraftTopR), RAD_STR("dtype", g.dtype)),
-                    RAD_NOWEIGHTS),
-                 {w.dlog}, {w.didx, w.dval});
-        /* ---- Exact rescoring of the coarse candidates against `w_lm`, the trunk's lm_head
-         * (already resident; the fallback `op_logits` reads it). It reads R rows per draft row in
-         * the trunk's stored layout, which libr4d's rerank shares with its fp8 logits GEMM.
-         *
-         * No extra collective: sharded, every candidate is one this rank owns, and the existing
-         * gather and merge then rank exact values. It overwrites `didx`/`dval`/`dpair` in place.
-         *
-         * Skipped for a replicated draft head above one rank: the vocabulary did not shard cleanly
-         * (vocab_head_sharded) while the trunk's lm_head stays row-sharded, so candidates include
-         * ids this rank cannot score.
-         *
-         * `vocab_off` is always passed: this op has one form, and at world 1 it is 0. */
-        const bool rerank = dh_shard || g.world <= 1;
-        if (rerank) {
-            op_drerank = RAD_OP(b, "logit_rerank",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                       RAD_INT("R", kDraftTopR), RAD_INT("n_vocab", g.n_vocab),
-                                       RAD_INT("n_embd", g.n_embd),
-                                       RAD_INT("vocab_off", g.vocab_off),
-                                       RAD_STR("dtype", g.dtype)),
-                            RAD_WEIGHTS(w_lm));
-            if (!op_drerank) return RAD_E_INVAL;
-            /* Arrays rather than rw(): the write set is conditional (see rad_fp8.h:
-             * NormQuantFP8). */
-            rad_buf rd[2] = { w.hout, w.didx };
-            rad_buf wr[3] = { w.didx, w.dval, w.dpair };
-            rad_op_reads (b, op_drerank, rd, 2);
-            rad_op_writes(b, op_drerank, wr, dh_shard ? 3 : 2);
-        }
-        if (dh_shard) {
-            /* Row-interleaved, so one draft row's pairs from every rank are adjacent for
-             * `row_topk_merge`. */
-            op_dgather = rw(b, RAD_OP(b, "all_gather",
-                               RAD_PARAMS(RAD_INT("world_size", g.world),
-                                          RAD_INT("numel", g.max_logit_rows * kDraftTopR * 2),
-                                          RAD_STR("dtype", "f32"),
-                                          RAD_INT("row", kDraftTopR * 2)),
-                               RAD_NOWEIGHTS),
-                           {w.dpair}, {w.dgath});
-            op_dmerge = rw(b, RAD_OP(b, "row_topk_merge",
-                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                         RAD_INT("R", kDraftTopR),
-                                         RAD_INT("world_size", g.world),
-                                         RAD_STR("dtype", g.dtype)),
-                              RAD_NOWEIGHTS),
-                          {w.dgath}, {w.didx, w.dval});
-            if (!op_dgather || !op_dmerge) return RAD_E_INVAL;
-        }
-        if (!op_dquant || !op_dlogits || !op_dtopk) return RAD_E_INVAL;
 
-        /* ---- MAINLOBE sampled drafts: the same coarse plane, a wider top-sr, rescored exactly
-         * against w_lm with its pair plane, gathered as the greedy chain's pairs are. Only where
-         * the greedy chain reranks (every candidate is one this rank can score). */
-        if (w.sr > 0 && w.sidx && w.sval && w.spair && rerank && (!dh_shard || w.sgath)) {
-            op_stopk = dh_shard
-                ? rw(b, RAD_OP(b, "row_topk",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("N", hrows),
-                                   RAD_INT("R", w.sr), RAD_INT("vocab_off", g.vocab_off),
-                                   RAD_STR("dtype", g.dtype)),
-                        RAD_NOWEIGHTS),
-                     {w.dlog}, {w.sidx, w.sval})
-                : rw(b, RAD_OP(b, "row_topk",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("N", hrows),
-                                   RAD_INT("R", w.sr), RAD_STR("dtype", g.dtype)),
-                        RAD_NOWEIGHTS),
-                     {w.dlog}, {w.sidx, w.sval});
-            op_srerank = RAD_OP(b, "logit_rerank",
-                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                        RAD_INT("R", w.sr), RAD_INT("n_vocab", g.n_vocab),
-                                        RAD_INT("n_embd", g.n_embd),
-                                        RAD_INT("vocab_off", g.vocab_off),
-                                        RAD_STR("dtype", g.dtype)),
-                             RAD_WEIGHTS(w_lm));
-            if (!op_stopk || !op_srerank) return RAD_E_INVAL;
+        /* ---- MAINLOBE RADIANCE_DRAFT_SELECT: one draft_select a rank, writing its run of `xr`
+         * (id, score) pairs with its greedy choice first; one all_gather of the runs; and
+         * row_topk_merge at R = 1 over the runs' first pairs (`run` xr), which writes column 0 of
+         * didx, the proposal, as the greedy chain's merge did. Under sampled drafts the gathered
+         * runs are the candidate plane draft_sample reads (rad_drafter_candidates): the same
+         * pairs as the wide chain's, in another order, which draft_sample does not see. */
+        xr    = w.sr > 0 ? w.sr : kDraftTopR;
+        xpair = w.sr > 0 ? w.spair : w.dpair;
+        xgath = w.sr > 0 ? w.sgath : w.dgath;
+        if (dsel && rerank && xpair && (!dh_shard || xgath) && xr >= kDraftTopR) {
+            op_xsel = RAD_OP(b, "draft_select",
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("N", hrows),
+                                    RAD_INT("R", xr), RAD_INT("G", kDraftTopR),
+                                    RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
+                                    RAD_INT("vocab_off", g.vocab_off), RAD_STR("dtype", g.dtype)),
+                         RAD_WEIGHTS(w_lm));
+            if (!op_xsel) return RAD_E_INVAL;
             {
-                rad_buf rd[2] = { w.hout, w.sidx };
-                rad_buf wr[3] = { w.sidx, w.sval, w.spair };
-                rad_op_reads (b, op_srerank, rd, 2);
-                rad_op_writes(b, op_srerank, wr, 3);
+                rad_buf rd[2] = { w.hout, w.dlog };
+                if (rad_op_reads(b, op_xsel, rd, 2) < 0 || rad_op_writes(b, op_xsel, &xpair, 1) < 0)
+                    return RAD_E_INVAL;
             }
             if (dh_shard) {
-                op_sgather = rw(b, RAD_OP(b, "all_gather",
+                op_xgather = rw(b, RAD_OP(b, "all_gather",
                                    RAD_PARAMS(RAD_INT("world_size", g.world),
-                                              RAD_INT("numel", g.max_logit_rows * w.sr * 2),
-                                              RAD_STR("dtype", "f32"),
-                                              RAD_INT("row", w.sr * 2)),
+                                              RAD_INT("numel", g.max_logit_rows * xr * 2),
+                                              RAD_STR("dtype", "f32"), RAD_INT("row", xr * 2)),
                                    RAD_NOWEIGHTS),
-                               {w.spair}, {w.sgath});
-                if (!op_sgather) return RAD_E_INVAL;
+                               {xpair}, {xgath});
+                if (!op_xgather) return RAD_E_INVAL;
             }
-        }
+            op_xmerge = rw(b, RAD_OP(b, "row_topk_merge",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("R", 1),
+                                         RAD_INT("world_size", dh_shard ? g.world : 1),
+                                         RAD_STR("dtype", g.dtype), RAD_INT("run", xr)),
+                              RAD_NOWEIGHTS),
+                          {dh_shard ? xgath : xpair}, {w.didx, w.dval});
+            if (!op_xmerge || !op_dquant || !op_dlogits) return RAD_E_INVAL;
+        } else {
+            /* Sharded, the top-R runs over this rank's plane, reports global ids and also writes
+             * the pair plane the gather moves. Replicated, `vocab_off` is omitted: an optional
+             * parameter present with value 0 is a different declaration from an absent one. */
+            op_dtopk = dh_shard
+                ? rw(b, RAD_OP(b, "row_topk",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("N", hrows),
+                                   RAD_INT("R", kDraftTopR), RAD_INT("vocab_off", g.vocab_off),
+                                   RAD_STR("dtype", g.dtype)),
+                        RAD_NOWEIGHTS),
+                     {w.dlog}, {w.didx, w.dval, w.dpair})
+                : rw(b, RAD_OP(b, "row_topk",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("N", hrows),
+                                   RAD_INT("R", kDraftTopR), RAD_STR("dtype", g.dtype)),
+                        RAD_NOWEIGHTS),
+                     {w.dlog}, {w.didx, w.dval});
+            /* ---- Exact rescoring of the coarse candidates against `w_lm`, the trunk's lm_head
+             * (already resident; the fallback `op_logits` reads it). It reads R rows per draft row
+             * in the trunk's stored layout, which libr4d's rerank shares with its fp8 logits GEMM.
+             *
+             * No extra collective: sharded, every candidate is one this rank owns, and the existing
+             * gather and merge then rank exact values. It overwrites `didx`/`dval`/`dpair` in
+             * place.
+             *
+             * Skipped for a replicated draft head above one rank: the vocabulary did not shard
+             * cleanly (vocab_head_sharded) while the trunk's lm_head stays row-sharded, so
+             * candidates include ids this rank cannot score.
+             *
+             * `vocab_off` is always passed: this op has one form, and at world 1 it is 0. */
+            if (rerank) {
+                op_drerank = RAD_OP(b, "logit_rerank",
+                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                           RAD_INT("R", kDraftTopR), RAD_INT("n_vocab", g.n_vocab),
+                                           RAD_INT("n_embd", g.n_embd),
+                                           RAD_INT("vocab_off", g.vocab_off),
+                                           RAD_STR("dtype", g.dtype)),
+                                RAD_WEIGHTS(w_lm));
+                if (!op_drerank) return RAD_E_INVAL;
+                /* Arrays rather than rw(): the write set is conditional (see rad_fp8.h:
+                 * NormQuantFP8). */
+                rad_buf rd[2] = { w.hout, w.didx };
+                rad_buf wr[3] = { w.didx, w.dval, w.dpair };
+                rad_op_reads (b, op_drerank, rd, 2);
+                rad_op_writes(b, op_drerank, wr, dh_shard ? 3 : 2);
+            }
+            if (dh_shard) {
+                /* Row-interleaved, so one draft row's pairs from every rank are adjacent for
+                 * `row_topk_merge`. */
+                op_dgather = rw(b, RAD_OP(b, "all_gather",
+                                   RAD_PARAMS(RAD_INT("world_size", g.world),
+                                              RAD_INT("numel", g.max_logit_rows * kDraftTopR * 2),
+                                              RAD_STR("dtype", "f32"),
+                                              RAD_INT("row", kDraftTopR * 2)),
+                                   RAD_NOWEIGHTS),
+                               {w.dpair}, {w.dgath});
+                op_dmerge = rw(b, RAD_OP(b, "row_topk_merge",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                             RAD_INT("R", kDraftTopR),
+                                             RAD_INT("world_size", g.world),
+                                             RAD_STR("dtype", g.dtype)),
+                                  RAD_NOWEIGHTS),
+                              {w.dgath}, {w.didx, w.dval});
+                if (!op_dgather || !op_dmerge) return RAD_E_INVAL;
+            }
+            if (!op_dquant || !op_dlogits || !op_dtopk) return RAD_E_INVAL;
+
+            /* ---- MAINLOBE sampled drafts: the same coarse plane, a wider top-sr, rescored
+             * exactly against w_lm with its pair plane, gathered as the greedy chain's pairs are.
+             * Only where the greedy chain reranks (every candidate is one this rank can score). */
+            if (w.sr > 0 && w.sidx && w.sval && w.spair && rerank && (!dh_shard || w.sgath)) {
+                op_stopk = dh_shard
+                    ? rw(b, RAD_OP(b, "row_topk",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("N", hrows),
+                                       RAD_INT("R", w.sr), RAD_INT("vocab_off", g.vocab_off),
+                                       RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS),
+                         {w.dlog}, {w.sidx, w.sval})
+                    : rw(b, RAD_OP(b, "row_topk",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("N", hrows),
+                                       RAD_INT("R", w.sr), RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS),
+                         {w.dlog}, {w.sidx, w.sval});
+                op_srerank = RAD_OP(b, "logit_rerank",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                            RAD_INT("R", w.sr), RAD_INT("n_vocab", g.n_vocab),
+                                            RAD_INT("n_embd", g.n_embd),
+                                            RAD_INT("vocab_off", g.vocab_off),
+                                            RAD_STR("dtype", g.dtype)),
+                                 RAD_WEIGHTS(w_lm));
+                if (!op_stopk || !op_srerank) return RAD_E_INVAL;
+                {
+                    rad_buf rd[2] = { w.hout, w.sidx };
+                    rad_buf wr[3] = { w.sidx, w.sval, w.spair };
+                    rad_op_reads (b, op_srerank, rd, 2);
+                    rad_op_writes(b, op_srerank, wr, 3);
+                }
+                if (dh_shard) {
+                    op_sgather = rw(b, RAD_OP(b, "all_gather",
+                                       RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                  RAD_INT("numel", g.max_logit_rows * w.sr * 2),
+                                                  RAD_STR("dtype", "f32"),
+                                                  RAD_INT("row", w.sr * 2)),
+                                       RAD_NOWEIGHTS),
+                                   {w.spair}, {w.sgath});
+                    if (!op_sgather) return RAD_E_INVAL;
+                }
+            }
+        }   /* the greedy and wide chains */
     }
     /* Keep the carry `hin` live through the head's last op: it is written before the mixer and
      * lm_head run, and the planner could otherwise give its bytes to them (silently lowering
@@ -490,6 +564,7 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         if (q2) last = op_dmerge ? op_dmerge : op_drerank ? op_drerank : op_dtopk;
         if (op_sgather) last = op_sgather;
         else if (op_srerank) last = op_srerank;
+        if (op_xmerge) last = op_xmerge;
         if (rad_op_reads(b, last, &w.hin, 1) < 0) return RAD_E_INVAL;
     }
     return RAD_OK;
@@ -573,7 +648,14 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
          * (rad_fp8.h). */
         RAD_ISSUE_N(c, op_dlogits, L, brows(w.dq, L), brows(w.ds, L), RAD_W(w_dh), RAD_W(w_dhs),
                     brows(w.dlog, L), RAD_B(w.dsum), RAD_NONE);
-        if (op_dmerge) {
+        if (op_xsel) {
+            /* MAINLOBE RADIANCE_DRAFT_SELECT: the run, its gather, the greedy column. */
+            RAD_ISSUE_N(c, op_xsel, L, brows(w.hout, L), RAD_W(w_lm), brows(w.dlog, L),
+                        brows(xpair, L));
+            if (op_xgather) RAD_ISSUE(c, op_xgather, brows(xpair, L), brows(xgath, L));
+            RAD_ISSUE_N(c, op_xmerge, L, brows(op_xgather ? xgath : xpair, L), brows(w.didx, L),
+                        brows(w.dval, L));
+        } else if (op_dmerge) {
             RAD_ISSUE_N(c, op_dtopk, L, brows(w.dlog, L), brows(w.didx, L), brows(w.dval, L),
                         brows(w.dpair, L));
             /* In place over all three, so the gather and merge carry exact values. */
