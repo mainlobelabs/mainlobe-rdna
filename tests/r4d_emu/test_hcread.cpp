@@ -1,0 +1,366 @@
+/* tests/r4d_emu: hc_read in one launch (MAINLOBE; r4d_hc_bf16.hip, "hc_read in one launch", the
+ * tunable `launch` 1) on the host SIMT emulator, against the split launches (`launch` 0) over the
+ * same inputs.
+ *
+ * Every output byte must agree: the block input x, the gains inj, the codes q and their scales
+ * (E4M3 and int8), the rotated codes rq and theirs -- across each row's pitch padding, which both
+ * forms must leave as it was. Each form runs over buffers filled with a poison pattern, so a byte
+ * one of them does not write shows. The cases cover both forms of the one launch: the per-row form
+ * (one to seven rows; A then B, every `upw` width) and the tiled one (8 to 64 rows; S, D, R, U at
+ * both row tiles), at Qwen3.8-Flash-Next's shape (n 2560, hc 4, lowrank 320) and smaller widths,
+ * hc 2 and 4, with and without the inject gains, the codes and the rotated twin, unpitched and
+ * pitched rows, and the scratch sized for the step or for a wider band.
+ *
+ * So that agreement is not two forms writing the same nothing, the split launches' x and inj are
+ * also held to a host model of the read (the stored E4M3 rows decoded, f64 sums, bf16 at the
+ * reference's narrowing points): relative L2 under 2e-2 and every value finite. And a request the
+ * one launch does not serve (lowrank 256, hc 3) must fall back to the split launches' bytes.
+ *
+ * The emulator runs blocks one after another in launch order, which is ticket order, so a role's
+ * wait finds the roles before it already done; the deadlock argument (a wait is only on smaller
+ * tickets) is the kernel's, not this test's. */
+#include "rad_abi.h"
+#include "rad_plugin.h"
+#include "r4d_plugin.h"
+#include "r4d_hc_fp8.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+/* The emulator's count of grids run and the last kernel's name (emu/emu.cpp), to tell which form a
+ * launch took: the one launch is a single grid of hc_one_*, the split launches two or four. */
+extern int emu_grids;
+extern const char* emu_last_kernel;
+
+namespace {
+
+int fails = 0, cases = 0;
+
+uint64_t rs = 0x9E3779B97F4A7C15ull;
+uint64_t rnd() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; }
+
+float bf(uint16_t h) { uint32_t u = (uint32_t)h << 16; float f; std::memcpy(&f, &u, 4); return f; }
+uint16_t to_bf(float f) { return rad_f32_to_bf16(f); }
+/* the kernels' narrowing (r4d_gdn_wmma.h f2bf: round half away), for the host model */
+uint16_t to_bf_away(float f) { uint32_t u; std::memcpy(&u, &f, 4); return (uint16_t)((u + 0x8000u) >> 16); }
+double rb(double v) { return (double)bf(to_bf_away((float)v)); }
+
+struct Case {
+    const char* what;
+    long long n, hc, lr, rows;
+    int  inject, quant, rotate, i8;
+    long long hpad, xpad;    /* extra elements a row of h and of x */
+    long long band;          /* the op's M (the scratch is sized for it); 0 = rows */
+};
+
+struct Inputs {
+    std::vector<uint16_t> h;
+    std::vector<float>    w;
+    std::vector<uint8_t>  down, up;
+    std::vector<uint16_t> injw;
+};
+
+struct Outputs {
+    std::vector<uint16_t> x, inj;
+    std::vector<uint8_t>  q, rq;
+    std::vector<float>    qs, rqs;
+};
+
+constexpr uint16_t kPoison16 = 0xA5A5;
+constexpr uint8_t  kPoison8  = 0xA5;
+
+std::vector<uint8_t> plane(long long rows, long long K, long long G, long long ld) {
+    std::vector<uint8_t> b((size_t)(rows * ld), 0);
+    for (long long r = 0; r < rows; ++r) {
+        uint8_t* row = b.data() + r * ld;
+        /* E4M3 codes 8..118 with a random sign: normal values, never NaN */
+        for (long long k = 0; k < K; ++k)
+            row[k] = (uint8_t)(8 + rnd() % 111) | ((rnd() & 1) ? 0x80u : 0u);
+        float* sc = (float*)(row + K);
+        for (long long g = 0; g < K / G; ++g) sc[g] = 0.002f + 0.004f * (float)(rnd() % 1000) / 1000.0f;
+    }
+    return b;
+}
+
+Inputs make_inputs(const Case& c) {
+    const long long HN = c.hc * c.n, hp = HN + c.hpad;
+    Inputs in;
+    in.h.assign((size_t)(c.rows * hp), kPoison16);
+    for (long long r = 0; r < c.rows; ++r)
+        for (long long j = 0; j < HN; ++j)
+            in.h[(size_t)(r * hp + j)] = to_bf((float)((int)(rnd() % 2001) - 1000) / 400.0f);
+    in.w.resize((size_t)HN);
+    for (auto& v : in.w) v = (float)((int)(rnd() % 201) - 100) / 1000.0f;
+    in.down = plane(c.lr, HN, r4d_hc8::down_group(HN), r4d_hc8::row_bytes(HN, r4d_hc8::down_group(HN)));
+    in.up   = plane(HN, c.lr, r4d_hc8::up_group(c.lr), r4d_hc8::row_bytes(c.lr, r4d_hc8::up_group(c.lr)));
+    in.injw.resize((size_t)(c.hc * HN));
+    for (auto& v : in.injw) v = to_bf((float)((int)(rnd() % 201) - 100) / 50000.0f);
+    return in;
+}
+
+RadTensor ten(void* p, uint32_t dt, long long rows, long long cols, long long ld) {
+    RadTensor t{};
+    t.data = p;
+    t.dtype = dt;
+    t.rank = 2;
+    t.shape[0] = rows;
+    t.shape[1] = cols;
+    t.stride[0] = ld;
+    t.stride[1] = 1;
+    return t;
+}
+RadTensor vec(void* p, uint32_t dt, long long n) {
+    RadTensor t{};
+    t.data = p;
+    t.dtype = dt;
+    t.rank = 1;
+    t.shape[0] = n;
+    t.stride[0] = 1;
+    return t;
+}
+RadParam pint(const char* k, long long v) { RadParam p{}; p.key = k; p.kind = RAD_P_INT; p.ival = v; return p; }
+RadParam pf64(const char* k, double v) { RadParam p{}; p.key = k; p.kind = RAD_P_F64; p.dval = v; return p; }
+RadParam pstr(const char* k, const char* v) { RadParam p{}; p.key = k; p.kind = RAD_P_STR; p.sval = v; return p; }
+
+/* One hc_read through the entry point. `stream` non-null, so the counter blocks exist; the
+ * emulator's launches are synchronous. Returns the entry point's status; `grids` and `kernel` say
+ * how many grids it ran and the last one's name. */
+int grids = 0;
+std::string kernel;
+int run(const Case& c, Inputs& in, int launch, int upw, Outputs& o) {
+    const long long n = c.n, hc = c.hc, lr = c.lr, M = c.rows, HN = hc * n;
+    const long long hp = HN + c.hpad, xp = n + c.xpad, nkb = n / 128;
+    o.x.assign((size_t)(M * xp), kPoison16);
+    o.inj.assign((size_t)(M * hc), kPoison16);
+    o.q.assign((size_t)(M * n), kPoison8);
+    o.rq.assign((size_t)(M * n), kPoison8);
+    o.qs.assign((size_t)(M * nkb), -7.0f);
+    o.rqs.assign((size_t)(M * nkb), -7.0f);
+
+    std::vector<RadTensor> ts = {
+        ten(in.h.data(), RAD_BF16, M, HN, hp),
+        vec(in.w.data(), RAD_F32, HN),
+        ten(in.down.data(), RAD_F8E4M3, lr, HN, HN),
+        ten(in.up.data(), RAD_F8E4M3, HN, lr, lr),
+        c.inject ? ten(in.injw.data(), RAD_BF16, hc, HN, HN) : RadTensor{},
+        ten(o.x.data(), RAD_BF16, M, n, xp),
+        c.inject ? ten(o.inj.data(), RAD_BF16, M, hc, hc) : RadTensor{},
+        c.quant ? ten(o.q.data(), c.i8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3, M, n, n) : RadTensor{},
+        c.quant ? ten(o.qs.data(), RAD_F32, M, nkb, nkb) : RadTensor{},
+        c.rotate ? ten(o.rq.data(), RAD_F8E4M3, M, n, n) : RadTensor{},
+        c.rotate ? ten(o.rqs.data(), RAD_F32, M, nkb, nkb) : RadTensor{},
+    };
+    std::vector<RadParam> ps = {
+        pint("M", c.band ? c.band : M), pint("n", n), pint("hc", hc), pint("lowrank", lr),
+        pf64("eps", 1e-6), pstr("dtype", "bf16"), pf64("wadd", 1.0),
+        pint("inject", c.inject), pint("group", c.quant ? 128 : 0), pint("rotate", c.rotate),
+        pstr("mix", "e4m3"), pint("launch", launch), pint("upw", upw),
+    };
+    RadArgs a{};
+    a.t = ts.data();
+    a.n_t = (int)ts.size();
+    a.p = ps.data();
+    a.n_p = (int)ps.size();
+    const int64_t need = r4d_rad_hc_read_scratch(&a);
+    if (need <= 0) return RAD_E_SCRATCH;
+    std::vector<uint8_t> scratch((size_t)need, 0x5Au);
+    a.scratch = scratch.data();
+    a.scratch_bytes = need;
+    const int g0 = emu_grids;
+    const int rc = r4d_rad_hc_read(&a, (RadStream)(uintptr_t)0x1000);
+    grids = emu_grids - g0;
+    kernel = emu_last_kernel ? emu_last_kernel : "";
+    return rc;
+}
+
+/* The read in f64 over the stored rows, narrowed where the kernels narrow (N, d, sigmoid(u), x,
+ * inj). Returns relative L2 of x and of inj against the outputs, and whether every value read is
+ * finite and written. */
+void host_model(const Case& c, const Inputs& in, const Outputs& o, double* ex, double* ei, bool* ok) {
+    const long long n = c.n, hc = c.hc, lr = c.lr, HN = hc * n, hp = HN + c.hpad, xp = n + c.xpad;
+    const long long dld = r4d_hc8::row_bytes(HN, r4d_hc8::down_group(HN));
+    const long long uld = r4d_hc8::row_bytes(lr, r4d_hc8::up_group(lr));
+    const long long gu = r4d_hc8::up_group(lr);
+    double nx = 0, dx = 0, ni = 0, di = 0;
+    *ok = true;
+    std::vector<double> N((size_t)HN), d((size_t)lr), u((size_t)HN);
+    for (long long r = 0; r < c.rows; ++r) {
+        const uint16_t* hr = in.h.data() + r * hp;
+        for (long long s = 0; s < hc; ++s) {
+            double ss = 0;
+            for (long long i = 0; i < n; ++i) { const double v = bf(hr[s * n + i]); ss += v * v; }
+            const double sc = 1.0 / std::sqrt(ss / (double)n + 1e-6);
+            for (long long i = 0; i < n; ++i) {
+                const long long j = s * n + i;
+                N[(size_t)j] = rb(bf(hr[j]) * sc * (in.w[(size_t)j] + 1.0));
+            }
+        }
+        for (long long k = 0; k < lr; ++k) {
+            const uint8_t* row = in.down.data() + k * dld;
+            const float* sc = (const float*)(row + HN);
+            double acc = 0;
+            for (long long j = 0; j < HN; ++j)
+                acc += (double)rad_fp8e4m3_to_f32(row[j]) * sc[j / 128] * N[(size_t)j];
+            const double z = acc / (double)hc;
+            d[(size_t)k] = rb(z / (1.0 + std::exp(-z)));
+        }
+        for (long long j = 0; j < HN; ++j) {
+            const uint8_t* row = in.up.data() + j * uld;
+            const float* sc = (const float*)(row + lr);
+            double acc = 0;
+            for (long long k = 0; k < lr; ++k)
+                acc += (double)rad_fp8e4m3_to_f32(row[k]) * sc[k / gu] * d[(size_t)k];
+            u[(size_t)j] = rb(1.0 / (1.0 + std::exp(-acc)));
+        }
+        for (long long i = 0; i < n; ++i) {
+            double acc = 0;
+            for (long long s = 0; s < hc; ++s) acc += u[(size_t)(s * n + i)] * N[(size_t)(s * n + i)];
+            const double want = acc / (double)hc;
+            const uint16_t gotb = o.x[(size_t)(r * xp + i)];
+            const double got = bf(gotb);
+            if (gotb == kPoison16 || !std::isfinite(got)) *ok = false;
+            nx += (got - want) * (got - want);
+            dx += want * want;
+        }
+        if (c.inject)
+            for (long long s = 0; s < hc; ++s) {
+                double acc = 0;
+                for (long long j = 0; j < HN; ++j)
+                    acc += (double)bf(in.injw[(size_t)(s * HN + j)]) * N[(size_t)j];
+                const double want = 2.0 / (1.0 + std::exp(-acc / (double)hc));
+                const double got = bf(o.inj[(size_t)(r * hc + s)]);
+                if (!std::isfinite(got)) *ok = false;
+                ni += (got - want) * (got - want);
+                di += want * want;
+            }
+    }
+    *ex = dx > 0 ? std::sqrt(nx / dx) : 1.0;
+    *ei = di > 0 ? std::sqrt(ni / di) : 0.0;
+}
+
+std::string diff(const Outputs& a, const Outputs& b) {
+    std::string bad;
+    if (a.x != b.x)     bad += " x";
+    if (a.inj != b.inj) bad += " inj";
+    if (a.q != b.q)     bad += " q";
+    if (a.qs != b.qs)   bad += " qs";
+    if (a.rq != b.rq)   bad += " rq";
+    if (a.rqs != b.rqs) bad += " rqs";
+    return bad;
+}
+
+/* Whether the one launch serves this case, by the launcher's rule (r4d_rad_hc_read). */
+bool served(const Case& c) {
+    return c.lr == 320 && c.rows <= 64 && 64 % c.hc == 0;
+}
+
+void check(const Case& c, std::initializer_list<int> upws, bool model = true) {
+    std::printf("case %s: n %lld, hc %lld, lowrank %lld, %lld rows\n", c.what, c.n, c.hc, c.lr, c.rows);
+    Inputs in = make_inputs(c);
+    Outputs ref;
+    const int rc0 = run(c, in, 0, 0, ref);
+    ++cases;
+    if (rc0 != RAD_OK) {
+        ++fails;
+        std::printf("FAIL %s: the split launches refused (rc %d)\n", c.what, rc0);
+        return;
+    }
+    if (model) {
+        double ex = 0, ei = 0;
+        bool ok = true;
+        host_model(c, in, ref, &ex, &ei, &ok);
+        if (!ok || ex > 2e-2 || ei > 2e-2) {
+            ++fails;
+            std::printf("FAIL %s: the split launches against the host model: x rel L2 %.3g, inj %.3g%s\n",
+                        c.what, ex, ei, ok ? "" : ", unwritten or non-finite values");
+        }
+    }
+    const int ref_grids = grids;
+    if (ref_grids != (c.rows < 8 ? 2 : 4) && served(c)) {
+        ++fails;
+        std::printf("FAIL %s: the split launches ran %d grids, expected %d\n", c.what, ref_grids,
+                    c.rows < 8 ? 2 : 4);
+    }
+    /* Pitch padding of x stays as it was. */
+    for (long long r = 0; r < c.rows; ++r)
+        for (long long i = c.n; i < c.n + c.xpad; ++i)
+            if (ref.x[(size_t)(r * (c.n + c.xpad) + i)] != kPoison16) {
+                ++fails;
+                std::printf("FAIL %s: x padding written at row %lld\n", c.what, r);
+                r = c.rows;
+                break;
+            }
+    /* Non-zero codes, so equal code planes are not two empty ones. */
+    if (c.quant) {
+        size_t nz = 0;
+        for (uint8_t v : ref.q) nz += (v != 0 && v != kPoison8);
+        if (nz < ref.q.size() / 2) {
+            ++fails;
+            std::printf("FAIL %s: only %zu of %zu codes written non-zero\n", c.what, nz, ref.q.size());
+        }
+    }
+    for (int upw : upws) {
+        Outputs one;
+        const int rc1 = run(c, in, 1, upw, one);
+        ++cases;
+        std::string bad = rc1 == RAD_OK ? diff(ref, one) : std::string(" (refused)");
+        /* The form it took: one grid of the one-launch kernel where it serves the read, the split
+         * launches' grids where it does not -- so agreement is never a declined launch agreeing
+         * with itself. */
+        const bool one_ran = grids == 1 && kernel.find("hc_one_") != std::string::npos;
+        if (served(c) != one_ran)
+            bad += served(c) ? " (ran " + std::to_string(grids) + " grids, last " + kernel + ")"
+                             : " (took the one launch for a read it should decline)";
+        if (!bad.empty()) {
+            ++fails;
+            std::printf("FAIL %s, launch 1 upw %d: differs from the split launches in%s\n", c.what,
+                        upw, bad.c_str());
+        } else {
+            std::printf("ok   %s, launch 1 upw %d: byte-identical (%s)\n", c.what, upw,
+                        one_ran ? "one grid" : "declined: the split launches");
+        }
+    }
+}
+
+}  // namespace
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    /* Qwen3.8-Flash-Next's connections at decode, as qwen4exp_fp8 declares them: the attention-side
+     * read (int8 codes), the MoE-side read (int8 codes and the rotated E4M3 twin), the final mixer
+     * (no gains, no codes). 4 rows is one user at three drafts, 1 an MTP draft pass at one user,
+     * 8 an MTP draft pass at eight users, 32 eight users. */
+    check({ "flash-next attn read, 4 rows", 2560, 4, 320, 4, 1, 1, 0, 1, 0, 0, 0 }, { 0, 1, 2, 4 });
+    check({ "flash-next ffn read, 4 rows", 2560, 4, 320, 4, 1, 1, 1, 1, 0, 0, 64 }, { 0 });
+    check({ "flash-next ffn read, 1 row", 2560, 4, 320, 1, 1, 1, 1, 1, 0, 0, 0 }, { 0, 1 });
+    check({ "flash-next mixer, 1 row", 2560, 4, 320, 1, 0, 0, 0, 0, 0, 0, 0 }, { 0 });
+    check({ "flash-next ffn read, 8 rows", 2560, 4, 320, 8, 1, 1, 1, 1, 0, 0, 0 }, { 0 });
+    check({ "flash-next attn read, 32 rows", 2560, 4, 320, 32, 1, 1, 0, 1, 0, 0, 0 }, { 0 }, false);
+    check({ "flash-next ffn read, 32 rows", 2560, 4, 320, 32, 1, 1, 1, 1, 0, 0, 4096 }, { 0 }, false);
+    check({ "flash-next mixer, 32 rows", 2560, 4, 320, 32, 0, 0, 0, 0, 0, 0, 0 }, { 0 }, false);
+
+    /* Narrower streams: every per-row count, pitched rows, E4M3 codes, hc 2 (32 channels a pass). */
+    for (long long rows : { 2, 3, 5, 7 })
+        check({ "n 512 hc 4 pitched, per-row", 512, 4, 320, rows, 1, 1, 1, 0, 8, 24, 0 }, { 0, 1, 2 });
+    check({ "n 512 hc 2, 3 rows", 512, 2, 320, 3, 1, 1, 0, 1, 0, 0, 0 }, { 0, 1, 2 });
+    check({ "n 1024 hc 2, 6 rows, codes only", 1024, 2, 320, 6, 0, 1, 0, 0, 0, 0, 0 }, { 0 });
+    /* The tiles: 32-row (8..32 rows) and 64-row (33..64), rows a multiple of the finisher's rows a
+     * wave so the split launches' own finisher runs here (see the kernel's note on dead rows). */
+    for (long long rows : { 12, 16, 40, 48, 64 })
+        check({ "n 512 hc 4 pitched, tiled", 512, 4, 320, rows, 1, 1, 1, 1, 8, 24, 0 }, { 0 });
+    check({ "n 1024 hc 2, 16 rows", 1024, 2, 320, 16, 1, 1, 1, 0, 0, 0, 0 }, { 0 });
+    check({ "n 512 hc 4, 24 rows, no gains", 512, 4, 320, 24, 0, 1, 0, 1, 0, 0, 0 }, { 0 });
+
+    /* Reads the one launch does not take run the split launches. */
+    check({ "lowrank 256 (declined)", 512, 4, 256, 4, 1, 1, 0, 1, 0, 0, 0 }, { 0 });
+    check({ "hc 3 (declined)", 512, 3, 320, 4, 1, 1, 0, 1, 0, 0, 0 }, { 0 });
+    check({ "65 rows (declined)", 512, 4, 320, 65, 1, 1, 0, 1, 0, 0, 0 }, { 0 }, false);
+
+    std::printf("%s: %d case(s), %d failure(s)\n", fails ? "FAIL" : "PASS", cases, fails);
+    return fails ? 1 : 0;
+}

@@ -30,8 +30,9 @@ typedef void* hipStream_t;
 typedef int hipError_t;
 enum { hipSuccess = 0 };
 inline hipError_t hipGetLastError() { return 0; }
-/* one device, with the R9700's 64 KiB of LDS a workgroup, which launchers size dynamic LDS by */
-struct hipDeviceProp_t { size_t sharedMemPerBlock; };
+/* one device, with the R9700's 64 KiB of LDS a workgroup, which launchers size dynamic LDS by,
+ * and its 32 WGPs (what multiProcessorCount reports on RDNA), which some launchers size grids by */
+struct hipDeviceProp_t { size_t sharedMemPerBlock; int multiProcessorCount; };
 inline hipError_t hipGetDevice(int* d) { *d = 0; return hipSuccess; }
 inline hipError_t hipSetDevice(int) { return hipSuccess; }
 /* no graphs: a stream never captures */
@@ -56,6 +57,7 @@ inline hipError_t hipMemcpyToSymbol(const void* sym, const void* src, size_t n, 
 inline hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int) {
     *p = hipDeviceProp_t{};
     p->sharedMemPerBlock = 64 * 1024;
+    p->multiProcessorCount = 32;
     return hipSuccess;
 }
 
@@ -69,6 +71,11 @@ EmuIdx& emu_grid_dim();
 #define blockDim (emu_block_dim())
 #define gridDim (emu_grid_dim())
 void __syncthreads();
+/* A barrier for the calling lane's wave. libr4d code whose lanes read LDS slots their neighbours
+ * wrote just before, relying on the wave's lockstep (r4d_hc_bf16.hip's staged dots), calls it
+ * through R4D_EMU_WAVE_SYNC, which a build leaves empty. */
+void emu_wave_sync();
+#define R4D_EMU_WAVE_SYNC() emu_wave_sync()
 /* the block barrier, returning whether any thread passed a nonzero predicate */
 int __syncthreads_or(int p);
 int emu_bpermute(int addr, int v);
@@ -166,6 +173,10 @@ emu_v8s emu_load_tr_b128(const void* p);
  * rad_f32_to_fp8e4m3 on inputs a kernel has already clamped to +-448. */
 int emu_cvt_pk_fp8(float a, float b, int old, bool hi);
 #define __builtin_amdgcn_cvt_pk_fp8_f32(a, b, old, hi) emu_cvt_pk_fp8((a), (b), (old), (hi))
+/* v_cvt_pk_f32_fp8 (gfx12, OCP E4M3): bytes 0 and 1 of `w` (hi false) or 2 and 3, exactly. */
+typedef float emu_v2f __attribute__((ext_vector_type(2)));
+emu_v2f emu_cvt_pk_f32_fp8(int w, bool hi);
+#define __builtin_amdgcn_cvt_pk_f32_fp8(w, hi) emu_cvt_pk_f32_fp8((w), (hi))
 extern int emu_last_block;     /* threads a block of the last grid had: which kernel ran */
 extern dim3 emu_last_grid;     /* the last launch's grid, as the launcher sized it */
 
@@ -191,18 +202,23 @@ inline hipError_t hipMemset(void* p, int v, size_t n) { std::memset(p, v, n); re
 inline hipError_t hipFree(void* p) { std::free(p); return 0; }
 
 struct alignas(4)  uchar4 { unsigned char x, y, z, w; };
-struct alignas(8)  uint2  { unsigned x, y; };
-struct alignas(16) uint4  { unsigned x, y, z, w; };
-struct alignas(16) int4   { int x, y, z, w; };
-struct alignas(16) float4 { float x, y, z, w; };
 inline uchar4 make_uchar4(unsigned char a, unsigned char b, unsigned char c, unsigned char d) {
     return uchar4{a, b, c, d};
 }
+/* The four-wide types at four-byte alignment, not HIP's sixteen: a kernel may move one through LDS
+ * at a row pitch that is only 8-byte aligned (hc_read's decode tiles, 136-byte rows), which the
+ * card serves and an aligned x86 move would fault on. */
+struct alignas(8)  uint2  { unsigned x, y; };
+struct uint4  { unsigned x, y, z, w; };
+struct int4   { int x, y, z, w; };
+struct float4 { float x, y, z, w; };
 inline uint4 make_uint4(unsigned a, unsigned b, unsigned c, unsigned d) { return uint4{a, b, c, d}; }
 inline uint2 make_uint2(unsigned a, unsigned b) { return uint2{a, b}; }
 inline float4 make_float4(float a, float b, float c, float d) { return float4{a, b, c, d}; }
 inline float __uint_as_float(unsigned u) { float f; std::memcpy(&f, &u, 4); return f; }
 inline float rsqrtf(float x) { return 1.0f / std::sqrt(x); }   /* v_rsq_f32 is within an ulp of it */
+/* The same for the correctly rounded form: a test compares two kernels that both take it. */
+inline float __frsqrt_rn(float x) { return 1.0f / std::sqrt(x); }
 /* The device's fast exponential is not bit-exact to expf; here it is expf, so a test compares two
  * kernels that both take it, never a kernel against a host value of it. */
 inline float __expf(float x) { return std::exp(x); }

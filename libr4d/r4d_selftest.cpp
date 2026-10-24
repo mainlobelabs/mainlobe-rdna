@@ -14837,6 +14837,235 @@ static void hc_read_i8(const Plugin& pl, int64_t M, bool real_stream, int form) 
                    : "the int8 run changed" + bad);
 }
 
+/* MAINLOBE: hc_read in one launch (the tunable `launch` 1; r4d_hc_bf16.hip, "hc_read in one
+ * launch") against the split launches on the card, at Qwen3.8-Flash-Next's shape (n 2560, hc 4,
+ * lowrank 320): x, inj, the codes and their scales and the rotated codes must be byte-identical at
+ * every decode and verify row count the form serves, at each up-product width, and stay so over
+ * repeats on one stream, where a counter left dirty by one launch would show in the next. The
+ * connection options are the trunk's: the attention-side read (int8 codes), the MoE-side one (int8
+ * codes and the rotated twin) and the final mixer (neither, no gains). */
+static void hc_read_one(const Plugin& pl, int64_t M, bool inject, bool quant, bool rotate) {
+    const RadKernelInfo* r = find(pl, "hc_read_e4m3");
+    if (!r) { skip("hc_read_e4m3 in one launch", "row absent"); return; }
+    const int64_t n = 2560, hc = 4, lr = 320, HN = hc * n, grp = 128, nkb = n / grp;
+    const int64_t dld = r4d_hc8::row_bytes(HN, r4d_hc8::down_group(HN));
+    const int64_t uld = r4d_hc8::row_bytes(lr, r4d_hc8::up_group(lr));
+    uint64_t rs = 0xC2B2AE3D27D4EB4Full ^ (uint64_t)M ^ (inject ? 1u : 0u) ^ (rotate ? 2u : 0u);
+    auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+    std::vector<uint16_t> hh((size_t)(M * HN));
+    for (auto& v : hh) v = h_to_bf16((float)((int)(rnd() % 2001) - 1000) / 400.0f);
+    std::vector<float> wg((size_t)HN);
+    for (auto& v : wg) v = (float)((int)(rnd() % 201) - 100) / 1000.0f;
+    auto plane = [&](int64_t rows, int64_t K, int64_t G, int64_t ld) {
+        std::vector<uint8_t> b((size_t)(rows * ld), 0);
+        for (int64_t r0 = 0; r0 < rows; ++r0) {
+            uint8_t* row = b.data() + r0 * ld;
+            for (int64_t k = 0; k < K; ++k) row[k] = (uint8_t)(8 + rnd() % 111) | ((rnd() & 1) ? 0x80u : 0u);
+            float* sc = (float*)(row + K);
+            for (int64_t g = 0; g < K / G; ++g) sc[g] = 0.002f + 0.004f * (float)(rnd() % 1000) / 1000.0f;
+        }
+        return b;
+    };
+    std::vector<uint8_t> down = plane(lr, HN, r4d_hc8::down_group(HN), dld);
+    std::vector<uint8_t> up   = plane(HN, lr, r4d_hc8::up_group(lr), uld);
+    std::vector<uint16_t> injw((size_t)(hc * HN));
+    for (auto& v : injw) v = h_to_bf16((float)((int)(rnd() % 201) - 100) / 50000.0f);
+    const size_t xb = (size_t)(M * n * 2), ib = (size_t)(M * hc * 2), qb = (size_t)(M * n),
+                 sb = (size_t)(M * nkb * 4);
+    void* d_h = dalloc(hh.size() * 2);
+    void* d_w = dalloc(wg.size() * 4);
+    void* d_dn = dalloc(down.size());
+    void* d_up = dalloc(up.size());
+    void* d_iw = dalloc(injw.size() * 2);
+    void* d_x = dalloc(xb);
+    void* d_inj = dalloc(ib);
+    void* d_q = dalloc(qb);
+    void* d_qs = dalloc(sb);
+    void* d_rq = dalloc(qb);
+    void* d_rs = dalloc(sb);
+    const std::string nm = fmt("hc_read_e4m3 in one launch at M=%lld (%s): byte-identical to the "
+                               "split launches", (long long)M,
+                               !inject ? "the mixer" : rotate ? "MoE-side, int8 + rotated codes"
+                                                              : "attention-side, int8 codes");
+    if (!d_h || !d_w || !d_dn || !d_up || !d_iw || !d_x || !d_inj || !d_q || !d_qs || !d_rq || !d_rs) {
+        ok(nm.c_str(), false, "hipMalloc failed");
+        return;
+    }
+    st_memcpy(d_h, hh.data(), hh.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_w, wg.data(), wg.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_dn, down.data(), down.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_up, up.data(), up.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_iw, injw.data(), injw.size() * 2, hipMemcpyHostToDevice);
+    hipStream_t hs = nullptr;
+    if (hipStreamCreate(&hs) != hipSuccess) { ok(nm.c_str(), false, "stream"); return; }
+    struct Out { std::vector<uint8_t> x, inj, q, qs, rq, rs; };
+    void* scratch = nullptr;
+    int64_t scratch_bytes = -1;
+    auto run = [&](int launch, int upw, Out& o) -> int {
+        std::vector<RadTensor> ts = {
+            T(d_h,  RAD_BF16,   { M, HN }),     T(d_w,  RAD_F32,    { HN }),
+            T(d_dn, RAD_F8E4M3, { lr, HN }),    T(d_up, RAD_F8E4M3, { HN, lr }),
+            T(d_iw, RAD_BF16,   { hc, HN }),    T(d_x,  RAD_BF16,   { M, n }),
+            T(d_inj, RAD_BF16,  { M, hc }),     T(d_q,  RAD_I8,     { M, n }),
+            T(d_qs, RAD_F32,    { M, nkb }),    T(d_rq, RAD_F8E4M3, { M, n }),
+            T(d_rs, RAD_F32,    { M, nkb }),
+        };
+        if (!inject) { absent(ts[4]); absent(ts[6]); }
+        if (!quant)  { absent(ts[7]); absent(ts[8]); }
+        if (!rotate) { absent(ts[9]); absent(ts[10]); }
+        std::vector<RadParam> ps = {
+            PI("M", M), PI("n", n), PI("hc", hc), PI("lowrank", lr), PF("eps", 1e-6),
+            PS("dtype", "bf16"), PF("wadd", 1.0), PI("inject", inject ? 1 : 0),
+            PI("group", quant ? grp : 0), PI("rotate", rotate ? 1 : 0), PS("mix", "e4m3"),
+            PI("launch", launch), PI("upw", upw),
+        };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        if (scratch_bytes < 0) {
+            scratch_bytes = r->scratch ? r->scratch(&a) : 0;
+            if (scratch_bytes > 0) scratch = dalloc((size_t)scratch_bytes);
+        }
+        a.scratch = scratch;
+        a.scratch_bytes = scratch_bytes > 0 ? scratch_bytes : 0;
+        /* A poison every output byte must overwrite or leave, identically in both forms. */
+        st_memset(d_x, 0xA5, xb); st_memset(d_inj, 0xA5, ib); st_memset(d_q, 0xA5, qb);
+        st_memset(d_qs, 0xA5, sb); st_memset(d_rq, 0xA5, qb); st_memset(d_rs, 0xA5, sb);
+        const int rc = r->launch(&a, (RadStream)hs);
+        if (rc != RAD_OK || st_stream_sync(hs) != hipSuccess) return rc != RAD_OK ? rc : RAD_E_DEVICE;
+        auto get = [&](std::vector<uint8_t>& v, void* d, size_t b) {
+            v.resize(b); st_memcpy(v.data(), d, b, hipMemcpyDeviceToHost);
+        };
+        get(o.x, d_x, xb); get(o.inj, d_inj, ib); get(o.q, d_q, qb);
+        get(o.qs, d_qs, sb); get(o.rq, d_rq, qb); get(o.rs, d_rs, sb);
+        return RAD_OK;
+    };
+    Out ref;
+    int rc = run(0, 0, ref);
+    std::string bad;
+    if (rc != RAD_OK) bad = fmt(" (the split launches failed, rc %d)", rc);
+    const std::vector<int> upws = M < 8 ? std::vector<int>{ 0, 1, 2, 4 } : std::vector<int>{ 0 };
+    for (int upw : upws)
+        for (int rep = 0; rep < 3 && bad.empty(); ++rep) {
+            Out o;
+            rc = run(1, upw, o);
+            if (rc != RAD_OK) { bad = fmt(" (launch 1 upw %d failed, rc %d)", upw, rc); break; }
+            std::string d;
+            if (o.x != ref.x) d += " x";
+            if (o.inj != ref.inj) d += " inj";
+            if (o.q != ref.q) d += " q";
+            if (o.qs != ref.qs) d += " qs";
+            if (o.rq != ref.rq) d += " rq";
+            if (o.rs != ref.rs) d += " rs";
+            if (!d.empty()) bad = fmt(" upw %d repeat %d differs in", upw, rep) + d;
+        }
+    size_t nz = 0;
+    for (uint16_t v : std::vector<uint16_t>((const uint16_t*)ref.x.data(),
+                                            (const uint16_t*)ref.x.data() + M * n))
+        nz += v != 0 && v != 0xA5A5;
+    (void)hipStreamDestroy(hs);
+    ok(nm.c_str(), bad.empty() && nz > (size_t)(M * n) / 2,
+       bad.empty() ? fmt("%zu of %lld x values written non-zero", nz, (long long)(M * n)) : bad);
+}
+
+/* --perfhc1 M [iters]: the split launches against the one launch (each up-product width) at M
+ * rows and Qwen3.8-Flash-Next's shape, as a decode step issues its reads: back to back on one
+ * stream over kConn connections' weights, more than the last-level cache holds, so every read
+ * streams its mix matrices from memory. Microseconds a read, the batch timed by events. */
+static void hc_one_perf(const Plugin& pl, int64_t M, int iters) {
+    const RadKernelInfo* r = find(pl, "hc_read_e4m3");
+    if (!r) { skip("hc_read_e4m3 one-launch timing", "row absent"); return; }
+    if (iters <= 0) iters = 20;
+    constexpr int kConn = 24;                       /* 24 x 6.8 MB: past the 64 MiB cache */
+    const int64_t n = 2560, hc = 4, lr = 320, HN = hc * n, grp = 128, nkb = n / grp;
+    const int64_t dld = r4d_hc8::row_bytes(HN, r4d_hc8::down_group(HN));
+    const int64_t uld = r4d_hc8::row_bytes(lr, r4d_hc8::up_group(lr));
+    uint64_t rs = 0x165667B19E3779F9ull ^ (uint64_t)M;
+    auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+    std::vector<uint8_t> dn((size_t)(lr * dld)), upv((size_t)(HN * uld));
+    for (auto& v : dn) v = (uint8_t)(8 + rnd() % 111);
+    for (auto& v : upv) v = (uint8_t)(8 + rnd() % 111);
+    for (int64_t k = 0; k < lr; ++k)
+        for (int64_t g = 0; g < HN / 128; ++g) ((float*)(dn.data() + k * dld + HN))[g] = 0.003f;
+    for (int64_t j = 0; j < HN; ++j)
+        for (int g = 0; g < 4; ++g) ((float*)(upv.data() + j * uld + lr))[g] = 0.003f;
+    std::vector<uint16_t> hh((size_t)(M * HN)), iw((size_t)(hc * HN));
+    for (auto& v : hh) v = h_to_bf16((float)((int)(rnd() % 2001) - 1000) / 400.0f);
+    for (auto& v : iw) v = h_to_bf16(0.001f);
+    std::vector<float> wg((size_t)HN, 0.01f);
+    void* d_h = dalloc(hh.size() * 2);
+    void* d_w = dalloc(wg.size() * 4);
+    void* d_x = dalloc((size_t)(M * n * 2));
+    void* d_inj = dalloc((size_t)(M * hc * 2));
+    void* d_q = dalloc((size_t)(M * n));
+    void* d_qs = dalloc((size_t)(M * nkb * 4));
+    void* d_rq = dalloc((size_t)(M * n));
+    void* d_rs = dalloc((size_t)(M * nkb * 4));
+    std::vector<void*> d_dn(kConn), d_up(kConn), d_iw(kConn);
+    for (int c = 0; c < kConn; ++c) {
+        d_dn[c] = dalloc(dn.size()); d_up[c] = dalloc(upv.size()); d_iw[c] = dalloc(iw.size() * 2);
+        if (!d_dn[c] || !d_up[c] || !d_iw[c]) { ok("hc_read one-launch timing: allocation", false); return; }
+        st_memcpy(d_dn[c], dn.data(), dn.size(), hipMemcpyHostToDevice);
+        st_memcpy(d_up[c], upv.data(), upv.size(), hipMemcpyHostToDevice);
+        st_memcpy(d_iw[c], iw.data(), iw.size() * 2, hipMemcpyHostToDevice);
+    }
+    st_memcpy(d_h, hh.data(), hh.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_w, wg.data(), wg.size() * 4, hipMemcpyHostToDevice);
+    hipStream_t hs = nullptr;
+    if (hipStreamCreate(&hs) != hipSuccess) { ok("hc_read one-launch timing: stream", false); return; }
+
+    /* The MoE-side read: gains, int8 codes and the rotated twin (the widest finisher). */
+    struct Conn { std::vector<RadTensor> ts; };
+    std::vector<Conn> conns(kConn);
+    for (int c = 0; c < kConn; ++c)
+        conns[c].ts = {
+            T(d_h, RAD_BF16, { M, HN }), T(d_w, RAD_F32, { HN }),
+            T(d_dn[c], RAD_F8E4M3, { lr, HN }), T(d_up[c], RAD_F8E4M3, { HN, lr }),
+            T(d_iw[c], RAD_BF16, { hc, HN }), T(d_x, RAD_BF16, { M, n }),
+            T(d_inj, RAD_BF16, { M, hc }), T(d_q, RAD_I8, { M, n }),
+            T(d_qs, RAD_F32, { M, nkb }), T(d_rq, RAD_F8E4M3, { M, n }),
+            T(d_rs, RAD_F32, { M, nkb }),
+        };
+    void* scratch = nullptr;
+    int64_t scratch_bytes = 0;
+    const int forms[][2] = { { 0, 0 }, { 1, 1 }, { 1, 2 }, { 1, 4 } };
+    const int nforms = M < 8 ? 4 : 2;
+    std::printf("hc_read_e4m3 at M=%lld, %d connections back to back (MoE-side: gains, int8 codes, "
+                "rotated twin):\n", (long long)M, kConn);
+    double base_us = 0;
+    for (int f = 0; f < nforms; ++f) {
+        std::vector<RadParam> ps = {
+            PI("M", M), PI("n", n), PI("hc", hc), PI("lowrank", lr), PF("eps", 1e-6),
+            PS("dtype", "bf16"), PF("wadd", 1.0), PI("inject", 1), PI("group", grp),
+            PI("rotate", 1), PS("mix", "e4m3"), PI("launch", forms[f][0]), PI("upw", forms[f][1]),
+        };
+        std::vector<RadArgs> as(kConn);
+        for (int c = 0; c < kConn; ++c) {
+            std::memset(&as[c], 0, sizeof(RadArgs));
+            as[c].t = conns[c].ts.data(); as[c].n_t = (int)conns[c].ts.size();
+            as[c].p = ps.data(); as[c].n_p = (int)ps.size();
+        }
+        if (!scratch && r->scratch) {
+            scratch_bytes = r->scratch(&as[0]);
+            if (scratch_bytes > 0) scratch = dalloc((size_t)scratch_bytes);
+        }
+        for (auto& a : as) { a.scratch = scratch; a.scratch_bytes = scratch_bytes; }
+        for (int w = 0; w < 2; ++w)
+            for (int c = 0; c < kConn; ++c) r->launch(&as[c], (RadStream)hs);
+        if (st_stream_sync(hs) != hipSuccess) { ok("hc_read one-launch timing: warm-up", false); break; }
+        const double us = st_time_us([&](int) {
+            for (int c = 0; c < kConn; ++c) r->launch(&as[c], (RadStream)hs);
+        }, iters, hs) / kConn;
+        if (f == 0) base_us = us;
+        std::printf("    %-34s %8.2f us a read%s\n",
+                    f == 0 ? "split launches"
+                           : M < 8 ? fmt("one launch, upw %d", forms[f][1]).c_str() : "one launch", us,
+                    f == 0 ? "" : fmt("  (%+.2f us, %.3fx)", us - base_us, base_us / us).c_str());
+    }
+    (void)hipStreamDestroy(hs);
+}
+
 /* The gated residual's read at a prefill chunk: hc_read_e4m3 at Qwen3.8-Flash-Next's shape (n
  * 2560, four streams, lowrank 320, inject gains, the fp8 twin and its rotated twin). Several
  * launches at prefill, so also a harness for libr4d/isa/trace.sh. Random codes, small positive
@@ -25454,6 +25683,13 @@ static void device_phase(const Plugin& pl) {
                 for (int form : { 1, 2 }) hc_read_i8(pl, m, true, form);
             for (int64_t m : { 700, 2048 }) hc_read_i8(pl, m, true, 3);
         }
+        /* MAINLOBE: the one-launch form at every decode and verify row count it serves (the
+         * per-row form below 8, the 32- and 64-row tiles), the trunk's three connection kinds. */
+        for (int64_t m : { 1, 2, 3, 4, 5, 7, 8, 12, 16, 24, 32, 36, 48, 64 }) {
+            hc_read_one(pl, m, true, true, false);
+            hc_read_one(pl, m, true, true, true);
+        }
+        for (int64_t m : { 1, 4, 32 }) hc_read_one(pl, m, false, false, false);
     }
     if (sel("hc_read_bf16")) {
         if (!g_case) std::printf("\nthe gated residual's read over bf16 mixing matrices at the "
@@ -25846,6 +26082,9 @@ static void usage(void) {
                 "  --perfw8 N K M [iters]:  the 8-bit trunk GEMMs -- block E4M3 W8A8 and the int8\n"
                 "             rows -- at one shape, each with its TFLOP/s.\n"
                 "  --perfw2 N K M [iters]:  the int2 DFlash2 draft head at every variant it has.\n"
+                "  --perfhc1 M [iters]:  MAINLOBE: hc_read_e4m3 at Qwen3.8-Flash-Next's shape and M\n"
+                "             decode rows, the split launches against the one launch (tunable\n"
+                "             `launch` 1, each `upw`), over 24 connections' weights back to back.\n"
                 "  --perfhc M [iters]:  hc_read_e4m3 at Qwen3.8-Flash-Next's shape and M rows, every\n"
                 "             prefill-tile form (PF2 from M=512) compared byte for byte and timed\n"
                 "             as one op each;\n"
@@ -25946,6 +26185,8 @@ int main(int argc, char** argv) {
     int qsa_it = 200;
     long long hc_m = 0;
     int hc_it = 20;
+    long long hc1_m = 0;
+    int hc1_it = 20;
     long long moe_m = 0, moe_e = 512, moe_k = 10;
     int moe_pool = 0;
     int moe_it = 20;
@@ -26126,6 +26367,11 @@ int main(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) mx_e = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) mx_k = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) mx_skew = argv[++i];
+        } else if (!std::strcmp(argv[i], "--perfhc1")) {
+            /* MAINLOBE: the gated residual's decode read, split against one launch. */
+            if (i + 1 >= argc) { usage(); return 2; }
+            hc1_m = std::strtoll(argv[++i], nullptr, 0);
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) hc1_it = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--perfhc")) {
             /* The gated residual's read at M rows. */
             if (i + 1 >= argc) { usage(); return 2; }
@@ -26218,6 +26464,16 @@ int main(int argc, char** argv) {
         dfree_all();
 #else
         skip("gated residual read timing", "built without HIP");
+#endif
+        return 0;
+    }
+    if (hc1_m) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        hc_one_perf(pl, hc1_m, hc1_it);
+        dfree_all();
+#else
+        skip("gated residual one-launch timing", "built without HIP");
 #endif
         return 0;
     }

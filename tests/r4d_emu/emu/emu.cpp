@@ -113,6 +113,7 @@ static void wave_barrier(int w) {
     while (S.wgen[w] == g) yield();
     me.waiting = 0;
 }
+void emu_wave_sync() { wave_barrier((int)S.f[S.cur].tid.x >> 5); }
 
 /* Every lane posts `v` to the wave's exchange slots and passes the wave barrier; the slots of this
  * exchange are returned for the caller to read. `tag` names the op and its wave-uniform operand:
@@ -149,6 +150,13 @@ int emu_cvt_pk_fp8(float a, float b, int old, bool hi) {
     const unsigned pk = (unsigned)rad_f32_to_fp8e4m3(a) | ((unsigned)rad_f32_to_fp8e4m3(b) << 8);
     const unsigned o = (unsigned)old;
     return (int)(hi ? ((o & 0xffffu) | (pk << 16)) : ((o & 0xffff0000u) | pk));
+}
+emu_v2f emu_cvt_pk_f32_fp8(int w, bool hi) {
+    const unsigned u = (unsigned)w >> (hi ? 16 : 0);
+    emu_v2f r;
+    r[0] = rad_fp8e4m3_to_f32((uint8_t)(u & 0xffu));
+    r[1] = rad_fp8e4m3_to_f32((uint8_t)((u >> 8) & 0xffu));
+    return r;
 }
 /* One 16x16x16 WMMA: each lane posts its A and B elements, then reads the whole tile back. `ga`
  * and `gb` are the exchange slots of one element type, [wave][parity][lane][element]. */
