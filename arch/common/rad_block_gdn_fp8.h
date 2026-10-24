@@ -131,6 +131,10 @@ struct GdnFP8 {
      * steps out_fused accepts (HyperConn::declare_proj sets the band; 0 = never). */
     int64_t fused_out_rows = 0;
     bool out_fused(int64_t T) const { return out_fused_takes(g, T, fused_out_rows); }
+    /* MAINLOBE RADIANCE_PREFETCH: the out projection's weight read into the cache beside the
+     * recurrence at decode heights (prefetch_beside, rad_arch.h), set by the plugin after
+     * declare; no read by default. */
+    PrefetchRead pf_out{};
 
     /* `fold`: the previous block left its delta in `w.h.x` for this norm to add. `add_out`: the
      * next block will not add, so this one issues the trailing add. See rad_fp8.h. */
@@ -435,6 +439,9 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     if (!ext_in) nq_h.step(c, T);
     in.step(c, w.h, w.in.x, T);
     RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
+    /* MAINLOBE: the out projection's weight, read while the recurrence leaves memory mostly idle;
+     * not where the connection's write runs that GEMM (out_fused). */
+    if (!out_fused(T)) prefetch_beside(c, pf_out, prefetch_height(batch));
 
     /* Each path runs over its own run of sequences. The step is sorted decode-first: decode rows
      * are sequences [0, D) with tokens [0, DT), prefill chunks are [D, S) with the rest. A pure

@@ -136,6 +136,10 @@ struct AttnGatedFP8 {
      * steps out_fused accepts (HyperConn::declare_proj sets the band; 0 = never). */
     int64_t fused_out_rows = 0;
     bool out_fused(int64_t T) const { return out_fused_takes(g, T, fused_out_rows); }
+    /* MAINLOBE RADIANCE_PREFETCH: the out projection's weight read into the cache beside the
+     * attention at decode heights (prefetch_beside, rad_arch.h), set by the plugin after declare;
+     * no read by default. */
+    PrefetchRead pf_out{};
 
     /* `fold`: the previous block left its delta in `w.h.x` for this norm to add. `add_out`: the
      * next block will not add, so this one issues the trailing add. See rad_fp8.h. */
@@ -493,6 +497,9 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     qg.step(c, w.h, w.qg, T);
     kp.step(c, w.h, w.k,  T);
     vp.step(c, w.h, w.v,  T);
+    /* MAINLOBE: the out projection's weight, read while the prologue and the attention leave
+     * memory mostly idle; not where the connection's write runs that GEMM (out_fused). */
+    if (!out_fused(T)) prefetch_beside(c, pf_out, prefetch_height(batch));
 
     /* Fused or unfused prologue. The fused kernel takes the whole [q|gate] projection and splits it
      * itself, and rotates k in place like the unfused ops. It reads one rotary component per
