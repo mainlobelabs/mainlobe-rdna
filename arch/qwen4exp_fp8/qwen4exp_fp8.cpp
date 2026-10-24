@@ -293,7 +293,12 @@ static void block_slice(int64_t nb, int world, int64_t place, int64_t* lo, int64
  * runs the out projection itself (--fused-hc-ar's ar_gemm_hc_write has no push-landed check,
  * #209), and none beside the all-reduce in front of the n-gram layer, whose PLE work, not the next
  * connection, follows it. A read never waits on a copy: the trunk's weights stay in VRAM under
- * expert-tiered placement. */
+ * expert-tiered placement.
+ *
+ * MAINLOBE arpf2 (mainlobe/ARPF2.md): RADIANCE_PREFETCH_LANE=0 issues each read on lane 0 right
+ * after its all-reduce or core (prefetch_after), where the core starts it beside that kernel, in
+ * place of lane 1 in front of it (prefetch_beside); `wait` keeps lane 1's joins and drops the
+ * reads, a control. */
 static std::vector<rad_weight> conn_weights(const HyperConn& h) {
     return { h.w_norm, h.w_inj, h.w_down, h.w_up };
 }
@@ -321,6 +326,14 @@ static void declare_prefetch(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
             fprintf(stderr, "radiance: qwen4exp: RADIANCE_PREFETCH: no weight reads (%s)\n",
                     g.world < 2 ? "one rank: no all-reduce to sit beside"
                                 : "no kernel library serves `prefetch`");
+        return;
+    }
+    /* MAINLOBE arpf2: where the reads go (rad_arch.h prefetch_lane). */
+    const int lane = prefetch_lane();
+    if (lane < 0) {
+        if (say)
+            fprintf(stderr, "radiance: qwen4exp: RADIANCE_PREFETCH_LANE=%s is not 1, 0 or wait: no "
+                            "weight reads\n", std::getenv("RADIANCE_PREFETCH_LANE"));
         return;
     }
     const bool hc = t & kPrefetchHc, in = t & kPrefetchIn, out = t & kPrefetchOut;
@@ -401,12 +414,17 @@ static void declare_prefetch(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                      (double)conn_bytes(m.layers[0].hc_ffn) / 1e6);
             first = mb;
         }
+        static const char* const kWhere[] = {
+            "on the second lane",
+            "on the first lane beside the kernel before each (RADIANCE_PREFETCH_LANE=0)",
+            "as the second lane's joins alone, with no read (RADIANCE_PREFETCH_LANE=wait)",
+        };
         fprintf(stderr, "radiance: qwen4exp: RADIANCE_PREFETCH=%s: %d weight reads beside the "
                         "trunk's all-reduces%s, %d beside its recurrences and attentions, %d in "
-                        "the MTP head a pass; at most %lld MiB a read, on the second lane at "
-                        "decode steps of up to %lld rows\n",
+                        "the MTP head a pass; at most %lld MiB a read, %s at decode steps of up "
+                        "to %lld rows\n",
                 what.c_str(), n_ar, first.c_str(), n_out, n_head, (long long)(budget >> 20),
-                (long long)kPrefetchRows);
+                kWhere[lane], (long long)kPrefetchRows);
     }
 }
 
@@ -1788,6 +1806,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
     if (m.op_embed_ar) {
         prefetch_beside(c, m.pf_embed, ph);
         RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE);
+        prefetch_after(c, m.pf_embed, ph);   /* MAINLOBE arpf2: the lane-0 form, beside it */
     }
     /* The PLE's hash, ahead of every layer: its host gather waits for it, and the layers issued
      * between the two keep the device busy while the host gathers (rad_block_ple.h). */
@@ -1807,14 +1826,19 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         if (l.full) { l.qsa.step(c, l.attn.w.h, batch, pcu); l.attn.step(c, batch); }
         else        l.gdn.step(c, batch);
         /* MAINLOBE RADIANCE_PREFETCH: beside each reducing write (declare_prefetch), never beside
-         * one that runs the out projection itself. */
-        if (l.hc_mix.takes_ar(T) && !l.hc_mix.takes_proj(T)) prefetch_beside(c, l.pf_mix, ph);
+         * one that runs the out projection itself; in front of it on lane 1, or (arpf2) right
+         * after it on lane 0. */
+        const bool mix_pf = l.hc_mix.takes_ar(T) && !l.hc_mix.takes_proj(T);
+        if (mix_pf) prefetch_beside(c, l.pf_mix, ph);
         l.hc_mix.write(c, T, 0, T);
+        if (mix_pf) prefetch_after(c, l.pf_mix, ph);
         dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
         l.hc_ffn.read_pieces(c, T);
         l.mlp.step(c, batch);
-        if (l.hc_ffn.takes_ar(T)) prefetch_beside(c, l.pf_ffn, ph);
+        const bool ffn_pf = l.hc_ffn.takes_ar(T);
+        if (ffn_pf) prefetch_beside(c, l.pf_ffn, ph);
         l.hc_ffn.write(c, T, 0, T);
+        if (ffn_pf) prefetch_after(c, l.pf_ffn, ph);
         dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
     }
 }

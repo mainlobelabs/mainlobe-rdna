@@ -797,6 +797,11 @@ the bytes as each weight's own kernels stored them and claims no form. It change
 Upstream (v1.11.0) declares one weight; the seven optional ones are MAINLOBE's, so that the one
 read beside an all-reduce can cover a connection's mixing matrices and the GEMM after them.
 
+MAINLOBE arpf2: issued on lane 0, the core launches it beside the kernel issued before it rather
+than after it (no AQL barrier bit; core/runtime/ctx.h, OpPlan::beside), and the next kernel waits
+for both. So a plugin may put the read on the first lane right after the collective it sits beside,
+with no second lane (mainlobe/ARPF2.md).
+
 ## Attention
 
 | op | params | operands |

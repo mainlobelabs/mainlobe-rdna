@@ -8420,6 +8420,234 @@ TEST(flashnext_prefetch_reads_the_next_weights_beside_each_all_reduce_on_lane_on
     }
 }
 
+/* MAINLOBE arpf2 (mainlobe/ARPF2.md, rad_arch.h prefetch_lane). RADIANCE_PREFETCH_LANE=0 declares
+ * the same reads as the lane-1 form and issues each on lane 0 right after the all-reduce or core it
+ * sits beside -- a reducing write, the embedding's all-reduce, or for an out projection the
+ * recurrence or the attention -- with no second lane and no join; lane 0 is the reads-off step's
+ * with the reads taken out. `wait` issues no read: lane 1 takes one join from lane 0 where each
+ * read would have gone, and lane 0 is the reads-off step's. `1` is the default form; any other
+ * value declares nothing. A 32-row verify, a prompt chunk and a mixed step issue nothing in either
+ * form, and the fused write's step reads nothing beside it. */
+TEST(flashnext_prefetch_lane_zero_reads_beside_each_all_reduce_wait_takes_joins_alone) {
+    using namespace rad::arch;
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    auto encs = [&](RadBuilder& b) {
+        b.encs = { { "draft_head", u2_head() } };
+        for (const char* t : { "attn_qg.weight", "attn_k.weight", "attn_v.weight",
+                               "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                               "ffn_gate_up_shexp.weight", "ffn_down_shexp.weight" })
+            b.encs.push_back({ t, i8 });
+    };
+    auto n_declared = [](const RadBuilder& b) {
+        int n = 0;
+        for (const RecOp& o : b.ops) n += o.op == "prefetch";
+        return n;
+    };
+    /* Lane 0's issues without the reads: the model's own work. */
+    auto lane0_model = [](const RadBuilder& b, const RadCtx& c) {
+        std::vector<std::string> v;
+        for (const std::string& s : lane0_issues(b, c))
+            if (s.rfind("prefetch #", 0) != 0) v.push_back(s);
+        return v;
+    };
+    const int L = (int)meta.n_layers;
+    struct Steps {
+        std::vector<std::unique_ptr<Kit>> k;
+        std::vector<std::vector<std::unique_ptr<RadCtx>>> v;
+    };
+    /* The prefetch test's passes: a 16-row verify and the head's history pass and rounds; a
+     * 32-row verify; four plain decode rows; a prompt chunk; a mixed step. */
+    auto run_all = [&](RadBuilder& b, int rank, int world) {
+        Steps s;
+        s.k.push_back(kit(b, std::vector<int>(4, 4), {}));
+        s.k.push_back(history_pass(b, *s.k[0]));
+        s.k.push_back(round_pass(b, 4, 2));
+        s.k.push_back(round_pass(b, 4, 3));
+        s.k.push_back(kit(b, std::vector<int>(8, 4), {}));
+        s.k.push_back(kit(b, { 1, 1, 1, 1 }, {}));
+        s.k.push_back(kit(b, {}, { 64 }, 300));
+        s.k.push_back(kit(b, { 1, 4 }, { 6 }, 300));
+        s.v.push_back(run_passes(b, qwen4exp_fp8::step,
+                                 { s.k[0].get(), s.k[1].get(), s.k[2].get(), s.k[3].get() }, rank,
+                                 world));
+        for (size_t i = 4; i < s.k.size(); ++i)
+            s.v.push_back(run_passes(b, qwen4exp_fp8::step, { s.k[i].get() }, rank, world));
+        return s;
+    };
+    /* Reads (or joins) a pass takes, as the lane-1 form's: the 16-row verify and the plain
+     * decode step every trunk read, the head's 4-row rounds their three, nothing else. */
+    auto want_of = [&](size_t s, size_t p, bool all, int* want_ar) {
+        *want_ar = 0;
+        if ((s == 0 && p == 0) || s == 2) {
+            *want_ar = 1 + L + (L - 1);
+            return *want_ar + (all ? L : 0);
+        }
+        if (s == 0) {
+            *want_ar = 2;
+            return *want_ar + (all ? 1 : 0);
+        }
+        return 0;
+    };
+
+    const int world = 2;
+    for (int rank = 0; rank < world; ++rank) {
+        RadBuilder off;
+        encs(off);
+        RadBuildCtx ctx = q4_ctx(rank, world);
+        {
+            ScopedEnv e("RADIANCE_PREFETCH", nullptr);
+            ScopedEnv l("RADIANCE_PREFETCH_LANE", "0");
+            REQUIRE_EQ(qwen4exp_fp8::declare(&off, &meta, &ctx), RAD_OK);
+        }
+        CHECK_EQ(n_declared(off), 0);   /* the form alone declares nothing */
+        const Steps ref = run_all(off, rank, world);
+
+        for (const char* level : { "hc", "1" }) {
+            const bool all = !std::strcmp(level, "1");
+            /* ---- lane 0 */
+            {
+                RadBuilder b;
+                encs(b);
+                {
+                    ScopedEnv e("RADIANCE_PREFETCH", level);
+                    ScopedEnv l("RADIANCE_PREFETCH_LANE", "0");
+                    ScopedEnv mb("RADIANCE_PREFETCH_MB", nullptr);
+                    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+                }
+                const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+                CHECK_EQ(n_declared(b), 1 + L + (L - 1) + 2 + (all ? L + 1 : 0));
+                for (const RecOp& o : b.ops)
+                    if (o.op == "prefetch") CHECK_EQ(pint(&o, "bytes"), (long long)20 << 20);
+                CHECK_EQ(m.pf_embed.lane, (int)kPrefetchLane0);
+                CHECK_EQ(m.layers[0].pf_mix.lane, (int)kPrefetchLane0);
+                CHECK_EQ(m.mtp.pf_mlp.lane, (int)kPrefetchLane0);
+
+                const Steps got = run_all(b, rank, world);
+                REQUIRE_EQ(got.v.size(), ref.v.size());
+                for (size_t s = 0; s < got.v.size(); ++s) {
+                    REQUIRE_EQ(got.v[s].size(), ref.v[s].size());
+                    CHECK_PASSES(b, got.v[s]);
+                    for (size_t p = 0; p < got.v[s].size(); ++p) {
+                        const RadCtx& c = *got.v[s][p];
+                        CHECK(c.joins.empty());
+                        CHECK(lane0_model(b, c) == lane0_issues(off, *ref.v[s][p]));
+                        const std::vector<std::string> ops = issued_ops(b, c);
+                        int n_pf = 0, n_after_ar = 0;
+                        for (size_t i = 0; i < c.issues.size(); ++i) {
+                            CHECK_EQ(c.issues[i].lane, 0);
+                            if (ops[i] != "prefetch") continue;
+                            ++n_pf;
+                            REQUIRE(i > 0);
+                            const std::string& prev = ops[i - 1];
+                            const RecIssue& is = c.issues[i];
+                            REQUIRE_EQ(is.opd.size(), (size_t)8);
+                            const std::string& w0 = wname(b, is.opd[0].handle);
+                            const bool out_read = w0.find("ssm_out") != std::string::npos ||
+                                                  w0.find("attn_output") != std::string::npos;
+                            if (out_read) {
+                                /* right after the core: the recurrence or the attention */
+                                CHECK(prev == "gdn_conv_recurrent_update" ||
+                                      prev == "gdn_recurrent_update" ||
+                                      prev == "attn_paged_gate_quant" || prev == "attn_paged");
+                            } else {
+                                CHECK(prev == "ar_hc_write" || prev == "ar_gather_hc_write" ||
+                                      prev == "all_reduce");
+                                CHECK(w0.find("hc_norm") != std::string::npos);
+                                ++n_after_ar;
+                            }
+                        }
+                        int want_ar = 0;
+                        const int want = want_of(s, p, all, &want_ar);
+                        CHECK_EQ(n_after_ar, want_ar);
+                        CHECK_EQ(n_pf, want);
+                    }
+                }
+            }
+            /* ---- wait: lane 1's joins alone */
+            {
+                RadBuilder b;
+                encs(b);
+                {
+                    ScopedEnv e("RADIANCE_PREFETCH", level);
+                    ScopedEnv l("RADIANCE_PREFETCH_LANE", "wait");
+                    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+                }
+                CHECK_EQ(n_declared(b), 1 + L + (L - 1) + 2 + (all ? L + 1 : 0));
+                CHECK_EQ(qwen4exp_fp8::g_model[rank].pf_embed.lane, (int)kPrefetchWait);
+                const Steps got = run_all(b, rank, world);
+                for (size_t s = 0; s < got.v.size(); ++s) {
+                    CHECK_PASSES(b, got.v[s]);
+                    for (size_t p = 0; p < got.v[s].size(); ++p) {
+                        const RadCtx& c = *got.v[s][p];
+                        CHECK(lane0_issues(b, c) == lane0_issues(off, *ref.v[s][p]));
+                        const std::vector<std::string> ops = issued_ops(b, c);
+                        for (size_t i = 0; i < c.issues.size(); ++i) {
+                            CHECK_EQ(c.issues[i].lane, 0);
+                            CHECK(ops[i] != "prefetch");
+                        }
+                        int want_ar = 0;
+                        const int want = want_of(s, p, all, &want_ar);
+                        CHECK_EQ((int)c.joins.size(), want);
+                        int n_before_ar = 0;
+                        for (const RecJoin& j : c.joins) {
+                            CHECK(j.from == 0 && j.to == 1);
+                            /* where the lane-1 form's read goes: right in front of an
+                             * all-reduce, or behind the GEMM in front of the core */
+                            REQUIRE(j.at > 0 && j.at < ops.size());
+                            const std::string& nx = ops[j.at];
+                            const bool ar = nx == "ar_hc_write" || nx == "ar_gather_hc_write" ||
+                                            nx == "all_reduce";
+                            n_before_ar += ar;
+                            if (!ar)
+                                CHECK(ops[j.at - 1] == "gemm_nt" || ops[j.at - 1] == "gemm_nt_q");
+                        }
+                        CHECK_EQ(n_before_ar, want_ar);
+                    }
+                }
+            }
+        }
+    }
+
+    /* The default form by name, and values that name none. */
+    for (const char* v : { "1", "2", "lane0", "" }) {
+        RadBuilder b;
+        encs(b);
+        RadBuildCtx ctx = q4_ctx(0, 2);
+        ScopedEnv e("RADIANCE_PREFETCH", "hc");
+        ScopedEnv l("RADIANCE_PREFETCH_LANE", v);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        const bool named = !std::strcmp(v, "1") || !*v;
+        if (n_declared(b) != (named ? 1 + L + (L - 1) + 2 : 0))
+            fprintf(stderr, "    RADIANCE_PREFETCH_LANE=\"%s\"\n", v);
+        CHECK_EQ(n_declared(b), named ? 1 + L + (L - 1) + 2 : 0);
+        if (named) CHECK_EQ(qwen4exp_fp8::g_model[0].pf_embed.lane, (int)kPrefetchLane1);
+    }
+
+    /* --fused-hc-ar: nothing beside the fused write in the lane-0 form either. */
+    {
+        RadBuilder b;
+        encs(b);
+        RadBuildCtx ctx = q4_ctx(0, 2);
+        ctx.fused_hc_ar = 1;
+        ScopedEnv e("RADIANCE_PREFETCH", "1");
+        ScopedEnv l("RADIANCE_PREFETCH_LANE", "0");
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        const auto k = kit(b, std::vector<int>(4, 4), {});
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        const std::vector<std::string> ops = issued_ops(b, *v[0]);
+        int n_pf = 0;
+        for (size_t i = 0; i < ops.size(); ++i) {
+            if (ops[i] != "prefetch") continue;
+            ++n_pf;
+            CHECK(i > 0 && ops[i - 1] != "ar_gemm_hc_write");
+        }
+        CHECK_EQ(n_pf, 1 + (L - 1));   /* the embedding's and the feed-forwards' */
+    }
+}
+
 /* Sparse attention issues one row per query, chunked by the split-KV scratch it declared, never
  * by `max_seqs`: with four sequences allowed, a 1024-token chunk after a long history is one
  * launch of the gated form, or four of 256 rows where only the plain form resolves. Rows of four

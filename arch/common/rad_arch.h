@@ -605,7 +605,7 @@ inline rad_op rw(RadBuilder* b, rad_op h,
  *
  * Upstream reads on lane 0 where launches chain: its chained form waits for the GEMM in its own
  * prologue and starts as the GEMM's last block ends (6-8 % faster on 4x R9700 than lane 1). This
- * tree has no chained launches, so the read always goes on lane 1 behind a join from lane 0,
+ * tree has no chained launches, so by default the read goes on lane 1 behind a join from lane 0,
  * upstream's form where launches do not chain: it starts some microseconds after the GEMM (an
  * event between two queues). The join's record on lane 0 rides on the GEMM's completion signal in
  * a played pass (core/device/aql.cpp, a_tape_play), so lane 0 takes no packet more. A read of a
@@ -615,7 +615,12 @@ inline rad_op rw(RadBuilder* b, rad_op h,
  *
  * MAINLOBE: off unless RADIANCE_PREFETCH asks (prefetch_targets, docs/GUIDE.md §8), and a read
  * takes up to kPrefetchWeights weights (the op's `w`..`w7`), at most kPrefetchMaxBytes over all of
- * them: upstream's one read a collective, at its per-read size. */
+ * them: upstream's one read a collective, at its per-read size.
+ *
+ * MAINLOBE arpf2 (mainlobe/ARPF2.md): on the cards the lane-1 form made every all-reduce of a
+ * step wait ~400 us for the other rank, whose every lane-0 kernel ran ~25 us late while lane 1
+ * held work. RADIANCE_PREFETCH_LANE (prefetch_lane) picks the form: the lane-1 one, a lane-0 one
+ * started beside the all-reduce itself (prefetch_after), or lane 1's joins alone as a control. */
 constexpr int64_t kPrefetchRows = 16;
 constexpr int     kPrefetchWeights = 8;
 /* Upstream's read size (rad_gemma4_dflash.h, kPrefetchBytes): on 4x R9700, 16 and 24 MB decoded
@@ -664,6 +669,26 @@ inline int64_t prefetch_budget() {
     return (int64_t)mb << 20;
 }
 
+/* MAINLOBE arpf2 (mainlobe/ARPF2.md): where a read goes, from RADIANCE_PREFETCH_LANE (read at
+ * declare):
+ *   unset, `1`  lane 1 behind a join from lane 0, issued in front of the collective or core it
+ *               sits beside (prefetch_beside): arpf's form;
+ *   `0`         lane 0, issued right after that collective or core (prefetch_after). The core
+ *               launches a `prefetch` issued on lane 0 without the AQL barrier bit
+ *               (Ctx::issue_body), so it starts beside the kernel issued before it and the next
+ *               kernel waits for both: no second hardware queue, and no event between queues;
+ *   `wait`      a diagnostic: lane 1 takes each read's join and no read, so a second queue holds
+ *               a barrier on lane 0's progress through the step and does nothing else.
+ * -1 for any other value, which a plugin reports and treats as no reads. */
+enum { kPrefetchLane1 = 0, kPrefetchLane0 = 1, kPrefetchWait = 2 };
+inline int prefetch_lane() {
+    const char* e = std::getenv("RADIANCE_PREFETCH_LANE");
+    if (!e || !*e || !std::strcmp(e, "1")) return kPrefetchLane1;
+    if (!std::strcmp(e, "0")) return kPrefetchLane0;
+    if (!std::strcmp(e, "wait")) return kPrefetchWait;
+    return -1;
+}
+
 /* The height a step's reads are judged by: its rows on a decode step (decode, verify and the
  * drafter's passes), none at all on one that carries a prompt's rows. */
 inline int64_t prefetch_height(const RadBatch* batch) {
@@ -671,38 +696,54 @@ inline int64_t prefetch_height(const RadBatch* batch) {
 }
 
 /* One read: a `prefetch` of up to kPrefetchWeights weights, in the order the kernels after it
- * stream them, `bytes` in all (each weight gives at most what it holds). `op` 0 is no read. */
+ * stream them, `bytes` in all (each weight gives at most what it holds), and where it goes
+ * (prefetch_lane). `op` 0 is no read. */
 struct PrefetchRead {
     rad_op     op = 0;
     rad_weight w[kPrefetchWeights] = {};
     int        n = 0;
     int64_t    bytes = 0;
+    int        lane = kPrefetchLane1;
 };
 
 /* The read of `ws` in order (zero handles are skipped, and weights past kPrefetchWeights), `bytes`
- * in all, where a library serves `prefetch`; no read otherwise. */
+ * in all, where a library serves `prefetch` and RADIANCE_PREFETCH_LANE names a form; no read
+ * otherwise. The form is the read's: one declare, one form. */
 inline PrefetchRead decl_prefetch(RadBuilder* b, const std::vector<rad_weight>& ws,
                                   int64_t bytes) {
     PrefetchRead r;
-    if (!b || bytes <= 0 || !rad_op_declared(b, "prefetch")) return r;
+    const int lane = prefetch_lane();
+    if (!b || bytes <= 0 || lane < 0 || !rad_op_declared(b, "prefetch")) return r;
     for (rad_weight w : ws)
         if (w && r.n < kPrefetchWeights) r.w[r.n++] = w;
     if (!r.n) return r;
     r.op = RAD_OP(b, "prefetch", RAD_PARAMS(RAD_INT("bytes", bytes)), r.w, r.n);
-    if (r.op) r.bytes = bytes;
+    if (r.op) { r.bytes = bytes; r.lane = lane; }
     return r;
 }
 
 /* Issues `r` on lane 1 behind everything lane 0 has issued, at a step of `height`
  * (prefetch_height) up to kPrefetchRows, and returns to lane 0. Call it after the kernel in front
- * of the collective and before the collective. */
+ * of the collective and before the collective. A read of the lane-0 form is issued by
+ * prefetch_after instead; the `wait` form takes the join and issues nothing. */
 inline void prefetch_beside(RadCtx* c, const PrefetchRead& r, int64_t height) {
-    if (!r.op || height > kPrefetchRows) return;
+    if (!r.op || height > kPrefetchRows || r.lane == kPrefetchLane0) return;
     RadOperand opd[kPrefetchWeights];
     for (int i = 0; i < kPrefetchWeights; ++i) opd[i] = i < r.n ? RAD_W(r.w[i]) : RAD_NONE;
-    if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK)
+    if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK && r.lane == kPrefetchLane1)
         rad_issue(c, r.op, opd, kPrefetchWeights, RAD_N_BATCH);
     rad_lane(c, 0);
+}
+
+/* MAINLOBE arpf2: issues a read of the lane-0 form on lane 0 at a step of `height` up to
+ * kPrefetchRows. Call it on lane 0 right after the collective or core it sits beside: the core
+ * starts the read beside that kernel, and whatever is issued next waits for both, so a read longer
+ * than its kernel delays the next one by the difference (RADIANCE_PREFETCH_MB shortens it). */
+inline void prefetch_after(RadCtx* c, const PrefetchRead& r, int64_t height) {
+    if (!r.op || height > kPrefetchRows || r.lane != kPrefetchLane0) return;
+    RadOperand opd[kPrefetchWeights];
+    for (int i = 0; i < kPrefetchWeights; ++i) opd[i] = i < r.n ? RAD_W(r.w[i]) : RAD_NONE;
+    rad_issue(c, r.op, opd, kPrefetchWeights, RAD_N_BATCH);
 }
 
 /* ================================================================== geometry */
