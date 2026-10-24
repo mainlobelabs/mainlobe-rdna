@@ -704,6 +704,16 @@ int Scheduler::draft_ngram(SchedReq& s, int depth) const {
     return 0;
 }
 
+/* ------------------------------------------------------------------ live context (MAINLOBE) */
+int64_t Scheduler::live_tokens_locked() const {
+    int64_t live = 0;
+    for (int32_t slot : running_) {
+        if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) continue;
+        live += reqs_[(size_t)slot]->seq_len();
+    }
+    return live;
+}
+
 /* ------------------------------------------------------------------ chunking */
 /* A prefill chunk splits at the linear-state checkpoint interval so a checkpoint is always
  * written (spec §7.3; see scheduler.h).
@@ -1301,6 +1311,9 @@ const RadBatch* Scheduler::step() {
                 s.n_draft = (int32_t)draft_ngram(s, draft_.step_window());
                 ngram = s.n_draft > 0;
             }
+            /* --draft-live-kv: past the load, a step verifies nothing (serial_begin drafts nothing
+             * either; this catches proposals from before the crossing and the n-gram fallback). */
+            if (draft_off_) { s.n_draft = 0; ngram = false; }
             if (!ngram && s.n_draft > cap) s.n_draft = cap;
             s.draft_ngram = ngram;
             /* No verified position at or past the context end: nothing past ctx_limit_ - 1 has a
@@ -1401,6 +1414,9 @@ const RadBatch* Scheduler::step() {
          * after the walk rather than cut at its front. */
         took_.clear();
         size_t at = 0;
+        /* --live-kv-admit: the live context the running sequences hold, grown by every admission
+         * of this walk. Past the budget the queue's front waits, unless nothing would run. */
+        int64_t admit_live = cfg_.live_kv_admit > 0 ? live_tokens_locked() : 0;
         while (at < waiting_.size() &&
                (int64_t)plan_.e.size() < cfg_.max_seqs && budget > 0) {
             /* A step planned for one prefill holds that one (span_now_ above). */
@@ -1429,6 +1445,14 @@ const RadBatch* Scheduler::step() {
                 share_step && !s.req->embed && at + 1 < waiting_.size() &&
                 (int64_t)plan_.e.size() + 1 < cfg_.max_seqs && free_cards_.size() > 1
                     ? share_tok : 0;
+            if (cfg_.live_kv_admit > 0 && (!running_.empty() || !took_.empty()) &&
+                admit_live + s.seq_len() > cfg_.live_kv_admit) {
+                ++m_.live_kv_held;
+                RAD_DEBUG("admit %llu: held, %lld live tokens + its %lld would pass --live-kv-admit "
+                          "%lld", (unsigned long long)s.req->id, (long long)admit_live,
+                          (long long)s.seq_len(), (long long)cfg_.live_kv_admit);
+                break;                             /* head of line, as a refused admission */
+            }
             admit_full_ = 0;
             const int as = admit_one(s, budget, areserve);
             if (as < 0) break;                     /* head of line: do not admit behind it */
@@ -1465,6 +1489,7 @@ const RadBatch* Scheduler::step() {
             plan_.e.push_back(e);
             plan_.n_tok += s.sched_tokens;
             budget -= s.sched_tokens;
+            admit_live += s.seq_len();
             took_.push_back(at);
             ++at;
         }
@@ -2114,7 +2139,13 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
      * take the recurrent path. Neither answer skips the history pass: the head's K and V must be
      * filled either way, e.g. for a sequence still in the middle of a long prompt. */
     const int depth = draft_.next_depth();
-    bool may_draft = depth > 0;
+    /* --draft-live-kv: past the load, nothing drafts this cycle. The history pass below still
+     * runs for every sequence, so the head's cache stays filled and drafting resumes when the
+     * live context falls back under the budget. Decided here, every cycle, because a run of
+     * steps issued ahead (step_next) never passes through step(). */
+    draft_off_ = cfg_.draft_live_kv > 0 && live_tokens_locked() > cfg_.draft_live_kv;
+    if (draft_off_) ++m_.draft_off_steps;
+    bool may_draft = depth > 0 && !draft_off_;
     if (depth > 0 && *rounds > depth) *rounds = depth;
     if (*rounds > RAD_SCHED_MAX_SPEC) *rounds = RAD_SCHED_MAX_SPEC;
 

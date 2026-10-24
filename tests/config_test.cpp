@@ -384,6 +384,20 @@ TEST(prefill_interleave_takes_a_step_count_up_to_64) {
     CHECK_EQ(parse({ "--prefill-interleave", "-1" }, &c), RAD_E_INVAL);
 }
 
+/* MAINLOBE --live-kv-admit / --draft-live-kv are token counts, off (0) by default. */
+TEST(live_kv_admit_and_draft_live_kv_take_token_counts_off_by_default) {
+    Config d;
+    REQUIRE_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.live_kv_admit, 0);
+    CHECK_EQ(d.draft_live_kv, 0);
+    Config c;
+    CHECK_EQ(parse({ "--live-kv-admit", "1000000", "--draft-live-kv", "1500000" }, &c), RAD_OK);
+    CHECK_EQ(c.live_kv_admit, 1000000);
+    CHECK_EQ(c.draft_live_kv, 1500000);
+    CHECK_EQ(parse({ "--live-kv-admit", "-1" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--draft-live-kv", "x" }, &c), RAD_E_INVAL);
+}
+
 /* ================================================================== the table, the parser and the help agree
  *
  * One table (g_flags) drives the help text and the startup report, and a separate chain of ifs
@@ -424,6 +438,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--tp", { "2" } }, { "--tp-wire", { "wht6" } }, { "--tp-wire-min-kb", { "64" } },
         { "--p2p", { "off" } }, { "--max-num-batched-tokens", { "512" } },
         { "--busy-prefill-chunk", { "256" } }, { "--prefill-interleave", { "2" } },
+        { "--live-kv-admit", { "1000000" } }, { "--draft-live-kv", { "1500000" } },
         { "--max-num-seqs", { "4" } },
         { "--max-model-len", { "4096" } }, { "--rope-scaling", { "yarn:4" } },
         { "--gpu-headroom-mib", { "128" } }, { "--kv-cache-dtype", { "fp8" } },

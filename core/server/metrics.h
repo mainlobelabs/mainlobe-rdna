@@ -138,7 +138,7 @@ private:
     /* Steps by shape, and decode rows that ran unspeculated. Counters, so two scrapes give the
      * rate over a window rather than an average dominated by startup. */
     Counter c_steps_prefill_, c_steps_mixed_, c_steps_decode_, c_rows_unspec_, c_steps_ahead_;
-    Counter c_prefill_capped_, c_steps_held_;
+    Counter c_prefill_capped_, c_steps_held_, c_live_kv_held_, c_draft_off_;
     /* Seconds inside a step, all shapes and decode-only. Wall clock over a step count is not a
      * step time (see SchedMetrics::step_ns). */
     Counter c_step_secs_, c_step_secs_decode_;

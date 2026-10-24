@@ -765,6 +765,14 @@ struct Config {
      * the chunk at N tokens on such a step. See Scheduler::step, docs/GUIDE.md. */
     int64_t busy_prefill_chunk = -1;
     int64_t prefill_interleave = 0;    /* --prefill-interleave: decode-only steps between chunks */
+    /* MAINLOBE, live context ($ML_RESULTS/livekv/RESULTS.md: on 2x R9700 the routed
+     * experts lose VRAM to live KV, and past ~1M live tokens a step goes link-bound).
+     * --live-kv-admit N: a waiting sequence is admitted only while the tokens of every running
+     * sequence plus its own stay within N; with nothing running it is admitted anyway. 0 = off.
+     * --draft-live-kv N: past N live tokens a step drafts nothing; the drafter's history pass still
+     * runs, so drafting resumes when the load falls. 0 = off. */
+    int64_t live_kv_admit = 0;
+    int64_t draft_live_kv = 0;
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
     /* --rope-scaling: "yarn:FACTOR[:ORIG]" writes YaRN over the checkpoint's own rotary keys (the

@@ -505,6 +505,12 @@ private:
     /* Requests whose release waits on something that still refers to them (a deferred reap or a
      * deferred free). A count, so the sweeps cost nothing on the steps where there are none. */
     int      n_deferred_ = 0;
+    /* MAINLOBE live context (Config::live_kv_admit / draft_live_kv). live_tokens_locked() is the
+     * context every running sequence holds (its whole sequence, prompt and output so far), the
+     * figure both budgets compare with. draft_off_: the last serial_begin found the live context
+     * past --draft-live-kv, so this cycle drafts nothing and its verify rows take no draft. */
+    int64_t  live_tokens_locked() const;
+    bool     draft_off_ = false;
     /* Items a waiting request needs encoded, in the order its requests reached the queue's head;
      * each at most once (Item::queued). mu_ held. */
     std::vector<std::shared_ptr<mm::Item>> enc_want_;

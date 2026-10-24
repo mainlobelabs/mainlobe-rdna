@@ -3416,6 +3416,100 @@ TEST(a_request_in_a_reused_slot_still_waits_for_a_deferred_release) {
     CHECK_EQ(f.sch.find(c)->n_computed, 0);
 }
 
+/* MAINLOBE --live-kv-admit: the queue's front waits while the running sequences' tokens plus its
+ * own would pass the budget, and is admitted once the live context falls. */
+TEST(a_request_waits_while_the_live_context_would_pass_live_kv_admit) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64);
+    f.cfg.live_kv_admit = 300;
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(160, 64);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    const uint64_t b = f.submit(200, 8);              /* 161 live + 200 > 300 */
+    CHECK(f.sch.step() != nullptr);
+    for (const StepEntry& e : f.sch.plan().e) CHECK(e.seq != b);
+    f.commit_plain();
+    CHECK_EQ(f.sch.find(b)->n_computed, 0);
+    CHECK(f.sch.metrics().live_kv_held >= 1);
+
+    CHECK_OK(f.sch.cancel(a));                        /* nothing in flight: released at once */
+    CHECK_OK(f.sch.reap(a));
+    CHECK(f.sch.step() != nullptr);
+    bool admitted = false;
+    for (const StepEntry& e : f.sch.plan().e) admitted = admitted || e.seq == b;
+    CHECK(admitted);
+}
+
+/* The budget orders work and never refuses it: a sequence larger than it is admitted when nothing
+ * runs. */
+TEST(live_kv_admit_admits_any_sequence_when_nothing_runs) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64);
+    f.cfg.live_kv_admit = 100;
+    CHECK_OK(f.start());
+    const uint64_t a = f.submit(160, 8);
+    CHECK(f.sch.step() != nullptr);
+    REQUIRE_EQ(f.sch.plan().e.size(), (size_t)1);
+    CHECK_EQ(f.sch.plan().e[0].seq, a);
+    CHECK_EQ(f.sch.metrics().live_kv_held, 0);
+}
+
+/* MAINLOBE --draft-live-kv: past the load nobody drafts, the history pass still runs (the head's
+ * cache stays filled), and a proposal made before the crossing is not verified. */
+TEST(past_draft_live_kv_nothing_drafts_but_the_history_pass_runs) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64);
+    f.cfg.n_spec = 4;
+    f.cfg.draft_live_kv = 100;                        /* one 160-token sequence is past it */
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(160, 64);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain(11);
+
+    int rounds = 4;
+    Scheduler::SerialRow rows[4];
+    CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 0);   /* nobody drafts */
+    const RadBatch* hb = f.sch.serial_batch(0, 1);
+    REQUIRE(hb != nullptr);                               /* but the history is written */
+    CHECK_EQ(hb->n_tok, 160);
+    CHECK(f.sch.serial_batch(2, 1) == nullptr);           /* and no draft round runs */
+    f.sch.serial_end(0);
+    CHECK_EQ(f.sch.metrics().draft_off_steps, 1);
+
+    int32_t draft[4] = { 21, 22, 23, 24 };
+    CHECK_OK(f.sch.set_draft(a, draft, 4));               /* proposed anyway: not verified */
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(b->n_spec, 0);
+}
+
+/* Under the load, drafting is exactly as without the flag. */
+TEST(under_draft_live_kv_drafting_is_unchanged) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64);
+    f.cfg.n_spec = 4;
+    f.cfg.draft_live_kv = 100000;
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(160, 64);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain(11);
+    int32_t draft[4] = { 21, 22, 23, 24 };
+    CHECK_OK(f.sch.set_draft(a, draft, 4));
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(b->n_spec, 4);
+
+    int rounds = 4;
+    Scheduler::SerialRow rows[4];
+    CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 1);
+    CHECK_EQ((int)rows[0].seq, (int)a);
+    CHECK_EQ(f.sch.metrics().draft_off_steps, 0);
+}
+
 /* A failed admission gives back its checkpoint hit. The slot is named by id only and may be
  * reassigned between attempts, so trusting the old id would restore another sequence's recurrent
  * state. The next attempt looks the prompt up again, and the admission is counted once. */

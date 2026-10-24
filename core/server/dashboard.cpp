@@ -183,6 +183,8 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
         o["prefill_chunks_capped"] = m.prefill_chunks_capped;
         o["steps_decode"]    = m.steps_decode;
         o["steps_held"]      = m.steps_held;
+        o["live_kv_held"]    = m.live_kv_held;
+        o["draft_off_steps"] = m.draft_off_steps;
         /* Time inside steps. The one rate the page cannot derive: wall clock between polls also
          * covers idle time (see SchedMetrics::step_ns). */
         o["step_ns"]         = m.step_ns;

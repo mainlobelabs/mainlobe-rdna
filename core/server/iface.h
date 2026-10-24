@@ -123,6 +123,8 @@ struct SchedMetrics {
     int64_t steps_ahead = 0;          /* issued behind the step before, ahead of its commit */
     int64_t prefill_chunks_capped = 0; /* held back for other work in the step (--busy-prefill-chunk) */
     int64_t steps_held = 0;           /* decode-only steps --prefill-interleave inserted */
+    int64_t live_kv_held = 0;         /* admission walks --live-kv-admit stopped */
+    int64_t draft_off_steps = 0;      /* steps --draft-live-kv kept from drafting */
     int64_t decode_rows_unspeculated = 0;
     /* Cumulative nanoseconds inside steps, all shapes and decode-only. Wall clock over a step
      * count is not a step time: the engine idles between turns, and a prefill chunk costs an

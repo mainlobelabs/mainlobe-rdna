@@ -926,6 +926,8 @@ A longer chunk holds the device longer per step, but the prefill a decode step w
 sooner: four decoders with a long prompt beside them finished in 29.5 s at a 2048 chunk and 31.9 s at
 512.
 
+**Live context on a card short of VRAM: `--live-kv-admit N`, `--draft-live-kv N` (MAINLOBE).** With routed experts tiered to host memory, live KV takes the VRAM the expert slab borrows, and past a point every step reads misses over the link. On 2x R9700 with Flash-Next that point was about 1M live tokens (8 sessions of 232K: 201 tok/s total, against 528 for 8 of 116K). There, admitting four of eight 232K requests at a time finished all eight in 25 s, against 42-47 s for all eight at once, and a step without drafts (8 rows, not 32) beat three drafts by 13 %. Below it, both lose. `--live-kv-admit` holds the queue's front while the running sequences' tokens plus its own would pass N (`radiance:admission_live_kv_held_total`); `--draft-live-kv` turns drafting off while the live context is past N, keeping the history pass so the head's cache stays filled (`radiance:engine_steps_draft_off_total`).
+
 **Decoders beside a chunk: `--prefill-interleave N`.** A step that carries a chunk takes the
 chunk's time, and every sequence decoding beside it waits that long for its next token. With
 `--prefill-interleave 2`, after a step that carried a chunk while other sequences were decoding,
@@ -1464,6 +1466,8 @@ radiance --model krea-2-turbo-fp8.rad --lora-dir /loras --lora film=/loras/film-
 |---|---|---|
 | `--max-num-batched-tokens N` | 2048 | largest token count one step may carry |
 | `--prefill-interleave N` | 0 (off) | decode-only steps after each prefill chunk while other sequences decode (§4.5), at most 64 |
+| `--live-kv-admit N` | 0 (off) | MAINLOBE: admit a waiting sequence only while the running sequences' tokens plus its own stay within N; with nothing running it is admitted anyway (§4.5) |
+| `--draft-live-kv N` | 0 (off) | MAINLOBE: past N live tokens a step drafts nothing; the drafter's history pass still runs, so drafting resumes when the load falls (§4.5) |
 | `--busy-prefill-chunk MODE` | auto | a prefill chunk's share of a step that has other work: `auto` leaves decode rows and waiting requests their room (§4.5), `off` takes the whole step, `N` holds it to N tokens |
 | `--max-num-seqs N` | 256 | largest number of sequences one step may carry |
 | `--max-model-len N` | 0 | context bound; 0 takes the model's training context |

@@ -169,6 +169,8 @@ void Metrics::sample(const SchedMetrics& m) {
     c_steps_ahead_.advance_to(m.steps_ahead);
     c_prefill_capped_.advance_to(m.prefill_chunks_capped);
     c_steps_held_.advance_to(m.steps_held);
+    c_live_kv_held_.advance_to(m.live_kv_held);
+    c_draft_off_.advance_to(m.draft_off_steps);
     c_rows_unspec_.advance_to(m.decode_rows_unspeculated);
     c_step_secs_.advance_to((double)m.step_ns * 1e-9);
     c_step_secs_decode_.advance_to((double)m.step_ns_decode * 1e-9);
@@ -351,6 +353,12 @@ std::string Metrics::render() const {
     w.counter("radiance:engine_steps_held_total",
               "Decode-only steps run after a prefill chunk while other sequences decode "
               "(--prefill-interleave).", L, c_steps_held_.get());
+    w.counter("radiance:admission_live_kv_held_total",
+              "Admission walks stopped because the next waiting sequence would take the live "
+              "context past --live-kv-admit.", L, c_live_kv_held_.get());
+    w.counter("radiance:engine_steps_draft_off_total",
+              "Steps that drafted nothing because the live context was past --draft-live-kv.",
+              L, c_draft_off_.get());
     w.counter("radiance:decode_rows_unspeculated_total",
               "Decode rows that took no draft, for any reason.",
               L, c_rows_unspec_.get());

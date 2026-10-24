@@ -35,6 +35,10 @@ struct SchedMetrics {
     /* --prefill-interleave: decode-only steps the hold inserted, issued ahead or not; each kept a
      * ready chunk out. */
     int64_t steps_held = 0;
+    /* --live-kv-admit: admission walks stopped because the queue's front would take the live
+     * context past the budget. --draft-live-kv: steps that drafted nothing because of the load. */
+    int64_t live_kv_held = 0;
+    int64_t draft_off_steps = 0;
     int64_t decode_rows_unspeculated = 0;
     /* Steps whose forward pass was enqueued behind the previous step before it committed
      * (Scheduler::step_next). Every other step leaves the card idle during the host's commit and
