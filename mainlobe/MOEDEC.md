@@ -1,0 +1,249 @@
+# The routed block in two launches (MAINLOBE, branch `mainlobe/moedec`)
+
+A decode or verify step of Qwen3.8-Flash-Next runs, in each of its 48 routed blocks, six expert
+kernels between the router and the reducing write, three of them behind a dependent barrier. This
+change runs them as two kernels, `moe_dec_up` and `moe_dec_down`, and moves the weighted top-k sum
+from the write into the second one. The output is byte-identical, and it's off by default.
+
+**Switch:** `RADIANCE_MOE_FUSED=1` (or `on`): every step of up to 32 tokens. A number from 2 to 32
+is that many tokens at most (`8` takes 1-2 users' verify steps). Unset, empty, `0` or `off`
+declares nothing, so the graph and every step are the ones without the change. The architecture
+reads it at declare (`arch/common/rad_arch.h: moe_fused_rows`).
+
+## 1. Today's decode path at 1-32 rows
+
+A decode step at U users with 3 drafts is a verify step of T = 4U rows (4 at 1 user, 32 at 8),
+then the MTP head's history pass and two rounds (U rows each in the head's MoE). Per rank, TP2:
+
+| # | Op (kernel) | Reads | Writes | Order behind the one before |
+|---|---|---|---|---|
+| 0 | `hc_read` (the feed-forward connection) | h | x bf16 [T, 2560], inj, int8 codes + scales, rotated E4M3 codes + scales | |
+| 1 | `rad_expert_prefetch` (≤ 16 rows): next layer's prediction | x | its own stream | host + side stream |
+| 2 | `router_gemm_topk_scatter` (router GEMM, top-10, stable sort, shared gate) | x, router 512 × 2560 bf16 | logits, ids, weights, `sorted`, offsets, counts, `sgate` | ordered |
+| 3 | prefetch step (patches this layer's tables with the predicted copies) | | the tables | ordered |
+| 4 | `moe_gemm_q` gate_up (`moe_gemm_q_kernel` decode form, `w4nl64a8h`) | rotated codes, the expert tables | `egu` bf16 [10T, 768] | ordered |
+| 5 | `gemm_nt_q` i8a8 shared gate_up (narrow tile, K 2560 split in 3 (rank 0) or 4 (rank 1) slices, a finisher sums them) | int8 codes, 768 (rank 1: 512) × 2560 int8 | `sgu` bf16 [T, 768 or 512] | unordered (no overlap with 4) |
+| 6 | `gated_had_quant_fp8` (silu, product, 128 Hadamard, E4M3) | `egu` | `eff` codes + scales | ordered (reads 4) |
+| 7 | `gated_quant_fp8` int8 (silu, product, int8) | `sgu` | `sff` int8 codes + scales | unordered |
+| 8 | `moe_gemm_q` down (`moe_down_dec_kernel`) | `eff`, the tables | `edn` bf16 [10T, 2560] | ordered (reads 6) |
+| 9 | protected experts, 11 of 48 layers: `moe_gemm` bf16 gate_up, `silu_mul`, `moe_gemm` bf16 down | x, 26 bf16 experts in all | `edn`'s trailing rows | ordered |
+| 10 | `gemm_nt_q` i8a8 shared down (unsplit at N 2560) | `sff`, 2560 × 384 (rank 1: 256) int8 | `sout` | unordered |
+| 11 | `ar_gather_hc_write` (exact or wht6 wire): the gather (weighted sum over each token's 10 slots in slot order, `sout` folded under sigmoid(`sgate`)), the TP2 all-reduce, h += inj · y | `edn`, weights, `sorted`, `sout`, `sgate` | h | ordered |
+
+"Ordered" is the AQL barrier bit (`Ctx::haz_mark`): a packet that overlaps an earlier one's buffers
+waits for every earlier packet. The shared arm's launches are issued right behind the routed ones
+and run beside them.
+
+**The tables (RAD_WTAB).** Each projection's experts are two tables by parity: even experts at
+entry e/2 of class 0, odd ones of class 1 (`rad_block_moe_fp8.h`). A table is a device array of
+pointers the engine keeps current (`Ctx::table_refresh`): an expert resident on the card points into
+VRAM, one in the host tier (`--placement expert_tiered --host-pool-mib 12288`) into pinned host
+memory the kernel reads over the link, and the expert prefetch swaps predicted experts' entries for
+copies it made into a ring before the step.
+
+**TP2.** Every rank holds a slice of every expert: three 128-column blocks (384) of the experts of
+its parity and two (256) of the others, so each class has one width and gate_up is two parts of
+the wider one (768). The shared expert is 384 columns on rank 0 and 256 on rank 1. Each rank's
+block output is a partial sum; the write's all-reduce adds them.
+
+**Launches and barriers.** From the router to the write, per layer:
+
+| | Kernel launches | Ordered (barrier) | Per step, 48 layers (+11 × 3 protected) |
+|---|---|---|---|
+| Today | router, prefetch step, 6 expert kernels, write: 9 | router, step, gate_up, quantiser, down, write: 6 | 432 + 33 launches, 288 barriers |
+| Two launches | router, prefetch step, 2, write: 5 | router, step, up, down, write: 5 | 240 + 33 launches, 240 barriers |
+
+The same at 4 and 32 rows: the grids grow with T, the launch count does not. The MTP head runs one
+routed block a pass (3 a step), at U rows.
+
+**Bytes a layer.** The expert weights dominate: about 1.07 MB an expert per rank (codes 4 bits,
+E4M3 scales 1/64 byte an element), 40 slots at 4 rows touching about 35 experts (~37 MB) and 320 at
+32 rows touching about 230 (~250 MB), plus the shared linears (2.95 MB int8). The intermediates
+are small: `egu` 1.5 KB a slot, `eff` 0.4 KB, `edn` 5 KB, `sgu` 1.5 KB a token, `sout` 5 KB, the
+narrow tile's split partials 9 KB a token (rank 0). At 32 rows that is about 2.6 MB a layer, all
+cache-resident. The fusion is about launches, barriers and tails, not bytes.
+
+## 2. Design
+
+**`moe_dec_up`**, one grid of 4-wave workgroups (`libr4d/r4d_moe_dec.hip`):
+- S items (first): a 64-row tile of the shared gate_up over one of the K slices the narrow tile
+  splits it into (`r4d_gemm_fp8a8_nt_m16_split`, new export of `r4d_gemm_fp8a8.hip`), all the step's
+  tokens (two 16-token tiles), its f32 partial to scratch.
+- R items: a (run tile, 128-column quantiser group, quarter). A run tile is `moe_down_dec_kernel`'s:
+  up to 16 rows of one expert, starting at the run's first row plus a multiple of 16. It is
+  addressed by the 16-row window of the sort its first row falls in and its place among the tiles
+  starting there, as the separate gate_up's (tile, run) grid addresses runs, so empty slots sit
+  beside full ones through the launch. A quarter is 64 gate or 64 up rows of the group.
+- Each item counts itself done on its group's arrival counter. The fourth quarter of a run tile's
+  group runs `gated_had_quant_fp8`'s arithmetic over the bf16 gate_up the four stored; the last of
+  a shared group's items sums the slices from 0.0f in slice order, as the finisher does, then runs
+  `gated_quant_fp8`'s int8 form. No item waits; the last to arrive does the work.
+
+**`moe_dec_down`**, a grid of (item, column group):
+- S items: a 16-token tile of the shared down over a column group (64 columns, 128 from 200 routed
+  rows, as `moe_down_dec_kernel`'s rule).
+- R items: a run tile's down over the column group.
+- Every item arrives on its column group's counter; the last one (the target is the shared tiles
+  plus every run tile, counted in each workgroup from the offsets) sums the group for every token:
+  `r4d_ar_gather_word`, the gathering write's own word function, over the slot table it builds,
+  with the shared arm folded under its gate. The result goes to the block's output (`h.x`), and
+  the write behind the block reduces it with `ar_hc_write` instead of `ar_gather_hc_write`
+  (`HyperConn::moe_fused_rows`; the block and the write decide on the same T).
+
+**No grid barrier, no co-residency.** A workgroup never waits on another; the counters only name
+the last arriver. So there is no forward-progress question: any residency and any dispatch order
+give the same bytes. A single persistent kernel (up and down in one grid) would need run tiles'
+down items to wait for their gate_up groups; on RDNA4 that is safe only with an ordered ticket
+(waiting only on smaller tickets, as `hc_read`'s one launch does), and it would save one more
+launch (~2.1 µs a layer, ~0.1 ms a step) at the cost of the down items' weight streaming starting
+behind a spin. Not a clear gap at these sizes; not done.
+
+**Counters.** Taken per op instance at init (`r4d_rad_moe_dec_init`), as
+`router_gemm_topk_scatter`'s: 16 + one per (run-tile slot, group) at 32 tokens for `moe_dec_up`
+(976 words at Flash-Next), one per column group for `moe_dec_down` (40), carved from one zeroed 4 MiB
+block a device. The last arriver resets its counter, so the next launch finds zeros. Both rows are
+`rad_kernel_concurrent`.
+
+**What stays separate.**
+- The router (`router_gemm_topk_scatter`) and the prefetch step.
+- Protected experts (`docs/MOE-W4.md`): a launch divides its weights over its table operands by
+  count alone, so their bf16 tables cannot ride in a launch whose tables are the codebook's. Their
+  three launches run between the two; their down writes the trailing `edn` rows, which
+  `moe_dec_down` sums and leaves as written (it computes only routed rows).
+- A narrower class's gate_up columns past its width and the quantised rows past the routed ones
+  are not written (the separate GEMM writes zeros there that the down never reads).
+
+**Tiered experts (a miss is an expert read over the link).** The kernels cannot tell a host-tier
+entry from a VRAM one: the table holds addresses and nothing else, and the pool's ranges live in
+the core (`Mover::pool_ranges`, which the expert prefetch is handed at bring-up). So a miss's tiles
+are not started first or spread on purpose; they fall where their window puts them, as today.
+Proposal: an optional plugin export the core calls with the pool ranges after placement, and a
+first pass in `md_tiles` that numbers host-tier tiles first. Not done here.
+
+**The expert prefetch keeps working.** With the switch on, each expert run is named by two ops
+(the separate GEMM, still declared for prompt steps, and the fused one). The prefetch binds no
+weight held in two tables (`xp_bind`), so `Ctx::ensure_weight_table` now gives two ops naming the
+same run one table (`core/runtime/issue.cpp`). No other op names another's run, so nothing else
+changes; with the switch off no run is shared.
+
+**The cliff.** Both grids step past the full-card window (`r4d_cliff_rows`).
+
+**MTP head.** Its routed block takes the pair too (its passes are 1-8 rows).
+
+**Where it is declared.** `MoeFP8::declare_dec`, after every op it stands in for (so each buffer
+it touches is live across the block, and the shared arm's buffers are already out of the sharing
+pool), only for: `w4nl64a8h` experts in two parity tables holding every expert (no expert
+parallelism), the softmax router, no SwiGLU clamp, no calibration tap, and an int8 shared expert
+whose gate_up reads the connection's int8 codes and whose quantiser writes int8 codes and no bf16
+plane. Anything else, or an op that does not resolve, keeps the separate launches (a note says
+why, once). Rows: `moe_dec_up_w4nl64`, `moe_dec_down_w4nl64` (M ≤ 32, ≤ 512 experts, top-k ≤ 32, the
+shared gate_up at most 16 groups, the down at N ≥ 2048 where the narrow tile never splits).
+
+## 3. Exactness: byte-identical
+
+Every element is computed by the arithmetic the separate kernels use, over the same values in the
+same order; only which workgroup computes it and where a load is issued differ.
+
+| Stage | Reproduces | How |
+|---|---|---|
+| routed gate_up, down | `moe_gemm_q_kernel` decode form, `moe_down_dec_kernel` | the same fragments into the same WMMA chains (A the activation, B the weight), one chain a 64-wide scale group from zero, the fold `v = raw·w0; v += rx·w1; out += v·a` a 128 block in K order (the separate kernel's 256-wide pass folds its two blocks in order the same way), one bf16 rounding |
+| routed quantiser | `gated_quant_fp8_kernel<silu, rot>` | SiLU in f32 with `expf`, the product rounded to bf16, `r4d_fwht_wave<128>`, the wave's amax, `q8_pack4` |
+| shared gate_up | `gemm_i8a8_nt_m16` | the exact int32 dot a 128 block, folded `out += raw·(w·a)`, over the same K slices (the launch's own rule, exported), summed from 0.0f in slice order (one slice: the partial itself) |
+| shared quantiser | `gated_quant_fp8_kernel<silu, int8>` | as above, int8 codes |
+| shared down | the narrow tile, unsplit | the row requires N ≥ 2048, the launch checks the rule |
+| combine | `moe_gather` / `ar_gather_hc_write` | `r4d_ar_gather_word`: slots in order, bf16 sum, `bf16(sh·gate)`, `bf16(p + g)` |
+
+`ar_hc_write` reads the stored bf16 message, which is the word the gathering write would have
+reduced, so the all-reduce sees the same bytes on both wires. No KL gate is needed.
+
+**The default path is unchanged:** nothing new is declared with the switch off (`arch_test`'s
+pinned graphs pass), and the only edits to existing units are device-neutral: the device code
+objects of `r4d_gemm_fp8a8.hip` (a host export added) and `r4d_fused_quant_fp8.hip` (one inline
+asm put under `__HIP_DEVICE_COMPILE__`, so the emulator builds the unit) are byte-identical to
+`mainlobe/kern1`'s.
+
+## 4. Tests (no GPU used)
+
+| Test | Result |
+|---|---|
+| `r4d_emu_moedec` (new): both kernels in the SIMT emulator against the seven separate launches, all emulated (`moe_gemm_w4a8` twice, `gated_had_quant_fp8`, `gemm_i8a8_nt_m16` twice with its split and finisher, `gated_quant_fp8` int8, `moe_gather`). Routing by `router_topk_scatter` over random, tied (five values) and skewed logits; Flash-Next's both TP2 slices; 1-32 tokens; 16-512 experts; top-1, 4 and 10; 0-8 protected experts; hidden widths that split the shared gate_up 1, 2, 3 (short last slice) and 4 ways; guard rows and pitch padding on every output; one instance of each op for every case; refusals (33 tokens, no instance, short scratch, a split shared down, dtype) | **PASS, 323 checks in 35 s**; `sweep` (every M 1-32 at 512 experts, top-10): **PASS, 834 checks in 93 s**. Byte-identical gate_up, codes, scales, down rows, shared down and output; protected rows untouched; nothing written past a live row or class width |
+| `arch_test`, `flashnext_moe_fused_runs_the_experts_in_two_launches_at_decode` (new) | PASS at 1 and 2 ranks: the pair in all 8 trunk blocks and the head, over the separate GEMMs' tables + the shared weights; decode 4 rows, verify 16 and 32 rows and the head's passes issue it (no `moe_gemm_q`, quantisers, gather or shared GEMMs; `ar_hc_write` twice a layer at TP2), layer 1's protected pair between; 64- and 45-row steps issue the switch-off ops exactly; off/`0`/unknown/undeclared/unresolved/fp8 experts declare nothing; every pass lints clean |
+| `runtime_test` `two_ops_naming_one_run_share_its_table` (new) | PASS: two ops naming one run get one device table, a move resolved once for both, another run its own table. Fails on kern1's `issue.cpp` (11 lookups, not 7) |
+| gfx1201 compile of `r4d_moe_dec.hip` (ROCm 10.1 clang, `-O3 -ffp-contract=off`, `-Wall -Wextra`) | clean, no scratch. `moe_dec_up_kernel` 134 VGPRs, 63 SGPRs, 9 waves/SIMD, 13.5 KiB LDS; `moe_dec_down_kernel` 123 VGPRs, 84 SGPRs, 9 waves/SIMD, 13.5 KiB LDS. For comparison, `moe_gemm_q_kernel`'s w4nl64a8h decode form is 97 VGPRs (10 waves) at a 128-wide K pass and 159 (5 waves) at the 256-wide one it takes up to 80 sorted rows; `gated_quant_fp8_kernel` 17-38 (16 waves) |
+| `r4d_selftest.cpp` with HIP | compiles (no new warnings, clang and g++-14) |
+| Image test stage (`--target test` of a9d2d55, throwaway) | **107/107**: the tree for gfx1201 with the new unit, `r4d_emu_moedec` (27 s) and its sweep (71 s), every other emulator test linked against the two added units, `ops_doc` over libr4d.so (the rows match this document), `arch_test`, `runtime_test` |
+| Host build + `ctest -LE gpu` | as the base: `images_test`, `videos_test` (no ffmpeg), `ops_doc` (mawk) fail for the environment; `trigger_test` failed once on a CPU-time ratio under load and passes alone |
+
+On a card (GPU window): `r4d_selftest --case moe_dec_up_w4nl64` holds both kernels to the seven
+launches at Flash-Next's widths, both ranks, M 1-32, two protected experts on every third shape,
+twice on one instance; `--perfmoedec M [iters] [pooled%] [rank]` times one layer's seven launches
+against the two over every expert's own planes, all-hit or with a share in pinned host memory,
+warm or `--cold 256`.
+
+## 5. Estimate: what a step saves
+
+Launch floor: 2.14 µs a dependent launch (`docs/KERNELS.md`).
+
+| | 1 user (T = 4) | 8 users (T = 32) |
+|---|---|---|
+| Barriers removed a layer | 1 (the routed quantiser) | 1 |
+| Launches removed a layer | 4 (3 of them unordered, beside another) | 4 |
+| Floor a step (48 layers + 3 head passes) | 51 × 2.14 = **0.11 ms**, plus the unordered launches' issue and drain, ~1 µs each: **0.15-0.25 ms** | the same, **0.15-0.25 ms** |
+| Gate_up staging | | the separate grid stages a run that crosses a 16-row window once a window: ~5% of runs at 320 slots (the emulator's sweep), about 3% of the routed weight bytes read again, mostly from cache: **0-0.1 ms** |
+| The gather | moves from the write into the down's last workgroups: the write gets shorter by what the down's tail gets longer | |
+| Estimate a step | **0.15-0.25 ms** | **0.15-0.35 ms** |
+
+Against Phase 0's step times (14.7-16.2 ms at 1 user, ~30 ms at 8; HCREAD.md) that is 1-1.7 %
+at 1 user and 0.5-1.2 % at 8: far less than the gap to RefEngine, which this change does not close
+on its own. Costs not in the estimate: 134 VGPRs (9 waves a SIMD) against the separate kernels'
+counts; the last arriver of each group does the quantiser or the combine alone, a short serial
+tail; the run-tile search (two LDS barriers) in every workgroup, empty slots included.
+
+## 6. What the GPU window must measure (`mainlobe/gpu-tests.sh moedec`)
+
+Build first (off-GPU, BuildKit): `mainlobe/build-image.sh -r mainlobe/moedec -T moedec` and
+`mainlobe/build-image.sh -r mainlobe/moedec -T moedec-build --target build`.
+
+1. **`md-selftest`:** `--case moe_dec_up_w4nl64` must be all `ok` (byte-identical on gfx1201 with
+   real concurrency and the real memory model); `--perfmoedec` at 1, 4, 8, 16, 32 tokens, all-hit
+   and 25 % pooled, warm and cold; then the full selftest and `ctest -L gpu`.
+2. **`md-ab`:** arms `mdoff` (this image, default) and `mdon` (`RADIANCE_MOE_FUSED=1`), with
+   production's sampled drafts and history mask. T=0 text must be IDENTICAL; ms/step should fall
+   by about 0.15-0.3 ms; acceptance unchanged. Optional `prod` (sd4, must equal mdoff) and `md8`.
+3. **`md-profile`:** `--profile-ops` at 1 and 8 users: `moe_dec_up` + `moe_dec_down` µs a call
+   against `moe_gemm_q` + quantisers + shared GEMMs, and `ar_hc_write` against
+   `ar_gather_hc_write`.
+4. **Watch for** a hang or wrong output on the first request after start (the counters' first use)
+   and the host-tier share of experts (`--perfmoedec ... 25`).
+
+## 7. Files
+
+| File | Change |
+|---|---|
+| `libr4d/r4d_moe_dec.hip` (new) | the two kernels, their launchers, the instance counters |
+| `libr4d/r4d_rows.cpp`, `r4d_plugin.h`, `r4d_layout.cpp`, `CMakeLists.txt` | schemas, rows, layout hooks (the expert tables as `moe_gemm_q`'s, the shared weight as `gemm_nt_q`'s), the unit |
+| `libr4d/r4d_gemm_fp8a8.hip`, `r4d.h` | `r4d_gemm_fp8a8_nt_m16_split`: the narrow tile's K split as slices |
+| `libr4d/r4d_fused_quant_fp8.hip` | one inline asm under `__HIP_DEVICE_COMPILE__` (device code identical) |
+| `arch/common/rad_block_moe_fp8.h` | `Config::fused_rows`, `declare_dec`, `pass_dec`, `issue_prot` |
+| `arch/common/rad_block_hc.h` | `moe_fused_rows`: no gather on those steps |
+| `arch/common/rad_arch.h` | `moe_fused_rows()`, RADIANCE_MOE_FUSED |
+| `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`, `arch/common/rad_block_mtp_hc.h` | the switch, the write's bound, the startup line |
+| `core/runtime/issue.cpp` | ops naming one run share its table |
+| `libr4d/r4d_selftest.cpp` | `--case moe_dec_*_w4nl64`, `--perfmoedec` |
+| `tests/r4d_emu/test_moedec.cpp` (new), `ref_host.cpp`, `tests/CMakeLists.txt` | the emulator test, `r4d_ar_max_blocks` stood in, the units and tests in both lists |
+| `tests/arch_test.cpp` | the declare and step test |
+| `tests/runtime_test.cpp` | two ops naming one run share its table |
+| `docs/OPS.md` | the two ops |
+| `mainlobe/gpu-tests.sh` | `md-selftest`, `md-ab`, `md-profile`, `moedec` |
+
+## 8. Open risks
+
+- Not yet run on a card. The emulator runs workgroups one at a time, so it checks the arithmetic
+  and the counters' logic but not concurrency: the release/acquire on the arrival counters
+  (`__threadfence` + an acq_rel agent-scope add, the router's handshake) is what makes the last
+  arriver see every other item's stores. The card selftest is the first real test of that.
+- The gain is small and unmeasured; the estimate rests on the launch floor and the barrier count.
+- Host-tier misses are not ordered first (section 2).
+- With the switch on, a step's routed block of 33+ tokens still uses the separate launches, and
+  the separate ops stay declared (their buffers and tables are shared, nothing more is allocated
+  but the counters and the fused shared gate_up's split partials in scratch).
