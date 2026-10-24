@@ -353,7 +353,14 @@ struct FakePC : IPrefixCache {
     }
 
     std::vector<uint64_t> restores;
-    void restore(const Request& r) override { restores.push_back(r.id); }
+    std::vector<bool> restores_whole;     /* each call's whole_only */
+    bool decline_whole = false;           /* a whole_only restore is declined */
+    RestoreResult restore_result = RestoreResult::Whole;   /* any other restore */
+    RestoreResult restore(const Request& r, bool whole_only) override {
+        restores.push_back(r.id);
+        restores_whole.push_back(whole_only);
+        return whole_only && decline_whole ? RestoreResult::Declined : restore_result;
+    }
 
     mutable int64_t lookups = 0;
     /* A cap (HitCap) as prefix.cpp applies one: attention ends at a block at or below it, the

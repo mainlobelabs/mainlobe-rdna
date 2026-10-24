@@ -110,13 +110,22 @@ struct IKVManager {
 };
 
 /* ------------------------------------------------------------------ the prefix cache */
+/* What IPrefixCache::restore did: brought back every entry the tiers hold for the prompt (or there
+ * were none), brought back part of them because the pool could not hold the chain, or, asked for
+ * the whole chain only, left it on the host. */
+enum class RestoreResult : uint8_t { Whole, Cut, Declined };
+
 struct IPrefixCache {
     virtual ~IPrefixCache() = default;
 
     /* Bring back whatever the idle tiers hold for this prompt, before the lookup. The engine
      * performs it (it allocates blocks and runs a device scatter). A failure only leaves a
-     * shorter prefix, which is always safe. */
-    virtual void restore(const Request&) {}
+     * shorter prefix, which is always safe. With `whole_only`, a chain the pool cannot be made to
+     * hold whole is left on the host (RestoreResult::Declined). */
+    virtual RestoreResult restore(const Request&, bool whole_only) {
+        (void)whole_only;
+        return RestoreResult::Whole;
+    }
     /* A step's admissions begin; the last step's lookup results have been consumed. */
     virtual void begin_step() {}
     /* Keep this waiting request's chain in VRAM until release(). Called when admission is refused
@@ -170,8 +179,6 @@ struct IPrefixCache {
     virtual CkptCounts ckpt_counts() const { return {}; }
     /* Entries expired by --prefix-cache-ttl; not counted as evictions. */
     virtual int64_t expired() const { return 0; }
-    /* Restores the pool could not hold whole (PrefixCache::Stats::restore_cuts). */
-    virtual int64_t restore_cuts() const { return 0; }
     virtual int64_t ckpt_expired() const { return 0; }
 
     /* Tokens of context held only by the cache right now. Blocks a running sequence also reads
@@ -325,16 +332,20 @@ struct PCBinding final : IPrefixCache {
     }
 
     /* Installed by the engine when the idle tiers are on; empty otherwise. */
-    std::function<void(const Request&)> restore_fn;
-    void restore(const Request& r) override {
-        if (restore_fn) restore_fn(r);
+    std::function<RestoreResult(const Request&, bool whole_only)> restore_fn;
+    RestoreResult restore(const Request& r, bool whole_only) override {
+        return restore_fn ? restore_fn(r, whole_only) : RestoreResult::Whole;
     }
     /* The entries restore_fn brings back, in chain order: the whole chain if the pool can be made
      * to hold it, otherwise cut (PrefixCache::restorable_from). Room is made as evict() makes it,
-     * dropping entries with a landed host copy, then landing pending copies and dropping those, but
-     * never erasing one: a restore is worth no lost conversation. The pool's free quarter can go
-     * to it; the reserve's trim after the next publish frees it again. */
-    std::vector<BlockHash> restore_plan(const Request& r) {
+     * dropping entries with a landed host copy, then landing pending copies and dropping those,
+     * but never erasing one, so no other conversation is lost to a restore. The pool's free
+     * quarter can go to it; the reserve's trim after the next publish frees it again. `*res`
+     * says whether the chain was cut; with `whole_only`, a chain that would be cut comes back
+     * empty and Declined, and the room made stays for the next attempt. */
+    std::vector<BlockHash> restore_plan(const Request& r, bool whole_only = false,
+                                        RestoreResult* res = nullptr) {
+        if (res) *res = RestoreResult::Whole;
         media_keys(r, &mm_);
         std::vector<BlockHash> want = m->restorable_from(r.prompt, mm_);
         const int64_t need = (int64_t)want.size() - m->restore_room();
@@ -342,7 +353,16 @@ struct PCBinding final : IPrefixCache {
         const int64_t k = m->trim_for(r.prompt, mm_, need);
         if (k < need && flush_fn && flush_fn()) (void)m->trim_for(r.prompt, mm_, need - k);
         /* Landing copies may have moved records; take the chain again against the room made. */
-        return m->restorable_from(r.prompt, mm_, m->restore_room());
+        if (whole_only) {
+            want = m->restorable_from(r.prompt, mm_);
+            if ((int64_t)want.size() <= m->restore_room()) return want;
+            if (res) *res = RestoreResult::Declined;
+            return {};
+        }
+        bool cut = false;
+        want = m->restorable_from(r.prompt, mm_, m->restore_room(), &cut);
+        if (cut && res) *res = RestoreResult::Cut;
+        return want;
     }
     void begin_step() override { m->begin_step(); }
     void hold(const Request& r) override {
@@ -403,7 +423,6 @@ struct PCBinding final : IPrefixCache {
         return { st.ckpt_retired, st.ckpt_lru, st.ckpt_refused };
     }
     int64_t expired() const override { return m->stats().expired; }
-    int64_t restore_cuts() const override { return m->stats().restore_cuts; }
     int64_t ckpt_expired() const override { return m->stats().ckpt_expired; }
     int64_t held_tokens() const override { return m->unshared_tokens(); }
 

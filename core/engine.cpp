@@ -1470,15 +1470,15 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         auto* b = static_cast<PCBinding<PrefixCache>*>(pc_iface_.get());
         /* Called inside Scheduler::step() under its lock, which makes touching the cache and rank
          * 0's manager safe; nothing here may call back into the scheduler. */
-        b->restore_fn = [this, b](const Request& req) {
+        b->restore_fn = [this, b](const Request& req, bool whole_only) -> RestoreResult {
             const uint64_t t0 = rad_mono_ns();
             PrefixCache& pc = ranks_[0]->prefix;
             /* Room is made before anything is planned (PCBinding::restore_plan): a chain the free
              * list cannot hold would otherwise come back only as far as it reaches. One block
              * table serves every rank, so what rank 0's cache gives up is room on every rank. */
-            const std::vector<BlockHash> want =
-                b->restore_plan(req);
-            if (want.empty()) return;
+            RestoreResult res = RestoreResult::Whole;
+            const std::vector<BlockHash> want = b->restore_plan(req, whole_only, &res);
+            if (want.empty()) return res;
             /* The whole chain in one restore. With 4-token blocks a long conversation is tens of
              * thousands of entries; batched, it is one launch per (group, layer) per staging batch
              * and one copy per run of arena slots instead of a round trip per entry. */
@@ -1489,7 +1489,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
                 if (!ranks_[0]->tierx.plan_promote(h, &j)) break;
                 jobs.push_back(std::move(j));
             }
-            if (jobs.empty()) return;
+            /* A record still in flight ends the chain here, as a short reservation does below. */
+            if (jobs.size() < want.size()) res = RestoreResult::Cut;
+            if (jobs.empty()) return res;
             std::vector<char> ok(jobs.size(), 1);
             for (auto& r : ranks_) {
                 std::vector<char> mine;
@@ -1504,7 +1506,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             const std::vector<int32_t>& cg = pc.cached_groups();
             for (size_t i = 0; i < jobs.size(); ++i) {
                 TierJob& j = jobs[i];
-                if (!ok[i]) continue;
+                if (!ok[i]) { res = RestoreResult::Cut; continue; }
                 const int rb = pc.rebind(j.key, j.blocks);
                 if (rb != RAD_OK) {
                     /* No entry to land in: release the reserved blocks and forget the tier record,
@@ -1516,6 +1518,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
                 }
             }
             ranks_[0]->tiers.note_restore((int64_t)(rad_mono_ns() - t0));
+            return res;
         };
         /* An eviction that would lose an entry waits for its copy instead. Called by the prefix
          * cache binding under the scheduler's lock when dropping already-copied entries did not

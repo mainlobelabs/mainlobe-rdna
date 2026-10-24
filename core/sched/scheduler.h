@@ -112,6 +112,12 @@ struct SchedReq {
      * snapshot more than an interval below it. */
     enum class HitCut : uint8_t { None, NoSnapshot, Window, Adopt, ResumedBelow };
     HitCut   hit_cut = HitCut::None;
+    /* Admission waited a step for a sequence's deferred release before cutting its restore
+     * (Scheduler::admit_one); it waits once. */
+    bool     restore_waited = false;
+    /* That attempt's restore came back cut (SchedMetrics::prefix_restore_cuts, counted once the
+     * admission happens). */
+    bool     restore_cut = false;
 
     /* The whole sequence is prompt ++ output; n_computed indexes into it. */
     int64_t  seq_len() const {

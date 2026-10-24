@@ -854,6 +854,28 @@ TEST(a_hit_resuming_far_below_its_blocks_is_counted_as_cut) {
     CHECK_EQ(m.hit_cut_tokens, 528);
 }
 
+/* A restore that came back cut is counted once, by the admission it served: a request refused
+ * and asked again restores again, and only the attempt that admits it counts. */
+TEST(a_cut_restore_is_counted_once_per_admission) {
+    Fixture f;
+    f.build(/*blocks=*/12, /*states=*/64);
+    CHECK_OK(f.start());
+    f.pc.restore_result = RestoreResult::Cut;
+
+    uint64_t a = f.submit(160, 8);                  /* ten blocks of twelve */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().prefix_restore_cuts, 1);
+
+    uint64_t b = f.submit(160, 8);                  /* no room beside a: refused, asked again */
+    (void)f.sch.step();
+    (void)f.sch.step();
+    CHECK(f.pc.restores.size() >= 3);
+    CHECK_EQ(f.sch.find(b)->n_computed, 0);
+    CHECK_EQ(f.sch.metrics().prefix_restore_cuts, 1);
+    (void)a;
+}
+
 /* A hit that skipped tokens with no snapshot to resume from would corrupt the linear state, so it
  * is refused outright rather than served with a zeroed state. */
 TEST(a_hit_with_no_checkpoint_slot_reuses_nothing) {
@@ -3308,6 +3330,90 @@ TEST(a_cancel_between_drafter_passes_keeps_the_blocks_until_the_passes_are_built
     CHECK(!f.sch.has_deferred());
     CHECK_OK(f.sch.reap(a));
     CHECK(f.sch.find(a) == nullptr);
+}
+
+/* A restore the pool cannot hold whole waits one step while a closed sequence still holds blocks
+ * until the next commit: its conversation's VRAM may be the room the restore needs. It waits once,
+ * and with nothing deferred it is not asked to come back whole. */
+TEST(a_restore_waits_one_step_for_a_deferred_release_before_it_is_cut) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64);
+    f.cfg.n_spec = 7;
+    CHECK_OK(f.start());
+    f.pc.decline_whole = true;
+
+    uint64_t a = f.submit(160, 64);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.pc.restores_whole.size(), (size_t)1);
+    CHECK(!f.pc.restores_whole[0]);                  /* nothing deferred: no wait asked */
+
+    Scheduler::BlockRow rows[4];
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 1);
+    CHECK(f.sch.block_context(1) != nullptr);
+    CHECK_OK(f.sch.cancel(a));
+    f.sch.block_end();
+    REQUIRE(f.sch.has_deferred());
+
+    uint64_t b = f.submit(200, 8);
+    (void)f.sch.step();
+    REQUIRE_EQ(f.pc.restores_whole.size(), (size_t)2);
+    CHECK(f.pc.restores_whole[1]);
+    CHECK_EQ(f.sch.find(b)->n_computed, 0);
+    CHECK_EQ(f.sch.metrics().running, 0);
+
+    /* Once only: the next attempt takes what the pool holds, deferred release or not. */
+    CHECK(f.sch.step() != nullptr);
+    REQUIRE_EQ(f.pc.restores_whole.size(), (size_t)3);
+    CHECK(!f.pc.restores_whole[2]);
+    CHECK_EQ(f.sch.metrics().running, 1);
+}
+
+/* The wait is once per request, not once per slot. Two conversations taking turns reuse the slots
+ * their earlier turns held, so a turn landing in a slot whose last tenant waited must still wait. */
+TEST(a_request_in_a_reused_slot_still_waits_for_a_deferred_release) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64);
+    f.cfg.n_spec = 7;
+    CHECK_OK(f.start());
+    f.pc.decline_whole = true;
+    Scheduler::BlockRow rows[4];
+    /* Closes a running sequence while a drafter pass still names its blocks. */
+    auto close_deferred = [&](uint64_t id) {
+        CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 1);
+        CHECK(f.sch.block_context(1) != nullptr);
+        CHECK_OK(f.sch.cancel(id));
+        f.sch.block_end();
+        REQUIRE(f.sch.has_deferred());
+    };
+
+    uint64_t a = f.submit(160, 64);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    close_deferred(a);
+
+    uint64_t b = f.submit(200, 64);
+    (void)f.sch.step();                               /* waits a step */
+    CHECK(f.sch.step() != nullptr);                   /* then is admitted */
+    f.commit_plain();
+    REQUIRE_EQ(f.pc.restores_whole.size(), (size_t)3);
+    CHECK(f.pc.restores_whole[1]);
+    REQUIRE(!f.sch.has_deferred());
+
+    uint64_t x = f.submit(120, 64);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().running, 2);
+    CHECK_OK(f.sch.cancel(b));                        /* nothing in flight: released at once */
+    CHECK_OK(f.sch.reap(b));                          /* b's slot is the next one handed out */
+    close_deferred(x);
+
+    const size_t before = f.pc.restores_whole.size();
+    uint64_t c = f.submit(240, 8);
+    (void)f.sch.step();
+    REQUIRE_EQ(f.pc.restores_whole.size(), before + 1);
+    CHECK(f.pc.restores_whole.back());
+    CHECK_EQ(f.sch.find(c)->n_computed, 0);
 }
 
 /* A failed admission gives back its checkpoint hit. The slot is named by id only and may be

@@ -282,6 +282,10 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.ckpt_src = -1;
     s.hit_attn = 0;
     s.hit_owed = false;
+    /* Slots are reused: a request that inherited `restore_waited` would never wait for a deferred
+     * release and its restore would be cut. */
+    s.restore_waited = false;
+    s.restore_cut = false;
     s.req->state = ReqState::Waiting;
 
     /* The step path appends to `output`, so its capacity is settled here, on the arrival thread.
@@ -938,8 +942,21 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve) {
     if (r.n_computed == 0 && cfg_.prefix_cache) {
         /* Restore before the lookup, which stops at the first block the tiers hold. This is
          * where a cold session gets its context back for the cost of a copy instead of a
-         * prefill. */
-        pc_->restore(r);
+         * prefill.
+         *
+         * A sequence closed while a step issued ahead still read its blocks keeps them until the
+         * next commit, and the room a restore makes cannot include them yet: a request right
+         * behind another conversation's last turn would come back cut and prefill the rest. Such
+         * a restore waits one step, once, instead of being cut. */
+        const bool whole_only = n_deferred_ > 0 && !s.restore_waited;
+        const RestoreResult rr = pc_->restore(r, whole_only);
+        if (rr == RestoreResult::Declined) {
+            s.restore_waited = true;
+            RAD_DEBUG("admit %llu: the restore waits a step for %d deferred release(s)",
+                      (unsigned long long)r.id, n_deferred_);
+            return RAD_E_FULL;
+        }
+        s.restore_cut = rr == RestoreResult::Cut;
         HitCap cap;
         if (draft_refill_ > 0) {
             cap.tokens = std::max<int64_t>(0, (int64_t)r.prompt.size() - draft_refill_);
@@ -1094,6 +1111,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve) {
             m_.attn_cached_tokens += s.hit_attn;
             m_.linear_cached_tokens += r.n_cached;
             if (s.hit_attn > r.n_cached) m_.hit_cut_tokens += s.hit_attn - r.n_cached;
+            if (s.restore_cut) ++m_.prefix_restore_cuts;
             switch (s.hit_cut) {
                 case SchedReq::HitCut::NoSnapshot: ++m_.hit_cut_no_snapshot; break;
                 case SchedReq::HitCut::Window:     ++m_.hit_cut_window;      break;
@@ -2622,7 +2640,6 @@ SchedMetrics Scheduler::metrics_locked() const {
                m.prefix_ckpt_refused = cc.refused;
                m.prefix_expired = pc_->expired();
                m.prefix_ckpt_expired = pc_->ckpt_expired();
-               m.prefix_restore_cuts = pc_->restore_cuts();
                m.prefix_held_tokens = pc_->held_tokens(); }
     m.attn_hit_rate = m.prompt_tokens
         ? (float)((double)m.attn_cached_tokens / (double)m.prompt_tokens) : 0.0f;
