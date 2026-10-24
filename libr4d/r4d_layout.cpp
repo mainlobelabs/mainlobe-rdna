@@ -1197,6 +1197,110 @@ extern "C" int r4d_rad_unrelayout_moe_w4_mod4(const RadParam* p, int n_p, int op
     return moew4_unrelayout_by(moe_view_mod4, p, n_p, operand, enc, sel, src, src_bytes, pl, n);
 }
 
+/* ---- MAINLOBE moe_dec_up and moe_dec_down (r4d_moe_dec.hip): the weights their separate kernels
+ * read, arranged as those kernels arrange them, so every reader of a weight wants the same bytes.
+ * Operands 0-7 are moe_gemm_q's (the expert tables at 2, 3, 6 and 7, answered by its hooks with the
+ * same parameters); the shared expert's int8 weight and scale (13 and 14) are gemm_nt_q's at
+ * i8a8, [N_sh, K] for gate_up and [N, K_sh] for down. */
+namespace {
+enum { MDL_SW = 13, MDL_SWS = 14 };
+
+/* gemm_nt_q's view of the shared weight: its N and K, i8a8, operand 2 or 3. */
+struct MdView {
+    RadParam p[4];
+    int operand = 0;
+};
+int md_view(const RadParam* p, int n_p, int operand, bool up, MdView* v) {
+    const long long N = up ? r4d_pgeti_or(p, n_p, "N_sh", 0) : r4d_pgeti_or(p, n_p, "N", 0);
+    const long long K = up ? r4d_pgeti_or(p, n_p, "K", 0) : r4d_pgeti_or(p, n_p, "K_sh", 0);
+    const char* dt = r4d_pgets(p, n_p, "sh_dtype");
+    if (N <= 0 || K <= 0 || !dt) return RAD_E_SHAPE;
+    v->p[0] = RadParam{};
+    v->p[0].key = "N";     v->p[0].kind = RAD_P_INT; v->p[0].ival = N;
+    v->p[1] = RadParam{};
+    v->p[1].key = "K";     v->p[1].kind = RAD_P_INT; v->p[1].ival = K;
+    v->p[2] = RadParam{};
+    v->p[2].key = "group"; v->p[2].kind = RAD_P_INT; v->p[2].ival = R4D_FP8_BLOCK;
+    v->p[3] = RadParam{};
+    v->p[3].key = "dtype"; v->p[3].kind = RAD_P_STR; v->p[3].sval = dt;
+    v->operand = operand == MDL_SW ? 2 : 3;
+    return RAD_OK;
+}
+
+int md_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+              const RadTensor* pl, int n, RadLayout* out, bool up) {
+    if (operand == MDL_SW || operand == MDL_SWS) {
+        MdView v;
+        const int rc = md_view(p, n_p, operand, up, &v);
+        return rc != RAD_OK ? rc : r4d_rad_layout_i8_block(v.p, 4, v.operand, enc, sel, pl, n, out);
+    }
+    if (operand == 2 || operand == 3 || operand == 6 || operand == 7)
+        return r4d_rad_layout_moe_w4(p, n_p, operand, enc, sel, pl, n, out);
+    return RAD_E_UNSUPPORTED;
+}
+int md_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                const RadTensor* pl, int n, void* dst, int64_t dst_bytes, bool up) {
+    if (operand == MDL_SW || operand == MDL_SWS) {
+        MdView v;
+        const int rc = md_view(p, n_p, operand, up, &v);
+        return rc != RAD_OK ? rc
+                            : r4d_rad_relayout_i8_block(v.p, 4, v.operand, enc, sel, pl, n, dst,
+                                                        dst_bytes);
+    }
+    if (operand == 2 || operand == 3 || operand == 6 || operand == 7)
+        return r4d_rad_relayout_moe_w4(p, n_p, operand, enc, sel, pl, n, dst, dst_bytes);
+    return RAD_E_UNSUPPORTED;
+}
+int md_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                  const void* src, int64_t src_bytes, const RadTensor* pl, int n, bool up) {
+    if (operand == MDL_SW || operand == MDL_SWS) {
+        MdView v;
+        const int rc = md_view(p, n_p, operand, up, &v);
+        return rc != RAD_OK ? rc
+                            : r4d_rad_unrelayout_i8_block(v.p, 4, v.operand, enc, sel, src,
+                                                          src_bytes, pl, n);
+    }
+    if (operand == 2 || operand == 3 || operand == 6 || operand == 7)
+        return r4d_rad_unrelayout_moe_w4(p, n_p, operand, enc, sel, src, src_bytes, pl, n);
+    return RAD_E_UNSUPPORTED;
+}
+}  /* namespace */
+
+extern "C" int r4d_rad_layout_moe_dec_up(const RadParam* p, int n_p, int operand,
+                                         const RadEncoding* enc, const int* sel,
+                                         const RadTensor* pl, int n, RadLayout* out) {
+    return md_layout(p, n_p, operand, enc, sel, pl, n, out, true);
+}
+extern "C" int r4d_rad_relayout_moe_dec_up(const RadParam* p, int n_p, int operand,
+                                           const RadEncoding* enc, const int* sel,
+                                           const RadTensor* pl, int n, void* dst,
+                                           int64_t dst_bytes) {
+    return md_relayout(p, n_p, operand, enc, sel, pl, n, dst, dst_bytes, true);
+}
+extern "C" int r4d_rad_unrelayout_moe_dec_up(const RadParam* p, int n_p, int operand,
+                                             const RadEncoding* enc, const int* sel,
+                                             const void* src, int64_t src_bytes,
+                                             const RadTensor* pl, int n) {
+    return md_unrelayout(p, n_p, operand, enc, sel, src, src_bytes, pl, n, true);
+}
+extern "C" int r4d_rad_layout_moe_dec_down(const RadParam* p, int n_p, int operand,
+                                           const RadEncoding* enc, const int* sel,
+                                           const RadTensor* pl, int n, RadLayout* out) {
+    return md_layout(p, n_p, operand, enc, sel, pl, n, out, false);
+}
+extern "C" int r4d_rad_relayout_moe_dec_down(const RadParam* p, int n_p, int operand,
+                                             const RadEncoding* enc, const int* sel,
+                                             const RadTensor* pl, int n, void* dst,
+                                             int64_t dst_bytes) {
+    return md_relayout(p, n_p, operand, enc, sel, pl, n, dst, dst_bytes, false);
+}
+extern "C" int r4d_rad_unrelayout_moe_dec_down(const RadParam* p, int n_p, int operand,
+                                               const RadEncoding* enc, const int* sel,
+                                               const void* src, int64_t src_bytes,
+                                               const RadTensor* pl, int n) {
+    return md_unrelayout(p, n_p, operand, enc, sel, src, src_bytes, pl, n, false);
+}
+
 extern "C" int r4d_rad_layout_moe_mxfp4(const RadParam* p, int n_p, int operand,
                                        const RadEncoding* enc, const int* sel,
                                        const RadTensor* pl, int n, RadLayout*) {

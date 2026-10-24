@@ -187,6 +187,9 @@ set(R4D_UNITS
   # Routed MoE: router, scatter, the grouped block-scaled fp8 GEMM and gather, in one unit because
   # the other three only feed the GEMM.
   "r4d_moe|"
+  # MAINLOBE RADIANCE_MOE_FUSED: a decode step's routed and shared experts in two launches
+  # (moe_dec_up, moe_dec_down; mainlobe/MOEDEC.md).
+  "r4d_moe_dec|"
 )
 
 set(R4D_SRC "")
