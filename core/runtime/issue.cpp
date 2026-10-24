@@ -111,6 +111,16 @@ void* Ctx::resolve_weight(rad_weight w) {
 int Ctx::ensure_weight_table(uint64_t key, rad_weight first, int64_t n, size_t* slot_out) {
     auto it = wtab_of_.find(key);
     if (it != wtab_of_.end()) { *slot_out = it->second; return RAD_OK; }
+    /* MAINLOBE RADIANCE_MOE_FUSED: ops naming the same run share its arrays, so each weight is in
+     * one table. The expert prefetch patches one entry a weight and binds no weight in several
+     * (xp_bind), and the fused MoE decode ops name the runs of the separate GEMMs they stand in
+     * for; no other op names another's run, so nothing else changes. */
+    for (size_t s = 0; s < wtabs_.size(); ++s)
+        if (wtabs_[s].first == first && wtabs_[s].n == n) {
+            wtab_of_.emplace(key, s);
+            *slot_out = s;
+            return RAD_OK;
+        }
 
     WeightTable t;
     t.key   = key;

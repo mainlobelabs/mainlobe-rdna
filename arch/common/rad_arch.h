@@ -670,6 +670,22 @@ inline int64_t prefetch_height(const RadBatch* batch) {
     return batch && batch->phase == RAD_PHASE_DECODE ? batch->n_tok : INT64_MAX;
 }
 
+/* MAINLOBE RADIANCE_MOE_FUSED (mainlobe/MOEDEC.md): the most tokens a routed block runs as two
+ * launches (moe_dec_up, moe_dec_down; MoeFP8::dec_rows) instead of its separate ones, read at
+ * declare. Unset, empty, `0` or `off` is none: nothing is declared and the graph is unchanged
+ * (the default). `1` or `on` is kMoeFusedRows, the kernels' bound; a number from 2 is that many
+ * tokens, held to the bound. -1 for anything else, which a plugin reports and treats as none. */
+constexpr int64_t kMoeFusedRows = 32;
+inline int64_t moe_fused_rows() {
+    const char* e = std::getenv("RADIANCE_MOE_FUSED");
+    if (!e || !*e || !std::strcmp(e, "0") || !std::strcmp(e, "off")) return 0;
+    if (!std::strcmp(e, "1") || !std::strcmp(e, "on")) return kMoeFusedRows;
+    char* end = nullptr;
+    const long long v = std::strtoll(e, &end, 10);
+    if (end == e || *end || v < 2) return -1;
+    return v < kMoeFusedRows ? (int64_t)v : kMoeFusedRows;
+}
+
 /* One read: a `prefetch` of up to kPrefetchWeights weights, in the order the kernels after it
  * stream them, `bytes` in all (each weight gives at most what it holds). `op` 0 is no read. */
 struct PrefetchRead {

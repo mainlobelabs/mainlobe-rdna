@@ -593,6 +593,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * prefill chunk to, so the shipped configuration is one pass. It also sizes four buffers at
          * `rows * top_k`, so a smaller max_tok lowers it. */
         mc.rows        = g.max_tok < 2048 ? g.max_tok : 2048;
+        /* MAINLOBE RADIANCE_MOE_FUSED: decode and verify steps of up to this many tokens run each
+         * routed block's experts in two launches (MoeFP8::dec_rows); 0 declares nothing. */
+        mc.fused_rows  = moe_fused_rows();
+        if (mc.fused_rows < 0) {
+            if (g.rank == 0)
+                fprintf(stderr, "radiance: qwen4exp: RADIANCE_MOE_FUSED=%s is not 0, 1 or a token "
+                                "count from 2: the experts keep their separate launches\n",
+                        std::getenv("RADIANCE_MOE_FUSED"));
+            mc.fused_rows = 0;
+        }
         if (mc.n_expert <= 0 || mc.top_k <= 0 || mc.top_k > mc.n_expert) {
             fprintf(stderr, "radiance: qwen4exp: the container describes %lld expert(s) with "
                             "top_k %lld\n", (long long)mc.n_expert, (long long)mc.top_k);
@@ -1147,6 +1157,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t fuse_rows = std::min<int64_t>(
         64, std::max<int64_t>(1, g.max_seqs * (1 + (g.max_spec > 0 ? g.max_spec : 0))));
     int n_fused = 0;
+    int n_moe_dec = 0;   /* MAINLOBE RADIANCE_MOE_FUSED: blocks declaring the two launches */
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
@@ -1343,8 +1354,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(lay.hc_ffn.declare_gather(b, gs));
             lay.mlp.gather_out_rows  = lay.hc_ffn.gather_rows;
             lay.mlp.gather_out_rows6 = lay.hc_ffn.gather_rows6;
+            /* MAINLOBE RADIANCE_MOE_FUSED: steps the block sums itself take no gather here. */
+            lay.hc_ffn.moe_fused_rows = lay.mlp.dec_rows;
+            n_moe_dec += lay.mlp.dec_rows > 0;
         }
     }
+
+    if (m.moecfg.fused_rows > 0 && g.rank == 0)
+        fprintf(stderr, "radiance: qwen4exp: RADIANCE_MOE_FUSED: %d of %lld routed blocks run their "
+                        "experts in two launches (moe_dec_up, moe_dec_down) on steps of up to "
+                        "%lld tokens%s\n",
+                n_moe_dec, (long long)g.n_layer, (long long)m.moecfg.fused_rows,
+                n_moe_dec ? "" : " (none: w4nl64a8h experts, an int8 shared expert and a library "
+                                 "serving both ops are needed)");
 
     if (ctx->fused_hc_ar && g.rank == 0)
         fprintf(stderr, "radiance: qwen4exp: --fused-hc-ar %s: %d of %lld blocks run their out "
