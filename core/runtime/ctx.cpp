@@ -1324,6 +1324,10 @@ int Ctx::run_step(const RadBatch* b) {
     batch_       = b;
     step_status_ = RAD_OK;
     step_fail_.clear();
+    /* MAINLOBE: what the sampler launched behind the previous pass (Sampler::run, after
+     * run_step returned) is in the ring too; collected here rather than dropped, so --profile-ops
+     * times the sampler's ops. One more sync a pass, in a profiled run only. */
+    if (profiling_ && prof_n_ > 0) profile_collect();
     prof_n_      = 0;
     {
         const int rc = run_pass(b);

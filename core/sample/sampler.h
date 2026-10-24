@@ -297,6 +297,9 @@ private:
     rad_op op_lp_gather_ = RAD_NULL_HANDLE;   /* every rank's summary, under a split vocabulary */
     rad_op op_draft_     = RAD_NULL_HANDLE;   /* MAINLOBE: draft_sample */
     rad_op op_pick_spec_ = RAD_NULL_HANDLE;   /* MAINLOBE: sample_pick_spec */
+    /* MAINLOBE RADIANCE_VERIFY_FAST (read at declare): no sample_temp launch when no staged row is
+     * scaled, which leaves every row as the kernel would. */
+    bool   verify_fast_  = false;
 
     /* Device-side buffers, from the ordinary buffer plan. */
     rad_buf buf_params_  = RAD_NULL_HANDLE;

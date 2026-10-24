@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace rad {
@@ -343,6 +344,17 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
                      "drafting greedily", !op_draft_ ? "draft_sample" : "sample_pick_spec");
             op_draft_ = op_pick_spec_ = RAD_NULL_HANDLE;
         }
+    }
+
+    /* MAINLOBE RADIANCE_VERIFY_FAST=1: run() skips sample_temp when no staged row is scaled
+     * (temperature above 0 and not 1), the rows the kernel leaves alone. The verify's other half,
+     * libr4d's threshold-first top-k, is a kernel axis (RADIANCE_TUNE=sample_topk:sel=1). */
+    {
+        const char* v = std::getenv("RADIANCE_VERIFY_FAST");
+        verify_fast_ = v && *v && std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0;
+        if (verify_fast_ && cfg_.rank == 0)
+            RAD_INFO("sampler: RADIANCE_VERIFY_FAST -- no temperature launch on a step whose rows "
+                     "are all at temperature 0 or 1 (MAINLOBE)");
     }
 
     RAD_TRY(stage_alloc());
@@ -1048,12 +1060,14 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     bool any_mask = false, any_greedy = false, any_chain = false;
     bool any_penalty = false, any_dry = false, any_xtc = false;
     bool any_topp = false, any_minp = false, any_typ = false;
+    bool any_scaled = false;   /* a row sample_temp would change (MAINLOBE, verify_fast_) */
     for (int64_t i = 0; i < n_seq_; ++i) {
         const DeviceSampleParams& p = cur_stage_[i];
         any_mask    |= (p.flags & RAD_SP_MASK)    != 0;
         any_penalty |= (p.flags & RAD_SP_PENALTY) != 0;
         any_dry     |= (p.flags & RAD_SP_DRY)     != 0;
         any_xtc     |= (p.flags & RAD_SP_XTC)     != 0;
+        any_scaled  |= p.temp > 0.0f && p.temp != 1.0f;
         if (p.flags & RAD_SP_GREEDY) any_greedy = true;
         else {
             any_chain = true;
@@ -1135,7 +1149,8 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
 
     if (!any_chain) return RAD_OK;
 
-    RAD_TRY(issue(op_temp_, { o_logits, o_params }));
+    /* MAINLOBE RADIANCE_VERIFY_FAST: with no row scaled the launch would change nothing. */
+    if (!verify_fast_ || any_scaled) RAD_TRY(issue(op_temp_, { o_logits, o_params }));
     if (any_mask && !any_greedy)
         RAD_TRY(issue(op_mask_, { o_logits, o_params, o_mask }));
 

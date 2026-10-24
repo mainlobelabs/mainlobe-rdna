@@ -612,6 +612,111 @@ TEST(a_speculative_decode_with_sampled_drafts_is_distributed_as_the_target) {
     }
 }
 
+/* MAINLOBE, mainlobe/DRAFT.md: the accept rule with a two-stage head's q. A draft round's
+ * candidates come from a coarse pass (each of two ranks takes the top R of a perturbed, coarsely
+ * rounded copy of the head's logits over its half of the vocabulary), are scored exactly (the
+ * head's own logits, which are not the target's), and laid out as draft_select's runs (each
+ * rank's best of its first eight first, the rest in coarse order, run after run). q over those
+ * candidates differs from p twice over: its support misses every column the coarse pass ranked
+ * low, and its values are the head's. The emitted token is still distributed as p, through the
+ * op rows the engine runs: draft_sample_row draws the draft and writes the cache from the
+ * gathered runs, the target's own pick, pick_spec_row. Checked at production's settings (T 1,
+ * top_k 20, top_p 0.95, q's top-16 of 64 candidates), with a support of 16 that misses most of p's
+ * mass, and at T 0.7 with q's top-21; the acceptance rate is sum min(p, q) each time. */
+TEST(a_two_stage_heads_approximate_q_still_emits_p) {
+    const int V = 256, half = V / 2, G = 8;
+    struct Setting { const char* name; int R; float temp; int top_k; float top_p; int kq; };
+    const Setting set[] = {
+        { "production (T 1, k 20, p .95; 32 a rank, q top-16)", 32, 1.0f, 20, 0.95f, 16 },
+        { "a narrow support (8 a rank)", 8, 1.0f, 20, 0.95f, 16 },
+        { "T .7, k 40, p .9, q top-21", 32, 0.7f, 40, 0.9f, 21 },
+    };
+    const long n = radtest::scaled(40000L, 400000L);
+    uint64_t salt = 7000;
+    for (const Setting& st : set)
+        for (int ctx = 0; ctx < 3; ++ctx) {
+            /* The target's logits (a long tail), the head's (correlated, not equal) and the coarse
+             * copy (the head's plus noise, rounded to a coarse grid: many ties). */
+            std::vector<float> lp(V), le(V), lc(V);
+            for (int t = 0; t < V; ++t) {
+                const float rank = (float)((t * 37 + ctx * 11) % V) / (float)V;
+                const float base = 3.0f - 6.0f * std::sqrt(rank);
+                lp[t] = base + hval(mix(ctx, t), -0.4f, 0.4f);
+                le[t] = base + hval(mix(ctx + 100, t), -1.2f, 1.2f);
+                lc[t] = std::round((le[t] + hval(mix(ctx + 200, t), -1.0f, 1.0f)) * 2.0f) / 2.0f;
+            }
+            /* Each rank's run: its coarse top-R, the exact scores, the best of the first G first. */
+            std::vector<float> gath;
+            for (int r = 0; r < 2; ++r) {
+                std::vector<int> ord(half);
+                for (int i = 0; i < half; ++i) ord[i] = r * half + i;
+                std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+                    return lc[a] > lc[b] || (lc[a] == lc[b] && a < b);
+                });
+                ord.resize((size_t)st.R);
+                int g = 0;
+                for (int c = 1; c < G && c < st.R; ++c)
+                    if (le[ord[c]] > le[ord[g]] || (le[ord[c]] == le[ord[g]] && ord[c] < ord[g]))
+                        g = c;
+                std::rotate(ord.begin(), ord.begin() + g, ord.begin() + g + 1);
+                for (int c : ord) {
+                    float w;
+                    const int32_t id = c;
+                    std::memcpy(&w, &id, 4);
+                    gath.push_back(w);
+                    gath.push_back(le[c]);
+                }
+            }
+            const int64_t nc = 2 * st.R;
+            std::vector<int32_t> ci; std::vector<float> cv;
+            target_plane(lp, st.temp, st.top_k, st.top_p, 64, &ci, &cv);
+            const std::vector<double> p = plane_p(ci, cv, V);
+            std::vector<uint32_t> cache((size_t)rad_qcache_words(st.kq), 0);
+            std::vector<long> hist(V, 0);
+            long acc = 0, qa_rows = 0;
+            std::vector<double> qq(V, 0.0);
+            for (long i = 0; i < n; ++i) {
+                const uint64_t seed = mix(salt, (uint64_t)i);
+                RadDraftRow r{};
+                r.seed = seed; r.pos = ((uint64_t)i << 7) | 1u;
+                r.temp = st.temp; r.top_k = st.top_k; r.top_p = st.top_p;
+                r.cache_row = 0; r.stamp_id = 11u; r.stamp_pos = (uint32_t)r.pos;
+                int32_t d = -1;
+                draft_sample_row(gath.data(), nc, r, st.kq, &d, cache.data());
+                if (i == 0) {
+                    const int nq = (int)cache[1];
+                    for (int j = 0; j < nq; ++j) {
+                        float q; std::memcpy(&q, &cache[(size_t)(RAD_QCACHE_HDR + 2 * j + 1)], 4);
+                        qq[cache[(size_t)(RAD_QCACHE_HDR + 2 * j)]] = q;
+                    }
+                }
+                RadSampleParams sp{};
+                sp.seed = seed; sp.pos = 4242; sp.temp = st.temp;
+                const RadSpecRow spec{ d, 0, 11u, r.stamp_pos };
+                bool qa = false, a = false;
+                const int32_t own = ref_pick(ci, cv, seed, sp.pos);
+                const int32_t t = pick_spec_row(ci.data(), cv.data(), (int64_t)ci.size(), sp, spec,
+                                                cache.data(), 1, st.kq, own, &qa, &a);
+                qa_rows += qa;
+                acc += a;
+                if (t >= 0 && t < V) ++hist[t];
+            }
+            CHECK_EQ(qa_rows, n);
+            const Chi2 x = chi2(hist, p, n);
+            const double crit = chi2_crit(x.df);
+            double expect = 0;
+            for (int t = 0; t < V; ++t) expect += std::min(p[t], qq[t]);
+            const double rate = (double)acc / (double)n, se = 0.5 / std::sqrt((double)n);
+            if (!(x.stat < crit) || !(std::fabs(rate - expect) < 6 * se))
+                fprintf(stderr, "    %s, context %d: chi2 %.1f on %d df (critical %.1f), accepted "
+                                "%.4f against sum min(p, q) %.4f\n", st.name, ctx, x.stat, x.df,
+                        crit, rate, expect);
+            CHECK(x.stat < crit);
+            CHECK(std::fabs(rate - expect) < 6 * se);
+            ++salt;
+        }
+}
+
 TEST(greedy_requests_keep_exact_match) {
     /* T 0: the target is its argmax (a top-1 plane), the draft row is greedy, so the verify rows
      * carry no q and the pick's token stands; decoding is deterministic and equals the argmax
