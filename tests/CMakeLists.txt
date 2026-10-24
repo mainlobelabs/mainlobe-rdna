@@ -378,6 +378,10 @@ endif()
 # ref_qsa_select, the host arithmetic in ref_host.cpp, for the joins the unfused chain bit for bit,
 # for the LoRA pair libref itself when the test can load it, and for KDA libref itself.
 #
+# MAINLOBE adds the small model ops and the MoE GEMMs with the router (r4d_model_bf16.hip,
+# r4d_moe.hip). Two host pieces they call that r4d_emu does not build, the skinny GEMM's tuned-point
+# reader and the copy-engine row copy, are stood in for in ref_host.cpp.
+#
 # Requires clang (ext_vector_type) and x86-64 (SysV fiber switch in inline assembly). With a clang
 # C++ compiler the .hip files build here as C++ (`-x c++`; the property is per directory, so
 # libr4d's HIP build is unaffected). Otherwise a clang++ builds them through custom commands: the
@@ -391,7 +395,8 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
                 ${R4D_DIR}/r4d_qsa_select_bf16.hip ${R4D_DIR}/r4d_lora_bf16.hip ${R4D_DIR}/r4d_glm.hip
                 ${R4D_DIR}/r4d_mhc.hip ${R4D_DIR}/r4d_fp8_f32scale.hip ${R4D_DIR}/r4d_kda.hip
                 ${R4D_DIR}/r4d_moe_mxfp4.hip ${R4D_DIR}/r4d_mla.hip ${R4D_DIR}/r4d_quant_act_fp8.hip
-                ${R4D_DIR}/r4d_spec_sample_f32.hip ${R4D_DIR}/r4d_gemm_fp8a8.hip)
+                ${R4D_DIR}/r4d_spec_sample_f32.hip ${R4D_DIR}/r4d_gemm_fp8a8.hip
+                ${R4D_DIR}/r4d_model_bf16.hip ${R4D_DIR}/r4d_moe.hip)
 # spec: MAINLOBE's sampled drafts (draft_sample, sample_pick_spec) against core/sample/spec_ref.cpp.
 # argemm: MAINLOBE's ar_gemm_hc_write (the int8 narrow tile with the all-reduce + hc write
 # epilogue) on two emulated ranks, against the unfused chain and its f32 model.

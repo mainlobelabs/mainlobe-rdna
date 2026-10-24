@@ -8,7 +8,8 @@
  * hipLaunchKernel on its own queues (docs/PLUGIN.md §5).
  *
  * R4D_DYN_LDS declares a kernel's dynamic LDS, sized by the launch: `extern __shared__` in a
- * build. The emulator has no such storage class and defines its own. */
+ * build (R4D_DYN_LDS_A16 16-byte aligned). The emulator has no such storage class and defines its
+ * own. */
 #ifndef R4D_LAUNCH_H
 #define R4D_LAUNCH_H
 #define R4D_KNAME(...) __VA_ARGS__
@@ -17,5 +18,9 @@
 #endif
 #ifndef R4D_DYN_LDS
 #define R4D_DYN_LDS(type, name) extern __shared__ type name[]
+#endif
+/* The same with the 16-byte alignment a kernel's vector accesses into it rely on. */
+#ifndef R4D_DYN_LDS_A16
+#define R4D_DYN_LDS_A16(type, name) extern __shared__ __align__(16) type name[]
 #endif
 #endif
