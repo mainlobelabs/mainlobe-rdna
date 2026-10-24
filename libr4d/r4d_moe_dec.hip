@@ -27,8 +27,9 @@
 // it was; what changes is what happens when an item ends.
 //
 //   moe_dec_up, a 1-D grid
-//     S   the first nst x nz workgroups: a 64-row tile of the shared expert's gate_up over one of
-//         the K slices gemm_i8a8_nt_m16 splits it into, every token; the partial goes to scratch.
+//     S   the first (gate_up rows / 64) x nz workgroups: a 64-row tile of the shared expert's
+//         gate_up over one of the nz K slices gemm_i8a8_nt_m16 splits it into, every token; the
+//         partial goes to scratch.
 //     R   then one a (run tile, quantiser group, quarter): a quarter is 64 gate or 64 up rows of
 //         the group's 128 each. The bf16 product goes to `egu` as moe_gemm_q stores it.
 //     Each item counts itself done on its group's arrival counter. The fourth quarter of a run
@@ -68,7 +69,7 @@
 //                             the slot table it builds, the same way.
 //
 // tests/r4d_emu/test_moedec.cpp holds every output byte to the separate kernels on the host;
-// r4d_selftest --case moe_dec_up compares them on a card.
+// r4d_selftest --case moe_dec_up_w4nl64 compares them on a card.
 #include "r4d.h"
 #include "r4d_common.h"
 #include "r4d_fp8_wmma.h"

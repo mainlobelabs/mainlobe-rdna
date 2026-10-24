@@ -519,7 +519,7 @@ if(R4D_EMU_BUILT)
   add_test(NAME r4d_emu_qsa_sweep COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_qsa sweep 100)
   set_tests_properties(r4d_emu_qsa_sweep PROPERTIES LABELS "r4d_emu;slow" TIMEOUT 900)
   # MAINLOBE: moe_dec_up and moe_dec_down at every row count of their band (1 to 32) at
-  # Flash-Next's 512 experts and top-10: about a minute.
+  # Flash-Next's 512 experts and top-10: about a minute and a half.
   add_test(NAME r4d_emu_moedec_sweep COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_moedec sweep)
   set_tests_properties(r4d_emu_moedec_sweep PROPERTIES LABELS "r4d_emu;slow" TIMEOUT 900)
 endif()

@@ -2549,24 +2549,22 @@ struct MdChains {
                                    { PI("M", M), PI("n", n), PI("top_k", B.k), PS("dtype", "bf16"),
                                      PS("act", "sigmoid") });
         auto fu = B.routed(false, B.d_aq, B.d_as, M);
-        for (RadTensor x : { T(F.egu, RAD_BF16, { R, 2 * ff }), T(F.effq, RAD_F8E4M3, { R, ff }),
-                             T(F.effs, RAD_F32, { R, ff / 128 }), T(B.d_sa, RAD_I8, { M, n }),
-                             T(B.d_sas, RAD_F32, { M, n / 128 }),
-                             T(B.d_swu, RAD_I8, { 2 * nsh, n }),
-                             T(B.d_swus, RAD_BF16, { 2 * nsh, n / 128 }),
-                             T(F.sq, RAD_I8, { M, nsh }), T(F.ss, RAD_F32, { M, nsh / 128 }) })
-            fu.push_back(x);
+        fu.insert(fu.end(), { T(F.egu, RAD_BF16, { R, 2 * ff }), T(F.effq, RAD_F8E4M3, { R, ff }),
+                              T(F.effs, RAD_F32, { R, ff / 128 }), T(B.d_sa, RAD_I8, { M, n }),
+                              T(B.d_sas, RAD_F32, { M, n / 128 }),
+                              T(B.d_swu, RAD_I8, { 2 * nsh, n }),
+                              T(B.d_swus, RAD_BF16, { 2 * nsh, n / 128 }),
+                              T(F.sq, RAD_I8, { M, nsh }), T(F.ss, RAD_F32, { M, nsh / 128 }) });
         auto fp = B.routed_params(false);
         fp.push_back(PI("N_sh", 2 * nsh));
         fp.push_back(PS("sh_dtype", "i8a8"));
         good = good && fused[0].init(up, fu, fp, iu);
         auto fd = B.routed(true, F.effq, F.effs, R);
-        for (RadTensor x : { T(B.d_ew, RAD_BF16, { M, B.k }), T(F.edn, RAD_BF16, { R, n }),
-                             T(F.y, RAD_BF16, { M, n }), T(F.sq, RAD_I8, { M, nsh }),
-                             T(F.ss, RAD_F32, { M, nsh / 128 }), T(B.d_swd, RAD_I8, { n, nsh }),
-                             T(B.d_swds, RAD_BF16, { n, nsh / 128 }), T(B.d_sg, RAD_BF16, { M, 1 }),
-                             T(F.sout, RAD_BF16, { M, n }) })
-            fd.push_back(x);
+        fd.insert(fd.end(), { T(B.d_ew, RAD_BF16, { M, B.k }), T(F.edn, RAD_BF16, { R, n }),
+                              T(F.y, RAD_BF16, { M, n }), T(F.sq, RAD_I8, { M, nsh }),
+                              T(F.ss, RAD_F32, { M, nsh / 128 }), T(B.d_swd, RAD_I8, { n, nsh }),
+                              T(B.d_swds, RAD_BF16, { n, nsh / 128 }),
+                              T(B.d_sg, RAD_BF16, { M, 1 }), T(F.sout, RAD_BF16, { M, n }) });
         auto dp = B.routed_params(true);
         dp.pop_back();                                 /* parts */
         dp.push_back(PI("K_sh", nsh));
