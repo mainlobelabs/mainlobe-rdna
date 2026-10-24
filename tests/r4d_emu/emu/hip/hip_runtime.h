@@ -1,20 +1,27 @@
 /* tests/r4d_emu: SIMT emulator shim that runs libr4d kernel source on the host. Each GPU thread
  * is a fiber on one OS thread; __syncthreads and cross-lane ops are barriers the scheduler
  * enforces, a barrier some threads never reach is reported as a deadlock, and lanes of a wave
- * that meet at different cross-lane ops as a divergence. Test-only. */
+ * that meet at different cross-lane ops as a divergence. Test-only.
+ *
+ * Blocks run one after another unless a test sets emu_resident (emu/emu.cpp): then that many
+ * blocks run at once, each on its own OS thread, dispatched in grid order as the card dispatches
+ * workgroups. A block's LDS is its thread's: __shared__ is static thread_local, which is the same
+ * single instance as before when one thread runs every block. */
 #pragma once
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <sys/mman.h>
 #include <tuple>
+#include <unistd.h>
 #include <vector>
 
 #define __global__
 #define __device__
 #define __host__
-#define __shared__ static
+#define __shared__ static thread_local
 #define __constant__
 #define __forceinline__ inline
 #define __launch_bounds__(n)
@@ -125,8 +132,11 @@ inline unsigned __byte_perm(unsigned x, unsigned y, unsigned s) {
 #define __builtin_amdgcn_sched_barrier(m) ((void)0)
 /* r4d_ar_seq.h's push check (the 2-rank all-reduce family, PR #209) sleeps and times out on the
  * card's 100 MHz wall clock. The fork's r4d_gemm_fp8a8.hip includes that header for its fused
- * all-reduce, so the emulator sees these; nothing it runs reaches the check. */
-#define __builtin_amdgcn_s_sleep(n) ((void)0)
+ * all-reduce, so the emulator sees these; nothing it runs reaches the check. A spin's sleep is
+ * emu_sleep: nothing when blocks run one at a time (a wait then finds its count already there),
+ * a short OS sleep when blocks run at once, so the thread a waiter is on gives way to the rest. */
+void emu_sleep();
+#define __builtin_amdgcn_s_sleep(n) emu_sleep()
 inline unsigned long long wall_clock64() { return 0ull; }
 /* LDS atomics: fibers switch only at barriers, so a plain read-modify-write is indivisible */
 template <class T>
@@ -179,27 +189,56 @@ emu_v2f emu_cvt_pk_f32_fp8(int w, bool hi);
 #define __builtin_amdgcn_cvt_pk_f32_fp8(w, hi) emu_cvt_pk_f32_fp8((w), (hi))
 extern int emu_last_block;     /* threads a block of the last grid had: which kernel ran */
 extern dim3 emu_last_grid;     /* the last launch's grid, as the launcher sized it */
+extern int emu_resident;       /* > 1: that many blocks run at once, on their own OS threads */
+extern int emu_jitter_us;      /* with emu_resident: up to this many us before each block starts */
 
-/* Blocks run one after another on one OS thread, so a fence orders nothing that is not already in
- * order and an atomic is a plain read-modify-write. Enough for the split-K arrival pattern
- * (r4d_lora_bf16.hip): the last block of a group in launch order is the one that reduces. */
-inline void __threadfence() {}
+/* Global atomics are the host's sequentially consistent ones and a fence is a full fence. With
+ * blocks one after another that is a plain read-modify-write in launch order, enough for the
+ * split-K arrival pattern (r4d_lora_bf16.hip): the last block of a group in launch order is the
+ * one that reduces. With blocks at once (emu_resident) the counters a kernel's workgroups share
+ * work as they do across the card's CUs. */
+inline void __threadfence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 #define __HIP_MEMORY_SCOPE_AGENT 3
 #define __hip_atomic_fetch_add(p, v, order, scope) emu_atomic_fetch_add((p), (v))
-template <typename T> inline T emu_atomic_fetch_add(T* p, T v) { const T o = *p; *p = o + v; return o; }
+template <typename T, typename V> inline T emu_atomic_fetch_add(T* p, V v) {
+    return __atomic_fetch_add(p, (T)v, __ATOMIC_SEQ_CST);
+}
 /* The two-rank collectives' handshake (r4d_ar_seq.h and the kernels behind it): system-scope
- * loads and stores are plain accesses and the fence orders nothing, as above. A test runs the
- * ranks one after another and seeds the flags a waiting rank reads (tests/r4d_emu/test_argemm.cpp),
- * so a spin finds its flag already raised. */
+ * loads and stores are atomic accesses and the fence a full one, as above. A test runs the ranks
+ * one after another and seeds the flags a waiting rank reads (tests/r4d_emu/test_argemm.cpp), so a
+ * spin finds its flag already raised. */
 #define __HIP_MEMORY_SCOPE_SYSTEM 4
-#define __hip_atomic_load(p, order, scope) (*(p))
-#define __hip_atomic_store(p, v, order, scope) ((void)(*(p) = (v)))
-inline void __threadfence_system() {}
-/* The device allocations a unit makes for itself (counter blocks): host memory here. */
-inline hipError_t hipMalloc(void** p, size_t n) { *p = std::calloc(n ? n : 1, 1); return *p ? 0 : 2; }
+#define __hip_atomic_load(p, order, scope) emu_atomic_load((p))
+#define __hip_atomic_store(p, v, order, scope) emu_atomic_store((p), (v))
+template <typename T> inline T emu_atomic_load(const T* p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+template <typename T, typename V> inline void emu_atomic_store(T* p, V v) {
+    __atomic_store_n(p, (T)v, __ATOMIC_SEQ_CST);
+}
+inline void __threadfence_system() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+/* The device allocations a unit makes for itself (counter blocks): host memory ending at an
+ * inaccessible page, so a counter or slot index past the block faults instead of landing in the
+ * next allocation (the card would not fault there either, so this is the stronger check). The
+ * block starts 16-byte aligned, at most 15 bytes short of the page; the mapping is recorded just
+ * before it for hipFree. */
+inline hipError_t hipMalloc(void** p, size_t n) {
+    const size_t pg = (size_t)sysconf(_SC_PAGESIZE), want = ((n ? n : 1) + 15) & ~(size_t)15;
+    const size_t body = (want + 2 * sizeof(size_t) + pg - 1) / pg * pg;
+    char* const m = (char*)mmap(nullptr, body + pg, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == (char*)MAP_FAILED) return 2;
+    if (mprotect(m + body, pg, PROT_NONE) != 0) { munmap(m, body + pg); return 2; }
+    char* const q = m + body - want;
+    ((size_t*)q)[-2] = (size_t)m;
+    ((size_t*)q)[-1] = body + pg;
+    *p = q;
+    return 0;
+}
 inline hipError_t hipMemsetAsync(void* p, int v, size_t n, hipStream_t) { std::memset(p, v, n); return 0; }
 inline hipError_t hipMemset(void* p, int v, size_t n) { std::memset(p, v, n); return 0; }
-inline hipError_t hipFree(void* p) { std::free(p); return 0; }
+inline hipError_t hipFree(void* p) {
+    if (p) munmap((void*)((size_t*)p)[-2], ((size_t*)p)[-1]);
+    return 0;
+}
 
 struct alignas(4)  uchar4 { unsigned char x, y, z, w; };
 inline uchar4 make_uchar4(unsigned char a, unsigned char b, unsigned char c, unsigned char d) {

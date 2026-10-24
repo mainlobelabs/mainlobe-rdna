@@ -4,7 +4,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <atomic>
+#include <chrono>
+#include <link.h>
+#include <pthread.h>
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 
 /* ---- the context switch: callee-saved registers and the stack pointer (x86-64 SysV) */
@@ -59,7 +64,7 @@ struct Sched {
     int slot[64][2][32] = {};
     int tag[64][2][32] = {};   /* which op, and its uniform operand, each lane posted */
     unsigned xparity[1024] = {};
-} S;
+} thread_local S;     /* one per OS thread: each block that runs at once has its own */
 
 void yield() { Fiber& me = S.f[S.cur]; emu_switch(&me.sp, S.main_sp); }
 
@@ -178,11 +183,11 @@ static emu_v8f emu_wmma(T (&ga)[64][2][32][8], T (&gb)[64][2][32][8], V a, V b, 
     }
     return d;
 }
-static short g_wa[64][2][32][8], g_wb[64][2][32][8];
+static thread_local short g_wa[64][2][32][8], g_wb[64][2][32][8];
 emu_v8f emu_wmma_bf16(emu_v8s a, emu_v8s b, emu_v8f c) {
     return emu_wmma(g_wa, g_wb, a, b, c, [](short v) { return rad_bf16_to_f32((uint16_t)v); });
 }
-static _Float16 g_ha[64][2][32][8], g_hb[64][2][32][8];
+static thread_local _Float16 g_ha[64][2][32][8], g_hb[64][2][32][8];
 emu_v8f emu_wmma_f16(emu_v8h a, emu_v8h b, emu_v8f c) {
     return emu_wmma(g_ha, g_hb, a, b, c, [](_Float16 v) { return (float)v; });
 }
@@ -192,7 +197,7 @@ struct Bytes8 {
     uint8_t operator[](int e) const { return v[e]; }
 };
 }
-static uint8_t g_qa[64][2][32][8], g_qb[64][2][32][8];
+static thread_local uint8_t g_qa[64][2][32][8], g_qb[64][2][32][8];
 emu_v8f emu_wmma_fp8(emu_v2i a, emu_v2i b, emu_v8f c) {
     Bytes8 pa, pb;
     std::memcpy(pa.v, &a, 8);
@@ -252,9 +257,9 @@ emu_v8s emu_load_tr_b128(const void*) {
 
 /* Dynamic LDS: a mapping whose last page is inaccessible, the buffer placed against it with its
  * start 16-byte aligned, refilled with a poison pattern for every block. */
-static char* g_lds_map = nullptr;
-static size_t g_lds_map_len = 0;
-static char* g_lds = nullptr;
+static thread_local char* g_lds_map = nullptr;
+static thread_local size_t g_lds_map_len = 0;
+static thread_local char* g_lds = nullptr;
 void* emu_dyn_lds() { return g_lds; }
 static void lds_reserve(size_t bytes) {
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
@@ -277,6 +282,109 @@ int emu_grids = 0;
 int emu_last_block = 0;
 dim3 emu_last_grid;
 const char* emu_last_kernel = "";
+int emu_resident = 0;
+int emu_jitter_us = 0;
+
+/* A spin's sleep (__builtin_amdgcn_s_sleep): with blocks at once, give the OS thread to the blocks
+ * a waiter waits for; one at a time there is nothing to wait for. */
+void emu_sleep() {
+    if (emu_resident > 1) std::this_thread::sleep_for(std::chrono::microseconds(20));
+}
+
+/* One block: every thread a fiber on the calling OS thread, run until all are done. */
+static void run_block(EmuIdx bid, EmuIdx bdim, EmuIdx gdim, int n, void (*body)(void*), void* ctx,
+                      size_t dyn_lds) {
+    lds_reserve(dyn_lds);
+    S.body = body; S.ctx = ctx; S.nthreads = n;
+    S.bdim = bdim;
+    S.gdim = gdim;
+    if ((int)S.f.size() < n) S.f.resize(n);
+    for (int t = 0; t < n; ++t) if (!S.f[t].stack) S.f[t].stack.reset(new char[kStack]);
+    S.bid = bid;
+    std::memset(g_lds, 0xA5, dyn_lds);
+    S.arrive = 0; S.gen = 0;
+    for (int& a : S.or_acc) a = 0;
+    for (int w = 0; w < 64; ++w) { S.warrive[w] = 0; S.wgen[w] = 0; }
+    for (int t = 0; t < n; ++t) {
+        Fiber& f = S.f[t];
+        f.done = false; f.waiting = 0; f.tid = EmuIdx{(unsigned)t, 0, 0};
+        S.xparity[t] = 0;
+        /* a fresh stack: six callee-saved slots, then the entry as the return address */
+        void** top = (void**)(f.stack.get() + kStack - 64);
+        *--top = (void*)&emu_entry;
+        for (int r = 0; r < 6; ++r) *--top = nullptr;
+        f.sp = top;
+    }
+    int live = n;
+    while (live > 0) {
+        const int live_before = live;
+        const unsigned g0 = S.gen; unsigned wg0[64]; for (int w = 0; w < 64; ++w) wg0[w] = S.wgen[w];
+        int arr0 = S.arrive; int warr0[64]; for (int w = 0; w < 64; ++w) warr0[w] = S.warrive[w];
+        live = 0;
+        for (int t = 0; t < n; ++t) {
+            if (S.f[t].done) continue;
+            S.cur = t;
+            emu_switch(&S.main_sp, S.f[t].sp);
+            S.cur = -1;
+            if (!S.f[t].done) ++live;
+        }
+        bool progressed = S.gen != g0 || S.arrive != arr0 || live != live_before;
+        for (int w = 0; w < 64; ++w) progressed |= (S.wgen[w] != wg0[w]) || (S.warrive[w] != warr0[w]);
+        if (live > 0 && !progressed) {
+            int done = 0, wb = 0, bb = 0;
+            for (int t = 0; t < n; ++t) { const Fiber& f = S.f[t]; done += f.done; wb += f.waiting == 2; bb += f.waiting == 1; }
+            std::fprintf(stderr, "emu: DEADLOCK in block (%u,%u,%u): %d threads done, %d at a block "
+                         "barrier, %d at a wave barrier -- a barrier not reached uniformly\n",
+                         bid.x, bid.y, bid.z, done, bb, wb);
+            std::abort();
+        }
+    }
+}
+
+/* Bytes of static TLS every thread carries: __shared__ is thread_local, so a thread running blocks
+ * needs a stack that holds every kernel's LDS besides its own frames. */
+static size_t tls_bytes() {
+    size_t n = 0;
+    dl_iterate_phdr([](dl_phdr_info* i, size_t, void* p) {
+        for (int k = 0; k < i->dlpi_phnum; ++k)
+            if (i->dlpi_phdr[k].p_type == PT_TLS) *(size_t*)p += i->dlpi_phdr[k].p_memsz;
+        return 0;
+    }, &n);
+    return n;
+}
+
+namespace {
+struct Pool {
+    EmuIdx bdim, gdim;
+    int n;
+    void (*body)(void*);
+    void* ctx;
+    size_t dyn_lds;
+    long nblk;
+    std::atomic<long> next{0};
+};
+void* pool_worker(void* arg) {
+    Pool& P = *(Pool*)arg;
+    unsigned rng = 0x9E3779B9u;
+    for (;;) {
+        const long b = P.next.fetch_add(1);
+        if (b >= P.nblk) break;
+        if (emu_jitter_us > 0) {
+            rng ^= (unsigned)b * 0x85EBCA6Bu; rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            std::this_thread::sleep_for(std::chrono::microseconds(rng % (unsigned)emu_jitter_us));
+        }
+        const EmuIdx bid{(unsigned)(b % P.gdim.x), (unsigned)((b / P.gdim.x) % P.gdim.y),
+                         (unsigned)(b / ((long)P.gdim.x * P.gdim.y))};
+        run_block(bid, P.bdim, P.gdim, P.n, P.body, P.ctx, P.dyn_lds);
+    }
+    return nullptr;
+}
+}  // namespace
+
+/* Blocks one after another in grid order (bx fastest), or with emu_resident > 1 that many at once:
+ * each OS thread takes the next block in grid order when its last one ends, as the card hands a
+ * freed slot the next workgroup. emu_jitter_us > 0 delays each block's start by up to that many
+ * microseconds, so blocks reach their first instruction out of grid order. */
 void emu_run_grid(dim3 grid, dim3 block, void (*body)(void*), void* ctx, size_t dyn_lds) {
     ++emu_grids;
     emu_last_grid = grid;
@@ -287,53 +395,28 @@ void emu_run_grid(dim3 grid, dim3 block, void (*body)(void*), void* ctx, size_t 
         std::fprintf(stderr, "emu: %zu bytes of dynamic LDS, past the 64 KiB a workgroup has\n", dyn_lds);
         std::abort();
     }
-    lds_reserve(dyn_lds);
-    S.body = body; S.ctx = ctx; S.nthreads = n;
-    S.bdim = EmuIdx{block.x, block.y, block.z};
-    S.gdim = EmuIdx{grid.x, grid.y, grid.z};
-    S.f.resize(n);
-    for (auto& f : S.f) if (!f.stack) f.stack.reset(new char[kStack]);
-    for (unsigned bz = 0; bz < grid.z; ++bz)
-    for (unsigned by = 0; by < grid.y; ++by)
-    for (unsigned bx = 0; bx < grid.x; ++bx) {
-        S.bid = EmuIdx{bx, by, bz};
-        std::memset(g_lds, 0xA5, dyn_lds);
-        S.arrive = 0; S.gen = 0;
-        for (int& a : S.or_acc) a = 0;
-        for (int w = 0; w < 64; ++w) { S.warrive[w] = 0; S.wgen[w] = 0; }
-        for (int t = 0; t < n; ++t) {
-            Fiber& f = S.f[t];
-            f.done = false; f.waiting = 0; f.tid = EmuIdx{(unsigned)t, 0, 0};
-            S.xparity[t] = 0;
-            /* a fresh stack: six callee-saved slots, then the entry as the return address */
-            void** top = (void**)(f.stack.get() + kStack - 64);
-            *--top = (void*)&emu_entry;
-            for (int r = 0; r < 6; ++r) *--top = nullptr;
-            f.sp = top;
-        }
-        int live = n;
-        while (live > 0) {
-            const int live_before = live;
-            const unsigned g0 = S.gen; unsigned wg0[64]; for (int w = 0; w < 64; ++w) wg0[w] = S.wgen[w];
-            int arr0 = S.arrive; int warr0[64]; for (int w = 0; w < 64; ++w) warr0[w] = S.warrive[w];
-            live = 0;
-            for (int t = 0; t < n; ++t) {
-                if (S.f[t].done) continue;
-                S.cur = t;
-                emu_switch(&S.main_sp, S.f[t].sp);
-                S.cur = -1;
-                if (!S.f[t].done) ++live;
-            }
-            bool progressed = S.gen != g0 || S.arrive != arr0 || live != live_before;
-            for (int w = 0; w < 64; ++w) progressed |= (S.wgen[w] != wg0[w]) || (S.warrive[w] != warr0[w]);
-            if (live > 0 && !progressed) {
-                int done = 0, wb = 0, bb = 0;
-                for (auto& f : S.f) { done += f.done; wb += f.waiting == 2; bb += f.waiting == 1; }
-                std::fprintf(stderr, "emu: DEADLOCK in block (%u,%u,%u): %d threads done, %d at a block "
-                             "barrier, %d at a wave barrier -- a barrier not reached uniformly\n",
-                             bx, by, bz, done, bb, wb);
-                std::abort();
-            }
-        }
+    const EmuIdx bdim{block.x, block.y, block.z}, gdim{grid.x, grid.y, grid.z};
+    const long nblk = (long)grid.x * grid.y * grid.z;
+    if (emu_resident <= 1 || nblk <= 1) {
+        for (unsigned bz = 0; bz < grid.z; ++bz)
+        for (unsigned by = 0; by < grid.y; ++by)
+        for (unsigned bx = 0; bx < grid.x; ++bx)
+            run_block(EmuIdx{bx, by, bz}, bdim, gdim, n, body, ctx, dyn_lds);
+        return;
     }
+    Pool P;
+    P.bdim = bdim; P.gdim = gdim; P.n = n; P.body = body; P.ctx = ctx; P.dyn_lds = dyn_lds;
+    P.nblk = nblk;
+    const int nt = (int)(nblk < emu_resident ? nblk : emu_resident);
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, tls_bytes() + ((size_t)16 << 20));
+    std::vector<pthread_t> th((size_t)nt);
+    for (int i = 0; i < nt; ++i)
+        if (pthread_create(&th[(size_t)i], &at, pool_worker, &P) != 0) {
+            std::fprintf(stderr, "emu: no thread for a resident block slot\n");
+            std::abort();
+        }
+    for (pthread_t& t : th) pthread_join(t, nullptr);
+    pthread_attr_destroy(&at);
 }
