@@ -1920,9 +1920,12 @@ static int ref_check_dtypes(const char* op, const RadArgs* a) {
  * and every other op refuses. The grid's own path reads them (ref_gemm.cpp: gemm_zp), so they pass
  * the check there and only there. */
 static int ref_check_gemm_q(const char* op, const RadArgs* a) {
-    const ref::ZpGrid* zg =
-        a ? ref::zp_grid(rad_param_gets(a->p, a->n_p, "dtype", nullptr)) : nullptr;
-    if (!zg || a->n_t < 3 || !a->t[2].data || a->t[2].dtype != zg->codes)
+    const char* dt = a ? rad_param_gets(a->p, a->n_p, "dtype", nullptr) : nullptr;
+    const ref::ZpGrid* zg = ref::zp_grid(dt);
+    /* MAINLOBE i6a8: i6 codes as `b`, which the gemm widens to int8 itself (ref_gemm.cpp). */
+    const bool i6 = dt && std::strcmp(dt, "i6a8") == 0 && a->n_t >= 3 && a->t[2].data &&
+                    a->t[2].dtype == RAD_I6;
+    if (!i6 && (!zg || a->n_t < 3 || !a->t[2].data || a->t[2].dtype != zg->codes))
         return ref_check_dtypes(op, a);
     RadArgs b = *a;
     RadTensor t[16];
@@ -2117,8 +2120,8 @@ SIMPLE("ref_gemm_nt", "gemm_nt", "gemm", "C = A B^T, f32 accumulate", DT_FLOAT, 
 SIMPLE("ref_gemm_nt_bias", "gemm_nt_bias", "gemm", "C = A B^T + bias", DT_FLOAT,
        ref_gemm_nt_bias),
 ROWL("ref_gemm_nt_q", "gemm_nt_q", "gemm", "C = A B^T with group-scaled quantised operands",
-     "i8 / fp8 / float A; w4, w2, mxfp4, i8 or float B; u2 / u4 / u5 codes with an f16 scale "
-     "and integer zero per group, joined; f32 accumulate",
+     "i8 / fp8 / float A; w4, w2, mxfp4, i8, i6 (i6a8) or float B; u2 / u4 / u5 codes with an f16 "
+     "scale and integer zero per group, joined; f32 accumulate",
      ref_check_gemm_q, ref_gemm_nt_q, ref::ref_layout_gemm_q),
 SIMPLE("ref_gemm_nt_q_bias", "gemm_nt_q_bias", "gemm", "quantised C = A B^T + bias",
        "i8 / fp8 / float A; w4, w2, mxfp4, i8 or float B; f32 accumulate", ref_gemm_nt_q_bias),

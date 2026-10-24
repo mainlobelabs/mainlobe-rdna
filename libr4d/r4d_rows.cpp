@@ -4372,6 +4372,16 @@ static const RadConstraint cGemmNtI8A8Tiled[] = {
     C_DIV("K", R4D_FP8_BLOCK), C_DIV("N", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK),
     C_IN("dtype", "i8a8 i8a8h"),
 };
+/* MAINLOBE i6a8: the same two bands over a 6-bit weight (r4d_i6_frag.h), against the int8
+ * activation; the weight's tile is whole (16 row, 128 k) tiles, which K DIV 128 and N DIV 16 give. */
+static const RadConstraint cGemmNtI6A8M16[] = {
+    C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R4D_FP8_BLOCK),
+    C_IN("dtype", "i6a8"),
+};
+static const RadConstraint cGemmNtI6A8Tiled[] = {
+    C_DIV("K", R4D_FP8_BLOCK), C_DIV("N", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK),
+    C_IN("dtype", "i6a8"),
+};
 /* libr4d's `K DIV 4`, renamed to docs/OPS.md's `n` as in every quantiser row here. */
 static const RadConstraint cQuantActFp8[] = {
     C_DIV("n", 4), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
@@ -7078,6 +7088,34 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   nullptr, nullptr, r4d_rad_gemm_i8a8_tiled, nullptr,
   r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block,
   nullptr, r4d_rad_unrelayout_i8_block },
+
+/* MAINLOBE: the int8 trunk's GEMMs over a 6-bit weight (W6A8). */
+{ "gemm_i6a8_nt_m16", "gemm_nt_q", "gemm",
+  "MAINLOBE: gemm_i8a8_nt_m16 over a 6-bit weight: the same narrow tile, staging, split-K and fold; "
+  "a lane loads its 48 bytes of a (16 row, 128 K) tile as three 16-byte loads, one from each "
+  "512-byte plane, and builds the int8 fragments in registers, each byte four times its code",
+  "the int8 row's: M <= 64; K a multiple of 128; N a multiple of 16",
+  "i8 A with an f32 scale per (row, 128 K), i6 W with a bf16 scale per ROW per 128 K, bf16 C; the "
+  "WMMA sums 4 x code x a in int32 and the fold takes a quarter of the weight scale (exact), so the "
+  "bytes are gemm_i8a8_nt_m16's over the codes widened to int8",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_M16,
+  ROW(cGemmNtI6A8M16), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_i6a8_m16, r4d_rad_gemm_i6a8_m16_scratch,
+  r4d_rad_layout_i6_block, r4d_rad_relayout_i6_block,
+  nullptr, r4d_rad_unrelayout_i6_block },
+
+{ "gemm_i6a8_tiled", "gemm_nt_q", "gemm",
+  "MAINLOBE: gemm_i8a8_tiled over a 6-bit weight: the same 128x128 prefill tile, each 128-K "
+  "block's weight tile loaded once, in the block before, and unpacked to int8 fragments as the k "
+  "steps reach them",
+  "the int8 row's: any M; K and N multiples of 128",
+  "i8 A with an f32 scale per (row, 128 K), i6 W with a bf16 scale per ROW per 128 K, bf16 C; "
+  "byte-identical to gemm_i8a8_tiled over the codes widened to int8",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_TILED,
+  ROW(cGemmNtI6A8Tiled), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_i6a8_tiled, nullptr,
+  r4d_rad_layout_i6_block, r4d_rad_relayout_i6_block,
+  nullptr, r4d_rad_unrelayout_i6_block },
 
 /* Band read off the entry point's own rejection tests, not a kernel-side row. */
 { "gemm_w8a8_nt_m64", "gemm_nt_q", "gemm",

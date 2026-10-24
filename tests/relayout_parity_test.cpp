@@ -169,6 +169,8 @@ const Hooks nMoeW4     { r4d_rad_layout_moe_w4, r4d_rad_relayout_moe_w4,
                        r4d_rad_unrelayout_moe_w4 };
 const Hooks nMoeW4Mod4 { r4d_rad_layout_moe_w4_mod4, r4d_rad_relayout_moe_w4_mod4,
                        r4d_rad_unrelayout_moe_w4_mod4 };
+const Hooks nI6        { r4d_rad_layout_i6_block, r4d_rad_relayout_i6_block,
+                       r4d_rad_unrelayout_i6_block };
 
 /* gemm_nt_q's operands and the other ops' weight slots, as the kernels number them */
 enum { B = 2, BSCALE = 3, BREF = 6, LM_W = 1, HC_DOWN = 2, HC_UP = 3, MTP_FCH = 4, MTP_FCE = 5 };
@@ -320,6 +322,22 @@ TEST(dense_int8_for_the_f16_and_the_int8_kernel) {
     golden("w8a8", stored("w8a8", nW8a8, kp, "rtn", g, "blk.0.ffn_up.weight", N, K, w,
                           { { B, { "codes" } }, { BSCALE, { "scale" } } }),
            0x7c2b502335fe84bbull);
+}
+
+/* MAINLOBE W6A8: libquant's six-bit grid (two's-complement codes as a bit stream along the row, a
+ * bf16 scale per row per 128 of K, the scale searched) in libr4d's i6 tile order (r4d_i6_frag.h)
+ * and the int8 twin's tile-major scales, and back. Pinned so a recipe reconverts the trunk without
+ * moving a served bit. */
+TEST(six_bit_trunk_codes_in_the_i6_tile_order) {
+    NEED_LIBQUANT();
+    const int64_t N = 48, K = 384;
+    const std::vector<float> w = weight(N, K, 31, 1, 128);
+    Opts kp, g;
+    kp.i("N", N).i("K", K).i("group", 128).s("dtype", "i6a8");
+    g.s("codes", "i6").i("group", 128).s("scale", "bf16").s("clamp", "sym").s("rule", "search");
+    golden("i6a8", stored("i6a8", nI6, kp, "rtn", g, "blk.0.ssm_inz.weight", N, K, w,
+                          { { B, { "codes" } }, { BSCALE, { "scale" } } }),
+           0x82aa123902a7495full);
 }
 
 TEST(two_bit_asymmetric) {
@@ -686,6 +704,89 @@ TEST(moe_int4_gptq_against_a_calibration_hessian) {
         CHECK(qg.planes[1] == qr.planes[1]);           /* and not the scales: static groups */
         golden(rot ? "gptq w4a8h" : "gptq w4a8", hg,
                rot ? 0x761cbdd0aff4adedull : 0x4a4db9378ca02303ull);
+    }
+}
+
+/* MAINLOBE W6A8: GPTQ on the six-bit grid against a trunk projection's Gram, the path a recorded
+ * trunk calibration takes (mainlobe/INT6.md). An input projection reads its layer's whole Gram
+ * (`gram.r<rank>.blk.L.ssm_inz.bin`); an out projection, column-split under tensor parallelism,
+ * reads its ranks' `.part` Grams placed on the diagonal. In both the Hessian moves codes off
+ * rounding, the scales stay rounding's (static groups), the Hessian-weighted error falls, and the
+ * stored bytes are pinned through libr4d's i6 hook. */
+TEST(six_bit_trunk_gptq_against_whole_and_part_grams) {
+    NEED_LIBQUANT();
+    const int64_t N = 48, K = 256, T = 1024;
+    const std::vector<float> w = weight(N, K, 41, 1, 128);
+    const std::vector<float> z = draw(T * K, 42);
+    const std::vector<float> mix = draw(K * K, 43);
+    std::vector<float> x((size_t)(T * K), 0.0f);
+    for (int64_t t = 0; t < T; ++t)
+        for (int64_t i = 0; i < K; ++i) {
+            double s = z[(size_t)(t * K + i)] * 4.0;
+            for (int64_t j = 0; j < 8; ++j)
+                s += mix[(size_t)(i * K + j)] * z[(size_t)(t * K + (i / 128) * 128 + j)] * 40.0;
+            x[(size_t)(t * K + i)] = (float)s;
+        }
+    /* The whole Gram, and each half's own (what a rank of a column split sees). */
+    std::vector<float> h((size_t)(K * K), 0.0f);
+    for (int64_t t = 0; t < T; ++t)
+        for (int64_t i = 0; i < K; ++i)
+            for (int64_t j = 0; j < K; ++j)
+                h[(size_t)(i * K + j)] += x[(size_t)(t * K + i)] * x[(size_t)(t * K + j)];
+    const int64_t Kh = K / 2;
+    std::vector<float> hp[2];
+    for (int r = 0; r < 2; ++r) {
+        hp[r].assign((size_t)(Kh * Kh), 0.0f);
+        for (int64_t i = 0; i < Kh; ++i)
+            for (int64_t j = 0; j < Kh; ++j)
+                hp[r][(size_t)(i * Kh + j)] = h[(size_t)((r * Kh + i) * K + r * Kh + j)];
+    }
+    const TempDir td("rad_relayout_parity_i6");
+    REQUIRE(!td.path.empty());
+    const std::string dir = td.path;
+    REQUIRE(write_gram(dir + "/gram.r0.blk.3.ssm_inz.bin", K, T, h, 0));
+    REQUIRE(write_gram(dir + "/gram.r0.blk.3.ssm_out.part.bin", Kh, T, hp[0], 0));
+    REQUIRE(write_gram(dir + "/gram.r1.blk.3.ssm_out.part.bin", Kh, T, hp[1], 0));
+    /* e H e^T over rows, with H the whole Gram or its diagonal blocks. */
+    auto objective = [&](const Quantised& q, bool blocks) {
+        const RadEncoding& e = q.enc;
+        const int64_t rowb = rad_enc_row_bytes(e.plane[0].dtype, K);
+        double sum = 0.0;
+        std::vector<double> d((size_t)K);
+        for (int64_t n = 0; n < N; ++n) {
+            for (int64_t k = 0; k < K; ++k) {
+                const float c = rad_load_f32(q.planes[0].data() + n * rowb, RAD_I6, k);
+                const float s = rad_load_f32(q.planes[1].data(), RAD_BF16, n * (K / 128) + k / 128);
+                d[(size_t)k] = (double)c * s - w[(size_t)(n * K + k)];
+            }
+            for (int64_t i = 0; i < K; ++i)
+                for (int64_t j = 0; j < K; ++j)
+                    if (!blocks || i / Kh == j / Kh)
+                        sum += d[(size_t)i] * h[(size_t)(i * K + j)] * d[(size_t)j];
+        }
+        return sum;
+    };
+    struct Case { const char* name; bool blocks; uint64_t want; };
+    const Case cases[] = { { "blk.3.ssm_inz.weight", false, 0x3f2fb7378a7ed9e4ull },
+                           { "blk.3.ssm_out.weight", true, 0x095b365c2905d2bfull } };
+    for (const Case& c : cases) {
+        Opts kp, g, r;
+        kp.i("N", N).i("K", K).i("group", 128).s("dtype", "i6a8");
+        g.s("codes", "i6").i("group", 128).s("scale", "bf16").s("clamp", "sym").s("rule", "search")
+         .s("calib", dir.c_str());
+        r.s("codes", "i6").i("group", 128).s("scale", "bf16").s("clamp", "sym").s("rule", "search");
+        Quantised qg, qr;
+        const uint64_t hg = stored(c.name, nI6, kp, "gptq", g, c.name, N, K, w,
+                                   { { B, { "codes" } }, { BSCALE, { "scale" } } }, &qg);
+        qr = quantise(quantizer("rtn"), r, c.name, N, K, w);
+        REQUIRE_EQ(qr.status, RAD_OK);
+        CHECK(qg.planes[0] != qr.planes[0]);           /* the Hessian moved codes */
+        CHECK(qg.planes[1] == qr.planes[1]);           /* and not the scales */
+        const double eg = objective(qg, c.blocks), er = objective(qr, c.blocks);
+        std::fprintf(stderr, "    %s: e H e' gptq %.4g, rtn %.4g (%.1f%%)\n", c.name, eg, er,
+                     100.0 * (eg - er) / er);
+        CHECK(eg < 0.9 * er);
+        golden(c.name, hg, c.want);
     }
 }
 

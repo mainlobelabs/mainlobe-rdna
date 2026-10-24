@@ -2572,6 +2572,61 @@ TEST(op_gemm_nt_q_reads_quant_act_i8s_step_order) {
     CHECK_EQ(bad, 0LL);
 }
 
+/* MAINLOBE i6a8: six-bit two's-complement codes as a container stores them (a bit stream along
+ * each row, rad_encoding.h) are read as i8a8 reads the same codes held as int8, so the two
+ * products are equal bit for bit; the codes cover -32 and 31. The six-bit plane is refused at any
+ * other dtype, which would read it as something else. */
+TEST(op_gemm_nt_q_i6a8_is_i8a8_over_the_same_codes) {
+    const int64_t M = 3, N = 5, K = 256, G = K / 128;
+    uint32_t rng = 23;
+    auto nxt = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 9; };
+    std::vector<int64_t> av((size_t)(M * K)), wv((size_t)(N * K));
+    for (auto& v : av) v = (int64_t)(nxt() % 255) - 127;
+    for (auto& v : wv) v = (int64_t)(nxt() % 64) - 32;
+    wv[0] = -32; wv[1] = 31; wv[(size_t)(N * K - 1)] = -32;
+    std::vector<float> asv((size_t)(M * G)), wsv((size_t)(N * G));
+    for (auto& v : asv) v = 0.001f * (float)(1 + nxt() % 97);
+    for (auto& v : wsv) v = 0.0078125f * (float)(1 + nxt() % 13);     /* exact in bf16 */
+    T a_(RAD_I8, {M, K}); a_.n(av);
+    T as(RAD_F32, {M, G}); as.f(asv);
+    T ws(RAD_BF16, {N, G}); ws.f(wsv);
+    T w8(RAD_I8, {N, K}); w8.n(wv);
+    T w6(RAD_I6, {N, K});
+    const int64_t rowb = rad_enc_row_bytes(RAD_I6, K);
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t k = 0; k < K; ++k)
+            rad_store_bits(w6.mem.data() + n * rowb, 6, k, (uint32_t)wv[(size_t)(n * K + k)] & 63u);
+    T y8(RAD_F32, {M, N}), y6(RAD_F32, {M, N});
+    A a8; a8.t(a_).t(as).t(w8).t(ws).t(y8)
+            .i("M", M).i("N", N).i("K", K).i("group", 128).s("dtype", "i8a8");
+    A a6; a6.t(a_).t(as).t(w6).t(ws).t(y6)
+            .i("M", M).i("N", N).i("K", K).i("group", 128).s("dtype", "i6a8");
+    CHECK_OK(run("gemm_nt_q", a8));
+    CHECK_OK(run("gemm_nt_q", a6));
+    int64_t bad = 0;
+    for (int64_t i = 0; i < M * N; ++i) {
+        float p = y6.at(i), q = y8.at(i);
+        uint32_t pb, qb;
+        std::memcpy(&pb, &p, 4);
+        std::memcpy(&qb, &q, 4);
+        bad += pb != qb;
+    }
+    CHECK_EQ(bad, 0LL);
+    /* Element (0, 0) by hand, from the codes: the sign of -32 and 31 survives the bit stream. */
+    double want = 0.0;
+    for (int64_t g = 0; g < G; ++g) {
+        int64_t sub = 0;
+        for (int64_t k = g * 128; k < g * 128 + 128; ++k) sub += av[(size_t)k] * wv[(size_t)k];
+        want += (double)sub * asv[(size_t)g] * wsv[(size_t)g];
+    }
+    CHECK(std::fabs(y6.at(0) - want) <= 1e-5 * std::fabs(want) + 1e-6);
+
+    T y(RAD_F32, {M, N});
+    A bad_dt; bad_dt.t(a_).t(as).t(w6).t(ws).t(y)
+                .i("M", M).i("N", N).i("K", K).i("group", 128).s("dtype", "i8a8");
+    CHECK_EQ(run("gemm_nt_q", bad_dt), RAD_E_DTYPE);
+}
+
 /* A weight whose row parts meet their own copy of the activation: parts = 2 rows [0, 16) and
  * [16, 32) over K = 128, the copies side by side in one row of `a`. The parted product must equal
  * each part's rows against its own copy, computed here as two plain calls. */

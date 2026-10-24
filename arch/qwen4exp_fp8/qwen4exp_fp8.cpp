@@ -102,6 +102,60 @@ namespace qwen4exp_fp8 {
 
 using namespace rad::arch;
 
+/* ============================== MAINLOBE: the trunk's GPTQ calibration tap ==============================
+ *
+ * GPTQ for the six-bit trunk (mainlobe/INT6.md) needs each trunk projection's input Gram, which the
+ * MoE block's tap does not record: the mixer projections read the connection's mixer read, not the
+ * feed-forward's, and the out projections read the delta net's or the attention's output. With
+ * RADIANCE_CALIB_DIR set, RADIANCE_ML_CALIB_TRUNK=1 adds, for the layers RADIANCE_ML_CALIB_LAYERS
+ * names ("lo:hi", default every layer), an f32 [K, K] PERSIST Gram of
+ *
+ *   the mixer read (`x`)          K = n_embd: the input of ssm_inz in a delta-net layer, of attn_qg,
+ *                                 attn_k and attn_v in a QSA layer. Whole and identical on every
+ *                                 rank, so rank 0 writes it, once per weight that reads it.
+ *   the out projection's input    K = this rank's columns of ssm_out (`gdn_o`) or attn_output
+ *                                 (`attn_out`). Column-split, so at two ranks each writes
+ *                                 `<stem>.part` and libquant places the parts on the diagonal
+ *                                 (libquant/lq_hess.h, calib_sum).
+ *
+ * Each is the bf16 plane the projection's quantiser reads (the model's own domain, 0), summed by
+ * gram_accum over every trunk step's rows; at RADIANCE_CALIB_TOKENS rows the files
+ * gram.r<rank>.blk.L.<weight>[.part].bin are written and the tap stops. The tap reads what the
+ * projections read and writes nothing they touch, so it does not change the output; steps run
+ * serially while it is on. RADIANCE_ML_CALIB_MOE=0 turns the MoE block's own tap off (it is on
+ * whenever RADIANCE_CALIB_DIR is set), so a trunk-only recording keeps the served expert split and
+ * none of the per-expert staging. The accumulators are about 64 MiB a layer on rank 0. */
+inline bool ml_calib_trunk() {
+    const char* s = std::getenv("RADIANCE_ML_CALIB_TRUNK");
+    return s && *s && std::strcmp(s, "0") != 0;
+}
+inline bool ml_calib_moe() {
+    const char* s = std::getenv("RADIANCE_ML_CALIB_MOE");
+    return !(s && std::strcmp(s, "0") == 0);
+}
+
+struct TrunkTap {
+    rad_buf h  = 0;
+    rad_op  op = 0;
+    int64_t K  = 0;
+
+    int declare(RadBuilder* b, Names& nm, const Geom& g, const char* name, rad_buf a, int64_t k) {
+        K = k;
+        h = decl_b(b, nm.f("%s.gram", name), RAD_F32, { k, k }, RAD_BUF_PERSIST);
+        if (!h) return RAD_E_INVAL;
+        op = rw(b, RAD_OP(b, "gram_accum",
+                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", k),
+                               RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", "bf16")),
+                    RAD_NOWEIGHTS),
+                { a, h }, { h });
+        return op ? RAD_OK : RAD_E_INVAL;
+    }
+    /* gram_accum takes a, a_scale?, h: no scale for a bf16 input. `a` is read as [T, K]. */
+    void step(RadCtx* c, rad_buf a, int64_t T) const {
+        if (op) RAD_ISSUE_N(c, op, T, brow_slice(a, 0, T, K), RAD_NONE, brows(h, K));
+    }
+};
+
 struct Layer {
     int          full = 0;
     HyperConn    hc_mix;     /* in front of the attention or the delta net */
@@ -113,6 +167,7 @@ struct Layer {
     /* MAINLOBE RADIANCE_PREFETCH (declare_prefetch): the reads beside hc_mix's and hc_ffn's
      * reducing writes; no read unless the deployment asks. */
     PrefetchRead pf_mix{}, pf_ffn{};
+    TrunkTap     tap_in, tap_out;   /* MAINLOBE: the trunk's calibration tap, when on */
 };
 
 struct Model {
@@ -213,6 +268,11 @@ struct Model {
     VisionTower vit{};
     MediaRows   mrows{};
 
+    /* MAINLOBE: the trunk's calibration tap (TrunkTap): on while `tcalib_live`, over layers
+     * [tcalib_lo, tcalib_hi); the rows summed so far, and whether the accumulators were zeroed. */
+    bool      tcalib_live = false, tcalib_zeroed = false;
+    int64_t   tcalib_lo = 0, tcalib_hi = 0;
+    long long tcalib_rows = 0;
 };
 
 static Model g_model[MAX_RANKS];
@@ -587,8 +647,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         mc.norm_topk   = 1;
         /* GPTQ calibration run, enabled by the same setting that names the output directory (a
          * calibration with nowhere to write would be a 1.34 GB allocation and two launches per
-         * layer for nothing). A separate run from serving; see MoeFP8::Config::calib. */
-        mc.calib       = calib_dir() != nullptr ? 1 : 0;
+         * layer for nothing). A separate run from serving; see MoeFP8::Config::calib. MAINLOBE:
+         * RADIANCE_ML_CALIB_MOE=0 leaves it off for a trunk-only recording (TrunkTap). */
+        mc.calib       = calib_dir() != nullptr && ml_calib_moe() ? 1 : 0;
         /* Tokens per pass. 2048 is the linear-state checkpoint interval the scheduler clamps the
          * prefill chunk to, so the shipped configuration is one pass. It also sizes four buffers at
          * `rows * top_k`, so a smaller max_tok lowers it. */
@@ -1352,8 +1413,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "steps of up to %lld rows%s\n",
                 ctx->fused_hc_ar == 2 ? "f32" : "bf16", n_fused, (long long)g.n_layer,
                 (long long)fuse_rows,
-                n_fused ? "" : " (none: two ranks, an int8 trunk and a library serving "
-                               "ar_gemm_hc_write are needed)");
+                n_fused ? "" : " (none: two ranks, int8 out projections -- not six-bit -- and a "
+                               "library serving ar_gemm_hc_write are needed)");
 
     /* Each routed layer predicts the next one's experts at its router input (MoeFP8::xp_next). */
     for (size_t l = 0; l + 1 < m.layers.size(); ++l) m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
@@ -1581,11 +1642,95 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * buffer, so where they sit in the declaration moves no buffer's planned life. */
     declare_prefetch(b, m, ctx);
 
+    /* MAINLOBE: the trunk's calibration tap (TrunkTap), after every text op so its PERSIST
+     * accumulators come last in the plan; a sizing declare declares the same buffers. Its directory
+     * is read here without calib_dir()'s cache, so the decision follows the environment of this
+     * declare; the files are written through calib_dir(), which a recording sets before the
+     * process starts. */
+    m.tcalib_live = false;
+    if (ml_calib_trunk()) {
+        const char* dir = std::getenv("RADIANCE_CALIB_DIR");
+        if (!dir || !*dir) {
+            fprintf(stderr, "radiance: qwen4exp: RADIANCE_ML_CALIB_TRUNK is set and "
+                            "RADIANCE_CALIB_DIR is not: there is nowhere to write the trunk's "
+                            "Hessians\n");
+            return RAD_E_INVAL;
+        }
+        if (m.gcfg.uneven()) {
+            fprintf(stderr, "radiance: qwen4exp: the trunk's calibration tap writes an out "
+                            "projection's Gram as even rank parts; this split is uneven\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        m.tcalib_lo = 0;
+        m.tcalib_hi = g.n_layer;
+        if (const char* s = std::getenv("RADIANCE_ML_CALIB_LAYERS")) {
+            long long lo = 0, hi = 0;
+            int used = 0;
+            if (std::sscanf(s, "%lld:%lld%n", &lo, &hi, &used) != 2 || s[used] != '\0' || lo < 0 ||
+                hi > g.n_layer || lo >= hi) {
+                fprintf(stderr, "radiance: qwen4exp: RADIANCE_ML_CALIB_LAYERS '%s' is not lo:hi "
+                                "within 0:%lld\n", s, (long long)g.n_layer);
+                return RAD_E_INVAL;
+            }
+            m.tcalib_lo = lo;
+            m.tcalib_hi = hi;
+        }
+        for (int64_t l = m.tcalib_lo; l < m.tcalib_hi; ++l) {
+            Layer& lay = m.layers[(size_t)l];
+            if (g.rank == 0)
+                RAD_ARCH_TRY(lay.tap_in.declare(b, nm, g, nm.f("blk.%lld.tap_in", (long long)l),
+                                                m.a_x.x, g.n_embd));
+            const LinearFP8& out = lay.full ? lay.attn.o : lay.gdn.out;
+            RAD_ARCH_TRY(lay.tap_out.declare(b, nm, g, nm.f("blk.%lld.tap_out", (long long)l),
+                                             lay.full ? m.a_attn.x : m.a_go.x, out.K));
+        }
+        m.tcalib_live = true;
+        m.tcalib_zeroed = false;
+        m.tcalib_rows = 0;
+        if (!ctx->shape_probe)
+            rad_note(b, "trunk calibration tap: layers %lld:%lld, %sthe out projections' input, "
+                        "%lld rows, to %s", (long long)m.tcalib_lo, (long long)m.tcalib_hi,
+                     g.rank == 0 ? "the mixer read and " : "", (long long)calib_target(), dir);
+    }
+
     /* The vision tower, last: an encoder pass issues nothing else, so its activations share the
      * arena with every buffer above. Its weight groups start past every text layer and the MTP
      * head. */
     if (m.media) RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
     return RAD_OK;
+}
+
+/* MAINLOBE: the trunk tap's files once the corpus reached RADIANCE_CALIB_TOKENS (TrunkTap). The
+ * mixer read is whole on every rank and rank 0 writes it, once per weight that reads it; the out
+ * projections' inputs are this rank's columns, written as `.part` at two ranks. */
+static void tcalib_finish(RadCtx* c, Model& m) {
+    const int rk = rad_rank(c);
+    const char* part = m.g.world > 1 ? ".part" : "";
+    bool ok = true;
+    for (int64_t l = m.tcalib_lo; l < m.tcalib_hi; ++l) {
+        const Layer& lay = m.layers[(size_t)l];
+        char stem[96];
+        if (rk == 0 && lay.tap_in.op) {
+            static const char* const kGdn[] = { "ssm_inz" };
+            static const char* const kQsa[] = { "attn_qg", "attn_k", "attn_v" };
+            const char* const* w = lay.full ? kQsa : kGdn;
+            const int nw = lay.full ? 3 : 1;
+            for (int i = 0; i < nw; ++i) {
+                std::snprintf(stem, sizeof stem, "blk.%lld.%s", (long long)l, w[i]);
+                ok = calib_write(c, lay.tap_in.h, lay.tap_in.K, m.tcalib_rows, stem, 0) && ok;
+            }
+        }
+        if (lay.tap_out.op) {
+            std::snprintf(stem, sizeof stem, "blk.%lld.%s%s", (long long)l,
+                          lay.full ? "attn_output" : "ssm_out", part);
+            ok = calib_write(c, lay.tap_out.h, lay.tap_out.K, m.tcalib_rows, stem, 0) && ok;
+        }
+    }
+    m.tcalib_live = false;
+    std::fprintf(stderr, "radiance: qwen4exp: rank %d wrote the trunk's Hessians of layers %lld:%lld "
+                         "after %lld tokens to %s%s\n", rk, (long long)m.tcalib_lo,
+                 (long long)m.tcalib_hi, m.tcalib_rows, calib_dir() ? calib_dir() : "(none)",
+                 ok ? "" : ", with errors");
 }
 
 /* ============================== A prefill step wider than one MoE pass ==============================
@@ -1626,7 +1771,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 static bool pipelined(const Model& m, int64_t T) {
     const int64_t R = m.moecfg.rows;
     if (!m.pipe_on || R <= 0 || T <= R) return false;
-    if (m.moecfg.calib || dbg_resid_on() || !m.op_embed_ar) return false;
+    if (m.moecfg.calib || m.tcalib_live || dbg_resid_on() || !m.op_embed_ar) return false;
     for (const Layer& l : m.layers) {
         if (!(l.full ? l.attn.issues_ar(T) : l.gdn.issues_ar(T))) return false;
         if (!l.mlp.issues_ar(T, R)) return false;
@@ -1802,10 +1947,14 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         /* Before the attention connection reads the stream, which is where the reference puts it. */
         if (li == m.ple_layer) m.ple.step(c, batch);
         l.hc_mix.read_pieces(c, T);
+        /* MAINLOBE: the trunk tap reads the mixer read before the block writes its delta over
+         * it, and the out projection's input after the block (TrunkTap). */
+        if (m.tcalib_live) l.tap_in.step(c, m.a_x.x, T);
         /* The indexer runs first, since the attention reads its selection. The block's input is
          * already normed and quantised by the connection (`ext_in`), so `w.h` is final. */
         if (l.full) { l.qsa.step(c, l.attn.w.h, batch, pcu); l.attn.step(c, batch); }
         else        l.gdn.step(c, batch);
+        if (m.tcalib_live) l.tap_out.step(c, l.full ? m.a_attn.x : m.a_go.x, T);
         /* MAINLOBE RADIANCE_PREFETCH: beside each reducing write (declare_prefetch), never beside
          * one that runs the out projection itself. */
         if (l.hc_mix.takes_ar(T) && !l.hc_mix.takes_proj(T)) prefetch_beside(c, l.pf_mix, ph);
@@ -1853,8 +2002,20 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
 
     const int32_t* pcu = pipe_bounds(c, batch, m);
+    /* MAINLOBE: the trunk tap's accumulators are arena memory, zeroed before their first sum. */
+    if (m.tcalib_live && !m.tcalib_zeroed) {
+        for (int64_t l = m.tcalib_lo; l < m.tcalib_hi; ++l)
+            for (const TrunkTap* t : { &m.layers[(size_t)l].tap_in, &m.layers[(size_t)l].tap_out })
+                if (t->op)
+                    rad_memset_async(rad_buf_ptr(c, t->h), 0, t->K * t->K * 4, rad_stream(c));
+        m.tcalib_zeroed = true;
+    }
     if (pipelined(m, T)) step_pipelined(c, batch, m, pcu);
     else                 step_serial(c, batch, m, pcu);
+    if (m.tcalib_live) {
+        m.tcalib_rows += T;
+        if (m.tcalib_rows >= calib_target()) tcalib_finish(c, m);
+    }
 
     m.mixer.read_pieces(c, T);
 

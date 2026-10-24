@@ -1152,8 +1152,10 @@ static int gemm_q_shape(const RadParam* p, int n_p, int operand, bool bias, RadO
     auto is = [&](const char* s) { return q && std::strcmp(q, s) == 0; };
     const bool f32s = is("fp8a8f32");
     const bool a8 = is("fp8a8") || f32s, a16 = is("fp8a16"), w4 = is("w4a8"), w8 = is("w8a8");
-    /* i8a8h is i8a8's operands; its rotation is in the values. */
-    const bool i8 = is("i8a8") || is("i8a8h"), mx = is("mxfp4a8");
+    /* i8a8h is i8a8's operands; its rotation is in the values. i6a8 (MAINLOBE) is i8a8's with i6
+     * codes as `b`. */
+    const bool i6 = is("i6a8");
+    const bool i8 = is("i8a8") || is("i8a8h") || i6, mx = is("mxfp4a8");
     if ((!a8 && !a16 && !w4 && !w8 && !i8 && !mx) || N <= 0 || K <= 0 || group <= 0)
         return RAD_E_UNSUPPORTED;
     /* Neither has a bias form in any architecture. */
@@ -1173,7 +1175,7 @@ static int gemm_q_shape(const RadParam* p, int n_p, int operand, bool bias, RadO
         const int64_t akb = mx ? (K + 127) / 128 : kb;
         o.t((uint32_t)(mx ? RAD_F8E4M3 : RAD_I8), { M, K });          /* a */
         o.t_fill((uint32_t)RAD_F32, { M, akb }, (uint32_t)RAD_FILL_SIGMOID, 0);  /* a_scale */
-        o.t((uint32_t)(mx ? RAD_FP4E2M1 : RAD_I8), { N, K });          /* b */
+        o.t((uint32_t)(mx ? RAD_FP4E2M1 : i6 ? RAD_I6 : RAD_I8), { N, K });   /* b */
         o.t((uint32_t)(mx ? RAD_E8M0 : RAD_BF16), { N, kb });          /* b_scale */
         o.t((uint32_t)RAD_BF16, { M, N });                             /* y */
         o.skip();                                                      /* a_sum */

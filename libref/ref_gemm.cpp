@@ -469,6 +469,31 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
         return RAD_OK;
     }
 
+    /* MAINLOBE i6a8: six-bit two's-complement codes (a bit stream along each row, the container's
+     * canonical plane), widened to int8 once, so the product is i8a8's over the same codes and the
+     * same scales: what libr4d's gemm_i6a8 rows compute (r4d_i6_frag.h). */
+    std::vector<int8_t> b6;
+    RadTensor Bw;
+    if (B->dtype == RAD_I6) {
+        if (bias_operand) return RAD_E_UNSUPPORTED;
+        if (K % 4) return RAD_E_SHAPE;                    /* rows on whole bytes, as stored */
+        if (!rad_tensor_is_contiguous(B)) return RAD_E_STRIDE;
+        const int64_t brow = rad_enc_row_bytes(RAD_I6, K);
+        b6.resize((size_t)(N * K));
+        for (int64_t n = 0; n < N; ++n) {
+            const uint8_t* row = (const uint8_t*)B->data + n * brow;
+            for (int64_t k = 0; k < K; ++k) {
+                const uint32_t c = rad_load_bits(row, 6, k);
+                b6[(size_t)(n * K + k)] = (int8_t)((int)(c ^ 32u) - 32);
+            }
+        }
+        Bw = *B;
+        Bw.data = b6.data();
+        Bw.dtype = RAD_I8;
+        Bw.rank = 2; Bw.shape[0] = N; Bw.shape[1] = K; Bw.stride[0] = K; Bw.stride[1] = 1;
+        B = &Bw;
+    }
+
     const bool mx = B->dtype == RAD_FP4E2M1;
     Scales SA = make_scales(as_, M, K, false);
     Scales SB = make_scales(bs_, N, K, mx);

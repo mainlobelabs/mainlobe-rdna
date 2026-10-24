@@ -8420,6 +8420,162 @@ TEST(flashnext_prefetch_reads_the_next_weights_beside_each_all_reduce_on_lane_on
     }
 }
 
+/* MAINLOBE W6A8 (mainlobe/INT6.md): a container whose delta-net input and output projections and
+ * QSA q|gate and output projections are i6 (`i6*bf16[1x128]`) serves each at gemm_nt_q dtype
+ * i6a8 over a codes view of dtype i6 and the same int8 activation pair as the int8 trunk, keeps
+ * the QSA k/v projections and the shared expert at i8a8, and leaves the MTP layer's attention
+ * int8 where the recipe names it so. An i6 out projection never takes the fused all-reduce (its
+ * tile is int8-only), and every step lints clean at one and two ranks. */
+TEST(flashnext_int6_trunk_reads_its_six_bit_projections_at_i6a8) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    const RadEncoding i6 = rad_enc_affine(RAD_I6, RAD_BF16, 1, 128);
+    const std::string mtp = "blk." + std::to_string(meta.n_layers) + ".";
+    const char* six[] = { "attn_qg.weight", "attn_output.weight", "ssm_inz.weight", "ssm_out.weight" };
+    auto encs = [&](RadBuilder& b) {
+        b.encs = { { "draft_head", u2_head() } };
+        /* The first entry a name contains decides, as a recipe's first matching rule does. */
+        for (const char* t : six) b.encs.push_back({ mtp + t, i8 });
+        for (const char* t : six) b.encs.push_back({ t, i6 });
+        for (const char* t : { "attn_k.weight", "attn_v.weight", "ffn_gate_up_shexp.weight",
+                               "ffn_down_shexp.weight" })
+            b.encs.push_back({ t, i8 });
+    };
+    for (int fused : { 0, 1 })
+        for (int world : { 1, 2 })
+            for (int rank = 0; rank < world; ++rank) {
+                RadBuilder b;
+                encs(b);
+                RadBuildCtx ctx = q4_ctx(rank, world);
+                ctx.fused_hc_ar = fused;
+                REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+                REQUIRE(qwen4exp_fp8::g_model[rank].trunk_i8);
+                int at6 = 0, at8 = 0, wrong = 0, mtp8 = 0;
+                for (const RecOp& o : b.ops) {
+                    if (o.op != "gemm_nt_q" || o.w.empty() || !o.w[0]) continue;
+                    const RecWeight& w = b.weights[o.w[0] - 1];
+                    const std::string dt = pstr(&o, "dtype");
+                    bool is6 = false;
+                    for (const char* t : six) is6 = is6 || w.name.find(t) != std::string::npos;
+                    const bool in_mtp = w.name.rfind(mtp, 0) == 0;
+                    if (is6 && !in_mtp) {
+                        ++at6;
+                        wrong += dt != "i6a8" || w.d.dtype != (uint32_t)RAD_I6;
+                    } else if (dt == "i8a8") {
+                        ++at8;
+                        mtp8 += in_mtp && is6;
+                        wrong += w.d.dtype != (uint32_t)RAD_I8;
+                    } else if (dt == "i6a8") {
+                        ++wrong;
+                    }
+                }
+                CHECK_EQ(wrong, 0);
+                /* Two full-attention layers of two and six delta-net layers of two. */
+                CHECK_EQ(at6, 2 * 2 + 6 * 2);
+                /* k and v in the two QSA layers and the MTP layer, the shared expert's two in every
+                 * layer and the MTP's, and the MTP layer's own q|gate and output. */
+                CHECK_EQ(at8, 3 * 2 + 9 * 2 + 2);
+                CHECK_EQ(mtp8, 2);
+                CHECK_EQ(count_op(b, "ar_gemm_hc_write"), 0);
+                /* A decode step, and a verify of four sequences with the head's passes. */
+                for (int seqs : { 1, 4 }) {
+                    const auto k = kit(b, std::vector<int>((size_t)seqs, seqs == 1 ? 1 : 4), {});
+                    const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, rank, world);
+                    CHECK_PASSES(b, v);
+                }
+            }
+}
+
+/* MAINLOBE: the trunk's calibration tap (RADIANCE_ML_CALIB_TRUNK, mainlobe/INT6.md). On, it
+ * declares a gram_accum into a PERSIST [K, K] f32 accumulator over the mixer read (rank 0 only; K
+ * the model width) and over each out projection's input (every rank, K its own columns), issues
+ * them in every trunk step over the step's rows, and never in a draft pass; steps lint clean.
+ * RADIANCE_ML_CALIB_LAYERS narrows the layers, RADIANCE_ML_CALIB_MOE=0 keeps the MoE block's own
+ * tap off, and with the tap off nothing is declared. */
+TEST(flashnext_trunk_calibration_tap_reads_the_mixer_read_and_the_out_inputs) {
+    /* calib_dir() caches the environment at its first call; pin it to this run's (no directory),
+     * so the MoE block's tap stays as every other test sees it whatever this test sets. */
+    const bool had_dir = rad::arch::calib_dir() != nullptr;
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const int L = (int)meta.n_layers;
+    const std::string dir = radtest::tmp_path("trunk_tap");
+    ::setenv("RADIANCE_CALIB_DIR", dir.c_str(), 1);
+    ::setenv("RADIANCE_ML_CALIB_TRUNK", "1", 1);
+    ::setenv("RADIANCE_ML_CALIB_MOE", "0", 1);
+    auto taps = [](const RadBuilder& b, int64_t* k_in, int64_t* k_out) {
+        int n = 0;
+        for (const RecBuf& bf : b.bufs) {
+            const bool in = bf.name.find(".tap_in.gram") != std::string::npos;
+            const bool out = bf.name.find(".tap_out.gram") != std::string::npos;
+            if (!in && !out) continue;
+            ++n;
+            CHECK_EQ((int)bf.d.kind, (int)RAD_BUF_PERSIST);
+            CHECK_EQ(bf.d.shape[0], bf.d.shape[1]);
+            if (in && k_in) *k_in = bf.d.shape[0];
+            if (out && k_out) *k_out = bf.d.shape[0];
+        }
+        return n;
+    };
+    for (int world : { 1, 2 })
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            b.encs = { { "draft_head", u2_head() } };
+            RadBuildCtx ctx = q4_ctx(rank, world);
+            REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+            int64_t k_in = 0, k_out = 0;
+            const int per = rank == 0 ? 2 : 1;
+            CHECK_EQ(taps(b, &k_in, &k_out), per * L);
+            CHECK_EQ(count_op(b, "gram_accum"), per * L);
+            if (rank == 0) CHECK_EQ(k_in, (int64_t)meta.n_embd);
+            /* the last layer is a QSA layer: its out projection's columns on this rank */
+            CHECK_EQ(k_out, (int64_t)(meta.n_head * meta.head_dim / world));
+            /* A decode step of four verifies and a prefill chunk: the taps run in each over the
+             * step's rows. The verify's history pass and a draft round run none. */
+            const auto dk = kit(b, { 4, 4, 4, 4 }, {});
+            const auto pk = kit(b, {}, { 64, 64 }, 9000);
+            for (const Kit* k : { dk.get(), pk.get() }) {
+                const auto v = run_passes(b, qwen4exp_fp8::step, { k }, rank, world);
+                CHECK_PASSES(b, v);
+                const auto is = issues_of(b, *v[0], "gram_accum");
+                CHECK_EQ(is.size(), (size_t)(per * L));
+                for (const RecIssue* i : is) CHECK_EQ(i->n, (int64_t)k->b.n_tok);
+            }
+            const auto hk = history_pass(b, *dk);
+            const auto rk = round_pass(b, 4, 2);
+            const auto vd = run_passes(b, qwen4exp_fp8::step, { dk.get(), hk.get(), rk.get() },
+                                       rank, world);
+            CHECK_PASSES(b, vd);
+            CHECK_EQ(issues_of(b, *vd[1], "gram_accum").size(), (size_t)0);
+            CHECK_EQ(issues_of(b, *vd[2], "gram_accum").size(), (size_t)0);
+        }
+    {
+        ::setenv("RADIANCE_ML_CALIB_LAYERS", "2:4", 1);
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(0, 2);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "gram_accum"), 2 * 2);
+        ::setenv("RADIANCE_ML_CALIB_LAYERS", "4:2", 1);
+        RadBuilder bad;
+        RadBuildCtx c2 = q4_ctx(0, 2);
+        CHECK_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&bad, &meta, &c2); }), RAD_E_INVAL);
+        ::unsetenv("RADIANCE_ML_CALIB_LAYERS");
+    }
+    ::unsetenv("RADIANCE_ML_CALIB_TRUNK");
+    ::unsetenv("RADIANCE_ML_CALIB_MOE");
+    if (!had_dir) ::unsetenv("RADIANCE_CALIB_DIR");
+    {
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(0, 2);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK_EQ(taps(b, nullptr, nullptr), 0);
+        CHECK_EQ(count_op(b, "gram_accum"), had_dir ? count_op(b, "gram_accum") : 0);
+    }
+}
+
 /* Sparse attention issues one row per query, chunked by the split-KV scratch it declared, never
  * by `max_seqs`: with four sequences allowed, a 1024-token chunk after a long history is one
  * launch of the gated form, or four of 256 rows where only the plain form resolves. Rows of four

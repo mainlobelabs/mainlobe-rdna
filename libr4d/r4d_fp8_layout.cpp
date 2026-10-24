@@ -38,6 +38,7 @@
 #include "r4d_fp8_frag.h"
 #include "r4d_fp8_lm.h"
 #include "r4d_hc_fp8.h"
+#include "r4d_i6_frag.h"
 #include "r4d_enc.h"
 
 #include <cmath>
@@ -318,6 +319,150 @@ extern "C" int r4d_rad_unrelayout_i8_block(const RadParam* p, int n_p, int opera
     uint8_t* d = (uint8_t*)pl[0].data;
     frag_walk(pl[0].shape[0], pl[0].shape[1],
               [&](int64_t at, int64_t from) { std::memcpy(d + from, s + at, 8); });
+    return RAD_OK;
+}
+
+/* ---- MAINLOBE i6a8: 6-bit codes in libr4d's i6 tile order, the scale plane as the int8 twin's.
+ *
+ * The container holds `i6*bf16[1x128]` (libquant `codes=i6 group=128 scale=bf16`): a 6-bit
+ * two's-complement code a value as a bit stream along each row, and a bf16 scale per row per 128 of
+ * K. The relayout regroups the codes a (16 row, 128 k) tile at a time into three 512-byte planes
+ * whose bytes carry a code in bits 7..2, the spare low bits of three bytes a fourth
+ * (r4d_i6_frag.h); the kernels turn a lane's 48 bytes into the iu8 WMMA's fragments with masks and
+ * shifts. Only bits move, so the inverse restores the canonical plane exactly. The scale plane is
+ * the int8 twin's tile-major [N/16][K/128][16], read by the same fold. */
+namespace {
+int i6_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                  const RadTensor* pl, int n, RadLayout* out) {
+    if (!out || !pl) return RAD_E_INVAL;
+    FGeom g;
+    const int rc = fgeom(p, n_p, &g);
+    if (rc != RAD_OK) return rc;
+    if (operand != FL_B && operand != FL_BSCALE) return RAD_E_UNSUPPORTED;
+    if (!r4d_enc::affine(enc, RAD_I6, RAD_BF16, 1, R4D_FP8_BLOCK)) return RAD_E_DTYPE;
+    if (operand == FL_BSCALE) {
+        if (!r4d_enc::selects(enc, sel, n, "scale") || !r4d_enc::dims(pl[0], g.N, g.sk))
+            return RAD_E_SHAPE;
+        if (g.N % r4d_i6::kTileRows || g.K % r4d_i6::kGroupK) return RAD_E_SHAPE;
+        ffill(out, "r4d.i6.s.t16", RAD_BF16, g.N, g.sk, g.N * g.sk * 2);
+        return RAD_OK;
+    }
+    if (!r4d_enc::selects(enc, sel, n, "codes") || !r4d_enc::dims(pl[0], g.N, g.K))
+        return RAD_E_SHAPE;
+    if (g.K % r4d_i6::kGroupK || g.N % r4d_i6::kTileRows) return RAD_E_SHAPE;
+    ffill(out, "r4d.i6.w.t128", RAD_I6, g.N, g.K, r4d_i6::tile_bytes(g.N, g.K));
+    return RAD_OK;
+}
+
+/* A little-endian dword of a byte plane. */
+inline uint32_t ld32(const uint8_t* b) {
+    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+inline void st32(uint8_t* b, uint32_t v) {
+    b[0] = (uint8_t)v; b[1] = (uint8_t)(v >> 8); b[2] = (uint8_t)(v >> 16); b[3] = (uint8_t)(v >> 24);
+}
+
+/* Between the canonical bit stream ([N][K] codes, K*6/8 bytes a row) and the tile order: `src` to
+ * `dst`, the canonical plane to tiles when `to_tiles`, else back. A 128-code group of a row is 96
+ * whole bytes, four codes in every three. */
+void i6_tiles(const uint8_t* src, uint8_t* dst, long long N, long long K, bool to_tiles) {
+    const long long rowb = K / 4 * 3, ng = K / r4d_i6::kGroupK;
+    for (long long rt = 0; rt < N / r4d_i6::kTileRows; ++rt)
+        for (long long kg = 0; kg < ng; ++kg) {
+            const long long at = (rt * ng + kg) * r4d_i6::kTileBytes;
+            uint8_t u[r4d_i6::kTileRows][r4d_i6::kGroupK];   /* the tile's 6-bit patterns */
+            if (to_tiles)
+                for (int c = 0; c < r4d_i6::kTileRows; ++c) {
+                    const uint8_t* s = src + (rt * r4d_i6::kTileRows + c) * rowb + kg * 96;
+                    for (int q = 0; q < 32; ++q, s += 3) {
+                        const uint32_t w = (uint32_t)s[0] | ((uint32_t)s[1] << 8) | ((uint32_t)s[2] << 16);
+                        for (int e = 0; e < 4; ++e) u[c][4 * q + e] = (uint8_t)((w >> (6 * e)) & 63u);
+                    }
+                }
+            for (int lane = 0; lane < 32; ++lane) {
+                const int c = lane & 15, h = lane >> 4;
+                uint8_t ul[8][8];
+                uint32_t a[4], b[4], cc[4];
+                if (to_tiles) {
+                    uint8_t* const lw = dst + at + lane * r4d_i6::kLaneWord;
+                    for (int f = 0; f < 8; ++f)
+                        for (int j = 0; j < 8; ++j) ul[f][j] = u[c][r4d_i6::slot_k(f, h, j)];
+                    r4d_i6::pack_lane(ul, a, b, cc);
+                    for (int g = 0; g < 4; ++g) {
+                        st32(lw + 4 * g, a[g]);
+                        st32(lw + r4d_i6::kPlaneBytes + 4 * g, b[g]);
+                        st32(lw + 2 * r4d_i6::kPlaneBytes + 4 * g, cc[g]);
+                    }
+                } else {
+                    const uint8_t* const lw = src + at + lane * r4d_i6::kLaneWord;
+                    for (int g = 0; g < 4; ++g) {
+                        a[g]  = ld32(lw + 4 * g);
+                        b[g]  = ld32(lw + r4d_i6::kPlaneBytes + 4 * g);
+                        cc[g] = ld32(lw + 2 * r4d_i6::kPlaneBytes + 4 * g);
+                    }
+                    r4d_i6::unpack_lane(a, b, cc, ul);
+                    for (int f = 0; f < 8; ++f)
+                        for (int j = 0; j < 8; ++j) u[c][r4d_i6::slot_k(f, h, j)] = ul[f][j];
+                }
+            }
+            if (!to_tiles)
+                for (int c = 0; c < r4d_i6::kTileRows; ++c) {
+                    uint8_t* d = dst + (rt * r4d_i6::kTileRows + c) * rowb + kg * 96;
+                    for (int q = 0; q < 32; ++q, d += 3) {
+                        uint32_t w = 0;
+                        for (int e = 0; e < 4; ++e) w |= (uint32_t)(u[c][4 * q + e] & 63u) << (6 * e);
+                        d[0] = (uint8_t)w; d[1] = (uint8_t)(w >> 8); d[2] = (uint8_t)(w >> 16);
+                    }
+                }
+        }
+}
+}  /* namespace */
+
+extern "C" int r4d_rad_layout_i6_block(const RadParam* p, int n_p, int operand,
+                                       const RadEncoding* enc, const int* sel,
+                                       const RadTensor* pl, int n, RadLayout* out) {
+    return i6_enc_layout(p, n_p, operand, enc, sel, pl, n, out);
+}
+
+extern "C" int r4d_rad_relayout_i6_block(const RadParam* p, int n_p, int operand,
+                                         const RadEncoding* enc, const int* sel,
+                                         const RadTensor* pl, int n, void* dst,
+                                         int64_t dst_bytes) {
+    RadLayout L;
+    const int rc = i6_enc_layout(p, n_p, operand, enc, sel, pl, n, &L);
+    if (rc != RAD_OK) return rc;
+    if (dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    if (operand == FL_BSCALE) {
+        const long long N = pl[0].shape[0], nkb = pl[0].shape[1];
+        const uint16_t* s = (const uint16_t*)pl[0].data;
+        uint16_t* d = (uint16_t*)dst;
+        for (long long r = 0; r < N; ++r)
+            for (long long kb = 0; kb < nkb; ++kb)
+                d[((r / 16) * nkb + kb) * 16 + r % 16] = s[r * nkb + kb];
+        return RAD_OK;
+    }
+    i6_tiles((const uint8_t*)pl[0].data, (uint8_t*)dst, pl[0].shape[0], pl[0].shape[1], true);
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_unrelayout_i6_block(const RadParam* p, int n_p, int operand,
+                                           const RadEncoding* enc, const int* sel,
+                                           const void* src, int64_t src_bytes,
+                                           const RadTensor* pl, int n) {
+    RadLayout L;
+    const int rc = i6_enc_layout(p, n_p, operand, enc, sel, pl, n, &L);
+    if (rc != RAD_OK) return rc;
+    if (src_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    if (operand == FL_BSCALE) {
+        const long long N = pl[0].shape[0], nkb = pl[0].shape[1];
+        const uint16_t* s = (const uint16_t*)src;
+        uint16_t* d = (uint16_t*)pl[0].data;
+        for (long long r = 0; r < N; ++r)
+            for (long long kb = 0; kb < nkb; ++kb)
+                d[r * nkb + kb] = s[((r / 16) * nkb + kb) * 16 + r % 16];
+        return RAD_OK;
+    }
+    i6_tiles((const uint8_t*)src, (uint8_t*)pl[0].data, pl[0].shape[0], pl[0].shape[1], false);
     return RAD_OK;
 }
 

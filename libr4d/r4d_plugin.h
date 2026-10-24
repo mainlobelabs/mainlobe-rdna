@@ -494,6 +494,9 @@ int r4d_rad_gemm_i8a8_m16  (const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs*);
 int r4d_rad_logits_gemm_i8(const RadArgs*, RadStream);
 int r4d_rad_gemm_i8a8_tiled(const RadArgs*, RadStream);
+int r4d_rad_gemm_i6a8_m16  (const RadArgs*, RadStream);      /* MAINLOBE, the 6-bit weight */
+int64_t r4d_rad_gemm_i6a8_m16_scratch(const RadArgs*);
+int r4d_rad_gemm_i6a8_tiled(const RadArgs*, RadStream);
 int r4d_rad_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_had_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_quant_act_fp8   (const RadArgs*, RadStream);
@@ -531,6 +534,7 @@ int r4d_rad_logits_gemm_fp8 (const RadArgs*, RadStream);
                                   const void*, int64_t, const RadTensor*, int);
 R4D_HOOKS(fp8_block)
 R4D_HOOKS(i8_block)
+R4D_HOOKS(i6_block)
 R4D_HOOKS(fp8_logits)
 R4D_HOOKS(i8_logits)
 R4D_HOOKS(hc_e4m3)

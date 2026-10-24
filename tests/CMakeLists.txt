@@ -408,14 +408,19 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
 # byte for byte, and the split launches against a host model of the read.
 # prefetch: the weight read beside the all-reduces (r4d_prefetch.hip, compiled into the test with
 # a stand-in for the tuned workgroup count): every word it should take once, nothing past it.
+# i6a8: MAINLOBE's W6A8 GEMMs (the int8 tiles over a 6-bit weight), the weight stored through
+# libr4d's own relayout hook, against the dequantised reference and the int8 kernels over the
+# widened codes. The hooks are libr4d's host declaration sources, compiled in beside the kernels.
+set(R4D_EMU_HOST ${R4D_DIR}/r4d_layout.cpp ${R4D_DIR}/r4d_fp8_layout.cpp)
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec argemm
-                  cliff hcread prefetch)
+                  cliff hcread prefetch i6a8)
 set(R4D_EMU_BUILT OFF)
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   # No fiber switch for this ISA.
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT RAD_ASAN AND NOT RAD_TSAN)
   set_source_files_properties(${R4D_EMU_HIP} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;c++")
-  add_library(r4d_emu_kernels OBJECT ${R4D_EMU_HIP} ${R4D_EMU}/ref_host.cpp ${R4D_EMU}/emu/emu.cpp)
+  add_library(r4d_emu_kernels OBJECT ${R4D_EMU_HIP} ${R4D_EMU_HOST} ${R4D_EMU}/ref_host.cpp
+                                     ${R4D_EMU}/emu/emu.cpp)
   target_include_directories(r4d_emu_kernels PUBLIC ${R4D_EMU}/emu ${R4D_EMU} ${R4D_DIR})
   target_link_libraries(r4d_emu_kernels PUBLIC rad_abi)
   # As in libr4d: the joins must match the unfused chain bit for bit, so no FMA contraction.
@@ -443,13 +448,13 @@ else()
     set(flags -std=c++20 -O2 -ffp-contract=off -Wno-psabi -I${R4D_EMU}/emu -I${R4D_EMU}
               -I${CMAKE_SOURCE_DIR}/abi -I${R4D_DIR})
     set(objs "")
-    foreach(src ${R4D_EMU_HIP} ${R4D_EMU}/ref_host.cpp ${R4D_EMU}/emu/emu.cpp
+    foreach(src ${R4D_EMU_HIP} ${R4D_EMU_HOST} ${R4D_EMU}/ref_host.cpp ${R4D_EMU}/emu/emu.cpp
                 ${R4D_EMU}/test_attn.cpp ${R4D_EMU}/test_pick.cpp ${R4D_EMU}/test_norm.cpp
                 ${R4D_EMU}/test_escale.cpp ${R4D_EMU}/test_qsa.cpp ${R4D_EMU}/test_lora.cpp
                 ${R4D_EMU}/test_f32.cpp ${R4D_EMU}/test_mhc.cpp ${R4D_EMU}/test_fp8f32.cpp
                 ${R4D_EMU}/test_kda.cpp ${R4D_EMU}/test_moemx.cpp ${R4D_EMU}/test_mla.cpp
                 ${R4D_EMU}/test_moefuse.cpp ${R4D_EMU}/test_spec.cpp ${R4D_EMU}/test_argemm.cpp
-                ${R4D_EMU}/test_cliff.cpp ${R4D_EMU}/test_hcread.cpp ${R4D_EMU}/test_prefetch.cpp)
+                ${R4D_EMU}/test_cliff.cpp ${R4D_EMU}/test_hcread.cpp ${R4D_EMU}/test_prefetch.cpp ${R4D_EMU}/test_i6a8.cpp)
       get_filename_component(stem ${src} NAME_WE)
       set(lang "")
       if(src MATCHES "\\.hip$")
@@ -486,7 +491,7 @@ else()
   endif()
 endif()
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec argemm cliff hcread prefetch)
+  foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec argemm cliff hcread prefetch i6a8)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The attention cases take about 11 s, 7 of them in the two long prefills on the WMMA kernel,
@@ -497,7 +502,7 @@ if(R4D_EMU_BUILT)
   endforeach()
   set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
-                       r4d_emu_spec r4d_emu_argemm r4d_emu_cliff r4d_emu_hcread r4d_emu_prefetch
+                       r4d_emu_spec r4d_emu_argemm r4d_emu_cliff r4d_emu_hcread r4d_emu_prefetch r4d_emu_i6a8
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can
   # load one -- expand bit for bit, shrink to its bound. kda_update is held to libref's within
