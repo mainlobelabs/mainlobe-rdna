@@ -515,6 +515,30 @@ if(R4D_EMU_BUILT)
   set_tests_properties(r4d_emu_qsa_sweep PROPERTIES LABELS "r4d_emu;slow" TIMEOUT 900)
 endif()
 
+# What the emulator cannot show: the card's caches and clock. libr4d/isa/spin.sh reads the gfx1201
+# code of hc_read in one launch (the hc_one_ kernels of r4d_hc_bf16.hip) and fails when a spin-wait
+# repeats a cache invalidate or a clock read every poll, the form that trapped on the card at eight
+# rows (mainlobe/HCREAD.md, "2026-10-25 GPU fault and fix"). It needs the built device code and
+# ROCm's LLVM tools, not a card, so it is not labelled gpu.
+if(RAD_HIP_FOUND AND TARGET libr4d)
+  get_target_property(R4D_SPIN_ARCH libr4d HIP_ARCHITECTURES)
+  get_target_property(R4D_SPIN_BUILD libr4d BINARY_DIR)
+  find_program(R4D_LLVM_OBJDUMP NAMES llvm-objdump NO_DEFAULT_PATH
+               HINTS ${RAD_ROCM_ROOT}/llvm/bin ${RAD_ROCM_ROOT}/lib/llvm/bin /opt/rocm/llvm/bin)
+  if("gfx1201" IN_LIST R4D_SPIN_ARCH AND R4D_LLVM_OBJDUMP)
+    # spin.sh and co.sh run $ROCM/llvm/bin/{llvm-objdump,llvm-objcopy,clang-offload-bundler}.
+    get_filename_component(R4D_SPIN_ROCM ${R4D_LLVM_OBJDUMP} DIRECTORY)
+    get_filename_component(R4D_SPIN_ROCM ${R4D_SPIN_ROCM} DIRECTORY)
+    get_filename_component(R4D_SPIN_ROCM ${R4D_SPIN_ROCM} DIRECTORY)
+    add_test(NAME r4d_isa_spin
+             COMMAND sh ${CMAKE_SOURCE_DIR}/libr4d/isa/spin.sh r4d_hc_bf16 hc_one_)
+    set_tests_properties(r4d_isa_spin PROPERTIES
+      LABELS "r4d_isa"
+      TIMEOUT ${RAD_TEST_TIMEOUT}
+      ENVIRONMENT "BUILD=${R4D_SPIN_BUILD};ROCM=${R4D_SPIN_ROCM};ISA_OUT=${CMAKE_CURRENT_BINARY_DIR}/r4d_isa")
+  endif()
+endif()
+
 # ================================================================== the document as a test
 #
 # docs/OPS.md is the authoritative op table, so this test checks it against what the plugins dump
