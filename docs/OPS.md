@@ -40,7 +40,7 @@ here is such a choice.
   otherwise; strides are the kernel's business, not the schema's.
 - Where an op takes `dtype`, it is a string naming the operand combination, so a weight format and
   an activation format share one key: `bf16`, `f16`/`fp16`, `f32`/`fp32`, `u8`, `fp8_e4m3`,
-  `fp8a8`, `fp8a8f32`, `fp8a16`, `i8a8`, `i8a8h`, `w4`, `w4a8`, `w4a8_asym`, `w4a8h`, `w8a8`,
+  `fp8a8`, `fp8a8f32`, `fp8a16`, `i8a8`, `i8a8h`, `i6a8`, `w4`, `w4a8`, `w4a8_asym`, `w4a8h`, `w8a8`,
   `w4a16`, `w8a16`, `w2a8`, `mxfp4a8`, `w5a16`, `w4a16_asym`, `w5a8i8`, `w4a8i8_asym`, and the
   codebook expert forms `w4nla8h`, `w4nl64a8h`, `w4nl32a8h`, `w5nl64a8h` (`docs/MOE-W4.md`).
   - `w4a8h` is `w4a8` with a `group`-wide Walsh–Hadamard along K baked into the stored weight
@@ -48,6 +48,9 @@ here is such a choice.
   - `i8a8` is an i8 weight with a bf16 scale per (row, 128 of K) against an int8 activation on
     the same grid; `i8a8h` is that weight rotated by a 128-wide Walsh–Hadamard along K, its scale
     carrying the 1/128 (libquant's `transform=fwht128`), met by `had_quant_act_i8g`.
+  - `i6a8` (MAINLOBE) is `i8a8` with i6 codes: six-bit two's complement, a bf16 scale per (row,
+    128 of K), the same int8 activation; the product is `i8a8`'s over the same codes widened to
+    int8 (mainlobe/INT6.md).
   - `w4a8_asym` is the unsigned-nibble-minus-zero-point grid instead of the symmetric one.
   - `fp8a8` and `fp8a16` say whether a block-scaled E4M3 weight meets an fp8 or a bf16 activation.
   - `fp8a8f32` is `fp8a8` with f32 weight scales on the 128x128 block grid.
@@ -687,8 +690,8 @@ contributing nothing (libr4d's MXFP4 GEMMs carry their accumulators in the last 
 `a_scale` is absent for the f16-activation grids. At `w4a8`, `w4a8_asym`, `w8a8` and `w2a8`, `a` and `a_scale` are
 `quant_act_i8`'s codes, in its step order, and per-row scale, and `a_sum` is its `asum`.
 At `i8a8` they are `quant_act_i8g`'s row-major codes and per-(row, 128 of K) scales against an int8
-weight with a bf16 scale per (row, 128 of K); at `mxfp4a8`, `quant_act_fp8`'s pair against e2m1
-codes with an E8M0 exponent per (row, 32 of K).
+weight with a bf16 scale per (row, 128 of K), and at `i6a8` the same against i6 codes; at
+`mxfp4a8`, `quant_act_fp8`'s pair against e2m1 codes with an E8M0 exponent per (row, 32 of K).
 
 `a_sum` removes an asymmetric grid's zero point and `b_ref` is the per-row reference exponent an
 MXFP4 kernel folds its block exponents against. `b_ref` is derived from `b_scale` and does not
