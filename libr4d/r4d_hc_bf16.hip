@@ -3211,7 +3211,12 @@ extern "C" int r4d_rad_hc_enter(const RadArgs* a, RadStream s) {
     if (xrow < 0 || xrows < rows) return R4D_NO(RAD_E_STRIDE);
 
     const unsigned blocks = (unsigned)((n + kThreads - 1) / kThreads);
-    hipLaunchKernelGGL(hc_enter_kernel, dim3(blocks, (unsigned)rows), dim3(kThreads), 0,
+    /* Rows step past the full-card cliff (r4d_cliff_rows): a prefill chunk of 51 or 128 rows is
+     * ten workgroups a row of eight waves, two or five whole cards. An added row leaves at once
+     * (r >= rows). */
+    hipLaunchKernelGGL(hc_enter_kernel,
+                       dim3(blocks, r4d_cliff_rows((uint32_t)rows, blocks, kWaves)),
+                       dim3(kThreads), 0,
                        (hipStream_t)s, (const unsigned short*)x->data, (unsigned short*)h->data,
                        (long)rows, (long)n, (int)hc, (long)xrow, (long)hrow);
     return (int)hipGetLastError();

@@ -2189,7 +2189,9 @@ extern "C" int r4d_rad_router_topk(const RadArgs* a, RadStream s) {
     if (r4d_numel(ids) < M * top_k || r4d_numel(w) < M * top_k) return R4D_NO(RAD_E_SHAPE);
 
     constexpr uint32_t NW = 4;
-    const dim3 grid((unsigned)((M + NW - 1) / NW)), blk(NW * kWave);
+    /* A prefill pass of 2048 rows is 512 blocks of four waves, one whole card: stepped past the
+     * full-card cliff (r4d_cliff_rows). A wave past the last row leaves (m >= M). */
+    const dim3 grid(r4d_cliff_rows((uint32_t)((M + NW - 1) / NW), 1, NW)), blk(NW * kWave);
     /* The narrowest instantiation covering n_expert; the wider costs eight registers per lane. */
     if (n_expert <= (long long)(8 * kWave))
         hipLaunchKernelGGL((router_topk_kernel<NW, 8>), grid, blk, 0, (hipStream_t)s,
@@ -2756,8 +2758,12 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
         if (dn_dec && g2 > 0) {
             const unsigned slots  = (unsigned)(std::min(T, n_expert) + (T + 15) / 16);
             const unsigned groups = (unsigned)((N + 64 * g2 - 1) / (64 * g2));
+            /* Stepped past the full-card cliff (r4d_cliff_rows): six sequences' verify routes 240
+             * rows, 256 x 20 blocks of four waves, ten whole cards. A block the step adds finds no
+             * run tile (j >= ntile) and leaves; the last block is still the one that zeroes. */
+            const unsigned gx = r4d_cliff_rows(slots + 1u, groups, 4);
             emit_rc = R4D_EMIT(stream, (moe_down_dec_kernel<W4>),
-                               dim3(slots + 1u, groups), dim3(4 * kWave), 0,
+                               dim3(gx, groups), dim3(4 * kWave), 0,
                                (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
                                (const int32_t*)off->data, (uint16_t*)Y->data,
                                (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)g2,
@@ -2782,8 +2788,11 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
             for (int q = 0; q < ncls; ++q) fk2 = fk2 && Kc[q] % (2 * (long long)kBlock) == 0;
             if (fk2) kern = pick(std::integral_constant<uint32_t, 2 * kFK>{});
         }
+        /* Stepped past the full-card cliff (r4d_cliff_rows): three sequences' verify routes 120
+         * rows, 128 x 12 blocks of four waves, three whole cards. A block past the last tile leaves
+         * at the head (r0 >= T). */
         emit_rc = R4D_EMIT(stream, kern,
-                           dim3(tiles * 16u, ny), dim3(4 * kWave), 0,
+                           dim3(r4d_cliff_rows(tiles * 16u, ny, 4), ny), dim3(4 * kWave), 0,
                            (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
                            (const int32_t*)sorted->data, (const int32_t*)off->data,
                            (uint16_t*)Y->data, nullptr,
@@ -2813,6 +2822,11 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
         if (tpin < 0 || tpin > 2) return R4D_NO(RAD_E_INVAL);
         if (tpin == 2 && (!map || !dn_wide)) return R4D_NO(RAD_E_UNSUPPORTED);
         if (tpin == 1) dn_wide = false;
+        /* Every grid below steps past the full-card cliff (r4d_cliff_rows): a run-aligned block at
+         * or past the map's count, or a uniform one past the last row, leaves at the head. The map
+         * is still built to `cap`, which the scratch was sized for. */
+        const uint32_t gxm = (uint32_t)cap;
+        const uint32_t gxu = (uint32_t)((T + kPrefillRows - 1) / kPrefillRows);
         if (map) {
             emit_rc = R4D_EMIT(stream, moe_blockmap_kernel, dim3(1), dim3(256), 0,
                                (const int32_t*)off->data, (uint32_t)n_expert, (uint32_t)T,
@@ -2825,7 +2839,8 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                  * instantiation would not compile, its scale being per 128x128 tile. */
                 if constexpr (W4 != 0)
                     emit_rc = R4D_EMIT(stream, (moe_gemm_q_kernel<kPrefillRows / 16, 2 * kPrefillCols / 16, 2, 8, W4, false, true, true, kFK, true>),
-                               dim3((unsigned)cap, (unsigned)(N / (2 * kPrefillCols))),
+                               dim3(r4d_cliff_rows(gxm, (uint32_t)(N / (2 * kPrefillCols)), 16),
+                                    (unsigned)(N / (2 * kPrefillCols))),
                                dim3(16 * kWave), 0,
                                (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
                                (const int32_t*)sorted->data, (const int32_t*)off->data,
@@ -2834,7 +2849,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
             } else if (wide_n) {
                 emit_rc = R4D_EMIT(stream, (moe_gemm_q_kernel<kPrefillRows / 16, kPrefillCols / 16, 2, 4, W4, false, true, true, kFK, true>),
-                               dim3((unsigned)cap, nyw), dim3(8 * kWave), 0,
+                               dim3(r4d_cliff_rows(gxm, nyw, 8), nyw), dim3(8 * kWave), 0,
                                (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
                                (const int32_t*)sorted->data, (const int32_t*)off->data,
                                (uint16_t*)Y->data, (const uint32_t*)map,
@@ -2842,7 +2857,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
             } else {
                 emit_rc = R4D_EMIT(stream, (moe_gemm_q_kernel<kPrefillRows / 16, 4, 2, 2, W4, false, true, true, kFK, true>),
-                               dim3((unsigned)cap, ny), dim3(4 * kWave), 0,
+                               dim3(r4d_cliff_rows(gxm, ny, 4), ny), dim3(4 * kWave), 0,
                                (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
                                (const int32_t*)sorted->data, (const int32_t*)off->data,
                                (uint16_t*)Y->data, (const uint32_t*)map,
@@ -2851,7 +2866,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
             }
         } else if (wide_n) {
             emit_rc = R4D_EMIT(stream, (moe_gemm_q_kernel<kPrefillRows / 16, kPrefillCols / 16, 2, 4, W4, false, false, true>),
-                               dim3((unsigned)((T + kPrefillRows - 1) / kPrefillRows), nyw),
+                               dim3(r4d_cliff_rows(gxu, nyw, 8), nyw),
                                dim3(8 * kWave), 0,
                                (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
                                (const int32_t*)sorted->data, (const int32_t*)off->data,
@@ -2860,7 +2875,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
         } else {
             emit_rc = R4D_EMIT(stream, (moe_gemm_q_kernel<kPrefillRows / 16, 4, 2, 2, W4, false, false, true>),
-                               dim3((unsigned)((T + kPrefillRows - 1) / kPrefillRows), ny),
+                               dim3(r4d_cliff_rows(gxu, ny, 4), ny),
                                dim3(4 * kWave), 0,
                                (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
                                (const int32_t*)sorted->data, (const int32_t*)off->data,
@@ -2981,8 +2996,9 @@ extern "C" int r4d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
     const int form = g_moe_prefill_form;
     if ((form == 0 && r4d_moe_decode_band(T, n_expert)) || form == 2) {
         const unsigned tiles = (unsigned)((T + 15) / 16);
+        /* Past the full-card cliff as moe_gemm_launch's decode grid (r4d_cliff_rows). */
         emit_rc = R4D_EMIT(stream, (moe_gemm_bf16_kernel<1, 4, 1, 4, true>),
-                           dim3(tiles * 16u, ny), dim3(4 * kWave), 0,
+                           dim3(r4d_cliff_rows(tiles * 16u, ny, 4), ny), dim3(4 * kWave), 0,
                            (const uint16_t*)A->data, tab, w_s0,
                            (const int32_t*)sorted->data, (const int32_t*)off->data,
                            (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N, (uint32_t)K,
@@ -3003,10 +3019,14 @@ extern "C" int r4d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
                                (uint32_t)kPrefillRows, (uint32_t)cap, map);
             if (emit_rc != RAD_OK) return emit_rc;
         }
+        /* Past the full-card cliff (r4d_cliff_rows): a block at or past the map's count, or past
+         * the last row, leaves at the head. The protected experts' map bound is their count plus
+         * one per 32 routed rows, so at 40 and 160 waves an entry (Qwen3.8-Flash-Next's gate_up
+         * and down) it meets the cliff from about 150 and 190 prefill tokens on. */
 #define R4D_MOE16(AL_, NTL_, WGN_, NYG_)                                                         \
         R4D_EMIT(stream,                                                                       \
                  (moe_gemm_bf16_kernel<kPrefillRows / 16, NTL_, 2, WGN_, false, AL_, true>),    \
-                 dim3(gx, NYG_), dim3(2 * WGN_ * kWave), 0,                                      \
+                 dim3(r4d_cliff_rows(gx, NYG_, 2 * WGN_), NYG_), dim3(2 * WGN_ * kWave), 0,      \
                  (const uint16_t*)A->data, tab, w_s0,                                            \
                  (const int32_t*)sorted->data, (const int32_t*)off->data,                        \
                  (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N, (uint32_t)K,                      \

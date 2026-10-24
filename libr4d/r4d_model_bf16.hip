@@ -685,7 +685,9 @@ static int embed_lookup_q_emit(const int32_t* tok, const void* wte, bool q, cons
     const bool quad = n_embd % 4 == 0 && x_ld % 4 == 0 && r4d_aligned(x, 8) &&
                       r4d_aligned(wte, q ? 4 : 8);
     const uint64_t threads = (uint64_t)M * (uint64_t)(quad ? n_embd / 4 : n_embd);
-    const dim3 grid((uint32_t)((threads + kThreads - 1) / kThreads));
+    /* Stepped past the full-card cliff (r4d_cliff_rows): the n-gram gather of 101 or 102 tokens
+     * is 253 or 255 workgroups of eight waves. A thread past the last entry leaves at the head. */
+    const dim3 grid(r4d_cliff_rows((uint32_t)((threads + kThreads - 1) / kThreads), 1, kWaves));
 #define R4D_ELQ(V, Q)                                                                             \
     R4D_EMIT(stream, (embed_lookup_q_kernel<V, Q>), grid, dim3(kThreads), 0, tok, wte, sc,      \
              (uint32_t)(sc_f32 ? 1u : 0u), x, (uint32_t)M, (uint32_t)n_embd, (int32_t)n_vocab,   \

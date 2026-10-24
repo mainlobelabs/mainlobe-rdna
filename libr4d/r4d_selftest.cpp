@@ -19526,18 +19526,18 @@ static void qsa_select_wide_case(const Plugin& pl) {
  * back to the single-workgroup kernel. `nb` is over four thousand so the chunk threshold is
  * crossed, and the scores come from a small set so ties (lowest block index first, by prefix
  * count) are everywhere. */
-static void qsa_select_split_one(const Plugin& pl, const char* what, int64_t S, int64_t per) {
+static void qsa_select_split_one(const Plugin& pl, const char* what, int64_t S, int64_t per,
+                                 int64_t nb = 20001, int64_t n = 19000) {
     const RadKernelInfo* r = find(pl, "qsa_select_i32");
     if (!r) { ok(what, false, "row absent"); return; }
 
-    const int64_t M = S * per, nb = 20001, topk = 512, ratio = 4, pages = 8192;
+    const int64_t M = S * per, topk = 512, ratio = 4, pages = 8192;
     std::vector<float>   sc((size_t)(M * nb));
     /* One table per sequence with different live counts: the chunk pass reads both per sequence
      * while its grid is indexed by query. `per` is a sequence's query rows (`1 + n_spec` at
      * decode). */
     std::vector<int32_t> bt((size_t)(S * nb)), nc((size_t)S), pos((size_t)M),
                          cuh((size_t)(S + 1));
-    const int64_t n = 19000;
     for (int64_t s = 0; s < S; ++s) {
         const int64_t ns = n - s * 1300;             /* live blocks; one page in 64 is dead */
         nc[(size_t)s] = (int32_t)ns;
@@ -19549,7 +19549,7 @@ static void qsa_select_split_one(const Plugin& pl, const char* what, int64_t S, 
             pos[(size_t)(s * per + j)] = (int32_t)(ns * ratio + j - 2);
     }
     cuh[(size_t)S] = (int32_t)M;
-    /* Only 96 distinct scores over 19000 blocks, so the tie rule decides the answer. */
+    /* Only 96 distinct scores over thousands of live blocks, so the tie rule decides the answer. */
     for (int64_t m = 0; m < M; ++m)
         for (int64_t b = 0; b < nb; ++b)
             sc[(size_t)(m * nb + b)] = (float)(((b * 31 + m * 17) % 96)) * 0.125f;
@@ -24944,6 +24944,11 @@ static void device_phase(const Plugin& pl) {
         qsa_select_split_one(pl, "qsa_select split across chunks vs the same launch unsplit",
                              1, 4);
         qsa_select_split_one(pl, "qsa_select split, two sequences of four draft rows", 2, 4);
+        /* Eight sequences' verify over 13001 blocks: four chunks, so the chunk pass is 4 x 32
+         * workgroups of sixteen waves, one full card, which the launcher steps past
+         * (r4d_cliff_rows). */
+        qsa_select_split_one(pl, "qsa_select split, 32 rows x 4 chunks (past the full-card cliff)",
+                             8, 4, 13001, 12500);
         qsa_select_few_live_case(pl);
     }
 
@@ -25127,6 +25132,10 @@ static void device_phase(const Plugin& pl) {
         };
         for (const MoeW4Shape& sh : kShapes) {
             moe_w4_gemm(pl, 24, sh);
+            /* 120 routed rows: on the decode-band gate/up shapes (300 and 640 experts) the (tile,
+             * run) grid is 128 x 4 workgroups of four waves, one full card, which the launcher
+             * steps past (r4d_cliff_rows). */
+            moe_w4_gemm(pl, 120, sh);
             moe_w4_gemm(pl, 200, sh);
             moe_w4_gemm(pl, 600, sh);
             for (const int sub : { 2, 4 })
@@ -25202,6 +25211,9 @@ static void device_phase(const Plugin& pl) {
          * at depth 3 (T 40), then five, sixteen and nineteen, either side of both of the rule's
          * column-tile thresholds. */
         moe_down_dec_case(pl, kMoeDnShapes[0], "w4nl64a8h", { 40, 200, 640, 760 });
+        /* 95 routed rows: 101 run-tile slots and the zeroing block are 102 x 5 workgroups of four
+         * waves, 2040 waves, which the launcher steps past (r4d_cliff_rows). */
+        moe_down_dec_case(pl, kMoeDnShapes[0], "w4nl64a8h", { 95 });
         for (const char* dt : { "w4a8", "w4nl64a8h", "w4nl32a8h", "w5nl64a8h" })
             moe_down_dec_case(pl, kMoeDnShapes[1], dt, { 40, 96 });
     }

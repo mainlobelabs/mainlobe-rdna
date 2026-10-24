@@ -1030,13 +1030,21 @@ __global__ __launch_bounds__(kTopkThreads) void merge_topk_kernel(
 
 static uint32_t host_pow2(uint32_t v) { uint32_t p = 1; while (p < v) p <<= 1; return p; }
 
+/* The vocabulary blocks a row of sample_temp and sample_mask: at most 256, which over a 124160-wide
+ * shard is 256 workgroups of eight waves, so every row is exactly one full card and every launch
+ * sits on the full-card cliff (r4d_cliff_rows). The kernels stride the row by the grid, so one more
+ * block a row takes the launch past it with the same bytes. */
+static uint32_t cliff_gy(uint32_t gy, int M) {
+    return r4d_cliff_rows(gy > 256u ? 256u : gy, (uint32_t)M, kThreads / 32u);
+}
+
 static int r4d_sample_temp_f32(long lg, long params, int M, int n_vocab, int lg_ld,
                                    long stream) {
     if (!lg || !params) return R4D_NO(RAD_E_INVAL);
     if (M <= 0 || n_vocab <= 0) return R4D_NO(RAD_E_SHAPE);
     if (!lg_ld) lg_ld = n_vocab;
     const uint32_t gy = ((uint32_t)n_vocab + kThreads - 1) / kThreads;
-    hipLaunchKernelGGL(temp_kernel, dim3((uint32_t)M, gy > 256u ? 256u : gy), dim3(kThreads), 0,
+    hipLaunchKernelGGL(temp_kernel, dim3((uint32_t)M, cliff_gy(gy, M)), dim3(kThreads), 0,
                        (hipStream_t)stream, (float*)lg, (const SP*)params,
                        (uint32_t)n_vocab, (uint32_t)lg_ld);
     return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
@@ -1049,7 +1057,7 @@ static int r4d_sample_mask_f32(long lg, long params, long bitmask, int M, int n_
     if (!lg_ld) lg_ld = n_vocab;
     const uint32_t words = ((uint32_t)n_vocab + 31u) / 32u;
     const uint32_t gy = ((uint32_t)n_vocab + kThreads - 1) / kThreads;
-    hipLaunchKernelGGL(mask_kernel, dim3((uint32_t)M, gy > 256u ? 256u : gy), dim3(kThreads), 0,
+    hipLaunchKernelGGL(mask_kernel, dim3((uint32_t)M, cliff_gy(gy, M)), dim3(kThreads), 0,
                        (hipStream_t)stream, (float*)lg, (const SP*)params,
                        (const uint32_t*)bitmask, (uint32_t)n_vocab, (uint32_t)lg_ld, words,
                        (int32_t)mask_rows);
