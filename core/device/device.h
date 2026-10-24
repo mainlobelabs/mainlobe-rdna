@@ -318,6 +318,20 @@ struct DeviceBackend {
     int     (*stream_gate)(RadStream s, void** gate);
     int     (*gate_open)(void* gate);
     int64_t (*gate_room)(RadStream s);
+
+    /* ---- MAINLOBE: the kernel timeline (core/device/timeline.h, mainlobe/TIMELINE.md). Null on a
+     * backend whose packets carry no timestamps; RADIANCE_TIMELINE is then refused at startup.
+     *
+     * `tl_open` makes card `device`'s timeline signals, one per record of the capture tl::begin
+     * made. `tl_name` names a queue in the files (`role` a string that outlives the queue; `lane`
+     * 0 or 1 for a rank's lanes, -1 otherwise). `tl_collect` waits up to `timeout_ms` for the
+     * card's recorded packets to complete, converts their times to ns on the system clock, names
+     * their queues and kernels, and returns the system timestamp frequency in `ts_freq`.
+     * `tl_close` releases the card's signals once nothing can still complete them. */
+    int     (*tl_open)(int device, int64_t cap);
+    int     (*tl_name)(RadStream s, int lane, const char* role);
+    int     (*tl_collect)(int device, int timeout_ms, int64_t* ts_freq);
+    void    (*tl_close)(int device);
 };
 
 
@@ -335,6 +349,14 @@ int     tape_diff(RadTape a, RadTape b, std::string* why);
 void    tape_destroy(RadTape t);
 int     tape_record(RadTape t, int i, int* kind, uint32_t* queue);
 int     tape_set_overlap(RadTape t, int i, bool on);
+
+/* MAINLOBE: the current backend's kernel timeline (DeviceBackend::tl_*); RAD_E_UNSUPPORTED from
+ * one that has none, and tl_name_stream does nothing there. */
+bool    tl_supported();
+int     tl_open_card(int device, int64_t cap);
+int     tl_name_stream(RadStream s, int lane, const char* role);
+int     tl_collect_card(int device, int timeout_ms, int64_t* ts_freq);
+void    tl_close_card(int device);
 
 /* The current backend's DeviceBackend::peer_access. */
 int     dev_peer_access(int self, int peer);

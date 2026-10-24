@@ -5,6 +5,7 @@
 #include "ctx.h"
 #include "xp_state.h"
 #include "../device/device.h"
+#include "../device/timeline.h"
 
 #include <algorithm>
 #include <cstring>
@@ -44,6 +45,8 @@ int Ctx::init(const CtxDesc& d) {
         RAD_TRY(rad_stream_create(&stream_, 0));
         own_stream_ = true;
     }
+    /* MAINLOBE kernel timeline: the files name the lanes (core/device/timeline.h). */
+    if (tl::on()) (void)tl_name_stream(stream_, 0, "lane0");
 
     /* The second lane is created lazily; see lane_init(). */
 
@@ -870,6 +873,7 @@ int Ctx::lane_init() {
     RAD_TRY(rad_dev_set(device_));
     RAD_TRY(rad_stream_create(&lane1_, 0));
     own_lane1_ = true;
+    if (tl::on()) (void)tl_name_stream(lane1_, 1, "lane1");     /* MAINLOBE kernel timeline */
     /* Local scope: a lane join only orders this card's two queues. */
     for (int i = 0; i < 2; ++i)
         if (!lane_ev_[i]) RAD_TRY(rad_event_create_local(&lane_ev_[i]));
@@ -1314,6 +1318,11 @@ int Ctx::run_step(const RadBatch* b) {
         RAD_WARN("Ctx::run_step: no architecture step function was installed");
         return RAD_E_STATE;
     }
+    /* MAINLOBE kernel timeline: this pass's step and kind label what this thread issues from here,
+     * the stager's copies and the sampler chain behind the pass included (device/timeline.h). */
+    if (tl::on())
+        tl::set_pass(tl::Pass{ b->step, (int32_t)b->n_tok, (int32_t)b->n_seq, (int8_t)b->draft_pass,
+                               tl::pass_kind(b->phase, b->draft_pass, b->n_spec) });
 
     /* Before the residency sync, which carries any weights a declining stager gave back into the
      * tables (runtime/stager.h). */

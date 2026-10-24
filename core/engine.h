@@ -505,6 +505,13 @@ private:
      * The definition explains why a step is the unit. */
     void tiering_dispatch(Rank& r, int step);
     void rank_loop(int rank);
+
+    /* MAINLOBE kernel timeline (RADIANCE_TIMELINE, engine_timeline.cpp): opened at bring-up once the
+     * ranks have their cards; after each committed step, the window's end collects the cards'
+     * records and writes one file a rank; `partial` when the engine stops inside the window. */
+    int  timeline_open();
+    void timeline_step(int step);
+    void timeline_write(bool partial);
 };
 
 }  /* namespace rad */

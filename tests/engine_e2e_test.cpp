@@ -727,6 +727,24 @@ TEST(a_checkpoint_store_the_host_cannot_hold_is_refused_at_startup) {
     CHECK(named);
 }
 
+/* MAINLOBE kernel timeline (RADIANCE_TIMELINE, core/device/timeline.h): it times the AQL backend's
+ * own packets, so the host backend refuses it at startup by name, as it does a malformed value,
+ * both before anything loads. Unset, it is every other case here. */
+TEST(the_kernel_timeline_is_refused_where_no_packet_is_timed) {
+    World& w = world();
+    REQUIRE(w.ok);
+    for (const char* v : { "RADIANCE_TIMELINE=4", "RADIANCE_TIMELINE=4,x" }) {
+        const Ran r = radiance(w.qwen35, { "--host", "127.0.0.1", "--port", "0" }, { v }, 120);
+        const bool named = has(r.log, std::string(v).back() == 'x' ? "is not N[,SKIP]"
+                                                                   : "needs the AQL backend");
+        if (r.status == 0 || r.status == 124 || !named)
+            fprintf(stderr, "    %s: exited %d:\n%s\n", v, r.status, tail(r.log, 20).c_str());
+        CHECK(r.status != 0);
+        CHECK(r.status != 124);
+        CHECK(named);
+    }
+}
+
 /* Two ranks split heads, the FFN and the vocabulary, and sum partial products in an all-reduce,
  * so the rounding differs from one rank's; anything more than rounding is a wrong column or row
  * (a rank's logits read at another rank's vocabulary offset score near chance). */

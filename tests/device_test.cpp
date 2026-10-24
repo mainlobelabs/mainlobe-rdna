@@ -11,13 +11,16 @@
 #include "device/aql.h"
 #include "device/device.h"
 #include "device/directio.h"
+#include "device/timeline.h"
 #include "sched/advance.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1268,6 +1271,275 @@ TEST(events_behind_a_gate_leave_the_hosts_submission_time_out) {
     }
     CHECK(open_ms >= 15.0f);
     CHECK(gated_ms < 10.0f);
+}
+
+/* ------------------------------------------------------------------ the kernel timeline (MAINLOBE)
+ *
+ * RADIANCE_TIMELINE (core/device/timeline.h, mainlobe/TIMELINE.md): while a recorded step is
+ * issued, every packet gets a completion signal, which the packet processor stamps with its begin
+ * and end. The cases below run on a card (device_test_card); they print what they measure, since
+ * the cost of those signals is the timeline's main open question. */
+namespace {
+
+namespace tl = rad::tl;
+
+/* A capture of `cap` packets on device 0, recording this thread from here. */
+bool tl_start(int64_t cap) {
+    tl::Config c;
+    c.on = true;
+    c.n = 1;
+    c.skip = 0;
+    c.cap = cap;
+    if (tl::begin(c, { 0 }) != RAD_OK) return false;
+    if (rad::tl_open_card(0, cap) != RAD_OK) {
+        tl::end();
+        return false;
+    }
+    tl::arm();
+    tl::set_pass(tl::Pass{ 0, 1, 1, 0, tl::kVerify });
+    return tl::want();
+}
+
+/* Stops recording and collects device 0's records; `tl_drop` then releases them. */
+const tl::Card* tl_collect() {
+    tl::stop(false);
+    int64_t freq = 0;
+    if (rad::tl_collect_card(0, 3000, &freq) != RAD_OK || freq <= 0) return nullptr;
+    return tl::card(0);
+}
+
+void tl_drop() {
+    rad::tl_close_card(0);
+    tl::end();
+}
+
+/* Device 0's records on queue `role`, in queue order. */
+std::vector<const tl::Rec*> tl_queue(const tl::Card& c, const char* role) {
+    uint32_t id = UINT32_MAX;
+    for (const tl::Queue& q : c.queues)
+        if (q.role == role) id = q.id;
+    std::vector<const tl::Rec*> v;
+    for (int64_t i = 0; i < std::min(c.cap, c.n.load()); ++i)
+        if (c.rec[i].q == id) v.push_back(&c.rec[i]);
+    std::sort(v.begin(), v.end(),
+              [](const tl::Rec* a, const tl::Rec* b) { return a->idx < b->idx; });
+    return v;
+}
+
+bool timed(const tl::Rec* r) { return r->st.load() == tl::stTimed && r->e >= r->b && r->b > 0; }
+
+double median(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
+
+}  // namespace
+
+TEST(the_timeline_needs_a_backend_that_times_its_packets) {
+    if (!rad::device_is_host()) {
+        CHECK(rad::tl_supported());
+        return;
+    }
+    CHECK(!rad::tl_supported());
+    CHECK_EQ(rad::tl_open_card(0, 16), RAD_E_UNSUPPORTED);
+    Stream st;
+    CHECK_EQ(rad::tl_name_stream(st.s, 0, "lane0"), RAD_E_UNSUPPORTED);
+}
+
+/* A chain of known kernels on one queue and a join to a second: each packet timed, begin before
+ * end, and a dependent packet beginning after the one before it ended, on its queue and across the
+ * join. A dependent packet that begins before its predecessor ends would mean the processor stamps
+ * the begin before it waits for the barrier bit, and TIMELINE.md's reading of a gap is wrong. */
+TEST(the_timeline_times_a_chain_of_kernels_in_order_on_one_card) {
+    if (rad::device_is_host()) SKIP("a card only: the host backend times no packets");
+    const int64_t big = 8 << 20, small = 4096;
+    constexpr int kCopies = 8;
+    Stream a, b;
+    DevBuf<uint8_t> d0(big, RAD_MEM_DEVICE), d1(big, RAD_MEM_DEVICE), d2(small, RAD_MEM_DEVICE);
+    REQUIRE(d0 && d1 && d2);
+    Event ev;
+    CHECK_OK(rad::tl_name_stream(a.s, 0, "lane0"));
+    CHECK_OK(rad::tl_name_stream(b.s, 1, "lane1"));
+    REQUIRE(tl_start(4096));
+    CHECK_OK(rad_memset_async(d0, 1, big, a.s));
+    for (int i = 0; i < kCopies; ++i)
+        CHECK_OK(rad_memcpy_async(i & 1 ? d0.p : d1.p, i & 1 ? d1.p : d0.p, big, a.s));
+    CHECK_OK(rad_event_record(ev.e, a.s));
+    CHECK_OK(rad_event_wait(b.s, ev.e));
+    CHECK_OK(rad_memcpy_async(d2, d1, small, b.s));
+    CHECK_OK(rad_stream_sync(b.s));
+    CHECK_OK(rad_stream_sync(a.s));
+    const tl::Card* c = tl_collect();
+    REQUIRE(c != nullptr);
+    /* The drains' times are copied from their signals' raw ticks, the rest read through the
+     * runtime, which checks the raw conversion on every one of them. */
+    CHECK_EQ(c->raw_mismatch, (int64_t)0);
+    CHECK_EQ(c->untimed, (int64_t)0);
+    const std::vector<const tl::Rec*> qa = tl_queue(*c, "lane0"), qb = tl_queue(*c, "lane1");
+    /* lane0: the fill, the copies, the record, the drain; lane1: the wait, the copy, the drain. */
+    REQUIRE_EQ(qa.size(), (size_t)kCopies + 3);
+    REQUIRE_EQ(qb.size(), (size_t)3);
+    int kernels = 0;
+    for (const tl::Rec* r : qa) {
+        CHECK(timed(r));
+        if (r->pk == tl::kKernel) {
+            ++kernels;
+            const auto k = c->kname.find(r->kobj);
+            CHECK(k != c->kname.end());
+            if (k != c->kname.end())
+                CHECK(k->second.rfind("aql_copy", 0) == 0 || k->second.rfind("aql_fill", 0) == 0);
+        }
+    }
+    CHECK_EQ(kernels, kCopies + 1);
+    CHECK(qa[kCopies + 1]->pk == tl::kBarrier && qa[kCopies + 1]->what == tl::wRecord);
+    CHECK(qa[kCopies + 2]->what == tl::wDrain);
+    CHECK(qb[0]->what == tl::wWait && qb[1]->pk == tl::kKernel && qb[2]->what == tl::wDrain);
+    for (const tl::Rec* r : qb) CHECK(timed(r));
+    double worst = 1e30;
+    std::vector<double> dur, gap;
+    for (size_t i = 0; i + 1 < qa.size(); ++i) {
+        if (!timed(qa[i]) || !timed(qa[i + 1])) continue;
+        const double g = (double)(qa[i + 1]->b - qa[i]->e);
+        worst = std::min(worst, g);
+        if (qa[i]->pk == tl::kKernel) dur.push_back((double)(qa[i]->e - qa[i]->b));
+        if (qa[i]->pk == tl::kKernel && qa[i + 1]->pk == tl::kKernel) gap.push_back(g);
+    }
+    CHECK(worst >= -500.0);                       /* ns: dependent packets do not overlap */
+    for (double d : dur) CHECK(d > 0.0);
+    const tl::Rec* last = qa[kCopies];            /* the last copy on lane0 */
+    CHECK(qb[0]->e + 500 >= qa[kCopies + 1]->e);  /* the wait ends once the record has */
+    CHECK(qb[1]->b + 500 >= last->e);             /* the joined copy starts after lane0's last */
+    std::fprintf(stderr, "    timeline: %zu + %zu packets on two queues; an 8 MiB copy %.1f us, a "
+                         "dependent gap %.2f us (median), the smallest begin-after-end %.2f us\n",
+                 qa.size(), qb.size(), median(dur) / 1e3, median(gap) / 1e3, worst / 1e3);
+    tl_drop();
+}
+
+/* What a timeline signal costs a dependent launch: back-to-back 16-byte fills behind a gate, timed
+ * by two events, without and with the timeline (best of three each). The timeline's own view of
+ * the same fills splits each launch into its packet's interval and the gap after it. */
+TEST(a_timeline_signal_costs_little_per_dependent_launch) {
+    if (rad::device_is_host()) SKIP("a card only: the host backend times no packets");
+    constexpr int kLaunches = 1000;
+    Stream st;
+    DevBuf<uint8_t> a(16, RAD_MEM_DEVICE);
+    REQUIRE(a);
+    Event e0, e1;
+    double us[2] = { 1e30, 1e30 }, in_pkt = 0, after = 0;
+    for (int on = 0; on < 2; ++on)
+        for (int rep = 0; rep < 3; ++rep) {
+            if (on) REQUIRE(tl_start(kLaunches + 64));
+            void* gate = nullptr;
+            REQUIRE_EQ(rad_stream_gate(st.s, &gate), RAD_OK);
+            REQUIRE(rad_gate_room(st.s) >= kLaunches + 2);
+            CHECK_OK(rad_event_record(e0.e, st.s));
+            for (int i = 0; i < kLaunches; ++i) CHECK_OK(rad_memset_async(a, i & 0xff, 16, st.s));
+            CHECK_OK(rad_event_record(e1.e, st.s));
+            CHECK_OK(rad_gate_open(gate));
+            CHECK_OK(rad_stream_sync(st.s));
+            float ms = 0.0f;
+            CHECK_OK(rad_event_elapsed_ms(e0.e, e1.e, &ms));
+            const double per = (double)ms * 1e3 / kLaunches;
+            if (on) {
+                const tl::Card* c = tl_collect();
+                REQUIRE(c != nullptr);
+                std::vector<double> in, gap;
+                const tl::Rec* prev = nullptr;
+                int fills = 0, timed_fills = 0;
+                for (int64_t i = 0; i < std::min(c->cap, c->n.load()); ++i) {
+                    const tl::Rec* r = &c->rec[i];
+                    if (r->pk != tl::kKernel) continue;
+                    ++fills;
+                    if (!timed(r)) continue;
+                    ++timed_fills;
+                    in.push_back((double)(r->e - r->b));
+                    if (prev) gap.push_back((double)(r->b - prev->e));
+                    prev = r;
+                }
+                CHECK_EQ(fills, kLaunches);
+                CHECK_EQ(timed_fills, kLaunches);
+                if (per < us[1]) {
+                    in_pkt = median(in) / 1e3;
+                    after = median(gap) / 1e3;
+                }
+                tl_drop();
+            }
+            us[on] = std::min(us[on], per);
+        }
+    std::fprintf(stderr, "    timeline: %d dependent 16-byte fills, %.2f us a launch without timeline "
+                         "signals, %.2f with (%+.2f); with them a fill's packet spans %.2f us and "
+                         "%.2f us pass before the next begins (medians)\n",
+                 kLaunches, us[0], us[1], us[1] - us[0], in_pkt, after);
+    CHECK(us[1] - us[0] < 5.0);                   /* gross only: the number is the result */
+}
+
+/* A played tape leaves up to kTapeOverlapRun independent dispatches without the barrier bit, so
+ * the processor may run them together. If a completion signal made it wait for each one's end, the
+ * timeline would serialise what it measures. Six one-workgroup link copies, each latency-bound, are
+ * timed played ordered and unordered, without and with the timeline. */
+TEST(played_unordered_dispatches_still_overlap_with_timeline_signals) {
+    if (rad::device_is_host()) SKIP("a card only: played tapes are the AQL backend's");
+    if (!rad::tape_supported()) SKIP("this backend records no passes");
+    constexpr int kCopies = rad::kTapeOverlapRun;
+    constexpr int64_t kBytes = 1 << 20;
+    Stream st;
+    DevBuf<uint8_t> host(kCopies * kBytes, RAD_MEM_HOST_PINNED);
+    DevBuf<uint8_t> dev(kCopies * kBytes, RAD_MEM_DEVICE);
+    REQUIRE(host && dev);
+    std::memset(host, 3, (size_t)(kCopies * kBytes));
+    REQUIRE_EQ(rad::tape_begin(), RAD_OK);
+    for (int i = 0; i < kCopies; ++i)
+        CHECK_OK(rad_memcpy_async(dev.p + i * kBytes, host.p + i * kBytes, kBytes, st.s));
+    rad::RadTape t = rad::tape_end(true);
+    REQUIRE(t != nullptr);
+    REQUIRE_EQ(rad::tape_len(t), kCopies);
+    CHECK_OK(rad_stream_sync(st.s));
+    Event e0, e1;
+    double us[2][2] = { { 1e30, 1e30 }, { 1e30, 1e30 } };    /* [unordered][timeline] */
+    int overlapping = -1;
+    for (int ov = 0; ov < 2; ++ov) {
+        for (int i = 1; i < kCopies; ++i) CHECK_OK(rad::tape_set_overlap(t, i, ov == 1));
+        for (int on = 0; on < 2; ++on)
+            for (int rep = 0; rep < 3; ++rep) {
+                if (on) REQUIRE(tl_start(64));
+                CHECK_OK(rad_event_record(e0.e, st.s));
+                CHECK_OK(rad::tape_play(t, 0, kCopies));
+                CHECK_OK(rad_event_record(e1.e, st.s));
+                CHECK_OK(rad_stream_sync(st.s));
+                float ms = 0.0f;
+                CHECK_OK(rad_event_elapsed_ms(e0.e, e1.e, &ms));
+                us[ov][on] = std::min(us[ov][on], (double)ms * 1e3);
+                if (on) {
+                    const tl::Card* c = tl_collect();
+                    REQUIRE(c != nullptr);
+                    std::vector<const tl::Rec*> k;
+                    for (int64_t i = 0; i < std::min(c->cap, c->n.load()); ++i)
+                        if (c->rec[i].pk == tl::kKernel) k.push_back(&c->rec[i]);
+                    CHECK_EQ(k.size(), (size_t)kCopies);
+                    for (const tl::Rec* r : k) CHECK(timed(r));
+                    for (size_t i = 0; i < k.size(); ++i)
+                        CHECK_EQ((int)k[i]->ordered, i == 0 || ov == 0 ? 1 : 0);
+                    /* Copies running at once: how many begin before the first one ends. */
+                    if (ov == 1 && k.size() == (size_t)kCopies) {
+                        int n = 0;
+                        for (const tl::Rec* r : k) n += r->b < k[0]->e;
+                        overlapping = std::max(overlapping, n);
+                    }
+                    tl_drop();
+                }
+            }
+    }
+    rad::tape_destroy(t);
+    std::fprintf(stderr, "    timeline: a played tape of %d one-workgroup 1 MiB link copies: ordered "
+                         "%.0f us, unordered %.0f us without timeline signals; with them %.0f and "
+                         "%.0f us, %d copies begun before the first ended\n",
+                 kCopies, us[0][0], us[1][0], us[0][1], us[1][1], overlapping);
+    if (us[1][0] < 0.7 * us[0][0])
+        CHECK(us[1][1] < 0.7 * us[0][1]);              /* the overlap survives */
+    else
+        std::fprintf(stderr, "    timeline: the copies did not overlap even without signals; "
+                             "nothing to compare\n");
 }
 
 /* A pitched copy is ordered behind the copies before it like any other, and either pitch shorter
