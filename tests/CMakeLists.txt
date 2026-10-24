@@ -484,7 +484,7 @@ else()
   endif()
 endif()
 if(R4D_EMU_BUILT)
-                ${R4D_EMU}/test_cliff.cpp ${R4D_EMU}/test_hcread.cpp)
+  foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec argemm cliff hcread)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The attention cases take about 11 s, 7 of them in the two long prefills on the WMMA kernel,
@@ -495,7 +495,7 @@ if(R4D_EMU_BUILT)
   endforeach()
   set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
-                ${R4D_EMU}/test_cliff.cpp ${R4D_EMU}/test_hcread.cpp)
+                       r4d_emu_spec r4d_emu_argemm r4d_emu_cliff r4d_emu_hcread
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can
   # load one -- expand bit for bit, shrink to its bound. kda_update is held to libref's within
