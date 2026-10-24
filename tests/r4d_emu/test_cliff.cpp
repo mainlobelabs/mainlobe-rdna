@@ -1,5 +1,5 @@
-/* tests/r4d_emu: launches stepped past the R9700's full-card cliff (r4d_cliff_rows, r4d_common.h),
- * on the host SIMT emulator.
+/* tests/r4d_emu: launches stepped past the R9700's full-card cliff (r4d_cliff_rows, r4d_common.h)
+ * and the loads-first row copies of embed_lookup and gather_rows, on the host SIMT emulator.
  *
  * r4d_cliff_rows is held to its contract over every shape libr4d calls it with: the count it
  * returns is the first at or past `rows` whose wavefronts clear the window (the last 32 below each
@@ -14,7 +14,14 @@
  *     (128 x 12 workgroups of four waves) and down at 240 (256 x 20), against the uniform prefill
  *     grid of the same launcher;
  *   embed_lookup_q, 101 and 102 tokens of sixteen n-gram rows (253 and 255 workgroups), against
- *     the table decoded on the host. */
+ *     the table decoded on the host.
+ *
+ * embed_lookup and gather_rows: the vector form (16-byte rows, every load of a lane before its
+ * first store) against the copy made on the host, at the decode widths (2560 and 10240), a single
+ * vector and a row too wide for the form (the element loop's), with ids off the rank's shard,
+ * indices past the source and negative ones (zero rows), pitched rows whose padding must survive,
+ * and 256 rows (padded past the cliff). An odd pitch takes the element loop, held to the same
+ * copy, and the kernel that ran is checked by name. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
 #include "r4d_plugin.h"
@@ -324,6 +331,103 @@ void embed_q() {
     }
 }
 
+/* ------------------------------------------------------------------ the row copies */
+void embed_rows() {
+    const int V = 600, voff = 300;
+    std::normal_distribution<float> d(0.f, 1.f);
+    std::uniform_int_distribution<int> id(-5, 950);
+    for (const int n : { 2560, 8, 16392 }) {
+        std::vector<uint16_t> tab((size_t)V * n);
+        for (auto& v : tab) v = f2b(d(rng));
+        for (const int ld_pad : { 0, 8, 1 }) {
+            for (const int M : { 1, 4, 32, 256 }) {
+                if (n == 16392 && M > 4) continue;
+                const int ld = n + ld_pad, R = M + 2;
+                std::vector<int32_t> tok((size_t)M);
+                for (auto& v : tok) v = id(rng);
+                tok[0] = voff + 7;                          /* at least one on the shard */
+                std::vector<uint16_t> x((size_t)R * ld, kSent);
+                std::vector<RadParam> p = { pint("n_embd", n), pint("n_vocab", V),
+                                            pint("vocab_offset", voff), pstr("dtype", "bf16") };
+                std::vector<RadTensor> t = { ten(tok.data(), RAD_I32, { M }, { 1 }),
+                                             ten(tab.data(), RAD_BF16, { V, n }, { n, 1 }),
+                                             ten(x.data(), RAD_BF16, { M, n }, { ld, 1 }) };
+                const int rc = call(r4d_rad_embed_lookup, t, p);
+                const std::string k = emu_last_kernel;
+                const unsigned gx = emu_last_grid.x;
+                const bool vec = ld % 8 == 0 && n % 8 == 0 && n / 8 <= 8 * 256;
+                const std::string tag = "embed_lookup n=" + std::to_string(n) + " ld=" +
+                                        std::to_string(ld) + " M=" + std::to_string(M);
+                check(rc == RAD_OK, tag + ": launches");
+                check((k.find("embed_lookup_v_kernel") != std::string::npos) == vec,
+                      tag + ": took the " + (vec ? "vector form" : "element loop") + " (" + k + ")");
+                check(!vec || gx == r4d_cliff_rows((uint32_t)M, 1, 8),
+                      tag + ": grid " + std::to_string(gx));
+                bool ok = true;
+                for (int m = 0; m < R && ok; ++m)
+                    for (int j = 0; j < ld; ++j) {
+                        const size_t o = (size_t)m * ld + j;
+                        uint16_t want = kSent;
+                        if (m < M && j < n) {
+                            const int e = tok[(size_t)m] - voff;
+                            want = e < 0 || e >= V ? 0 : tab[(size_t)e * n + j];
+                        }
+                        if (x[o] != want) { ok = false; break; }
+                    }
+                check(ok, tag + ": == the host copy, zero rows off the shard, the rest untouched");
+            }
+        }
+    }
+}
+
+void gather() {
+    std::normal_distribution<float> d(0.f, 1.f);
+    std::uniform_int_distribution<int> pick(-3, 44);
+    const int S = 40;
+    for (const int n : { 10240, 2560, 8, 16392 }) {
+        for (const int ld_pad : { 8, 0, 3 }) {
+            const int xld = n + 16;
+            std::vector<uint16_t> x((size_t)S * xld);
+            for (auto& v : x) v = f2b(d(rng));
+            for (const int M : { 1, 4, 32, 256 }) {
+                if (n >= 10240 && M > 32) continue;
+                const int yld = n + ld_pad, R = M + 2;
+                std::vector<int32_t> idx((size_t)M);
+                for (auto& v : idx) v = pick(rng);
+                idx[0] = 3;
+                std::vector<uint16_t> y((size_t)R * yld, kSent);
+                std::vector<RadParam> p = { pint("n", n), pstr("dtype", "bf16") };
+                std::vector<RadTensor> t = { ten(x.data(), RAD_BF16, { S, n }, { xld, 1 }),
+                                             ten(idx.data(), RAD_I32, { M }, { 1 }),
+                                             ten(y.data(), RAD_BF16, { M, n }, { yld, 1 }) };
+                const int rc = call(r4d_rad_gather_rows, t, p);
+                const std::string k = emu_last_kernel;
+                const unsigned gx = emu_last_grid.x;
+                const bool vec = yld % 8 == 0 && n % 8 == 0 && n / 8 <= 8 * 256;
+                const std::string tag = "gather_rows n=" + std::to_string(n) + " yld=" +
+                                        std::to_string(yld) + " M=" + std::to_string(M);
+                check(rc == RAD_OK, tag + ": launches");
+                check((k.find("gather_rows_v_kernel") != std::string::npos) == vec,
+                      tag + ": took the " + (vec ? "vector form" : "element loop") + " (" + k + ")");
+                check(!vec || gx == r4d_cliff_rows((uint32_t)M, 1, 8),
+                      tag + ": grid " + std::to_string(gx));
+                bool ok = true;
+                for (int m = 0; m < R && ok; ++m)
+                    for (int j = 0; j < yld; ++j) {
+                        const size_t o = (size_t)m * yld + j;
+                        uint16_t want = kSent;
+                        if (m < M && j < n) {
+                            const int r = idx[(size_t)m];
+                            want = r < 0 || r >= S ? 0 : x[(size_t)r * xld + j];
+                        }
+                        if (y[o] != want) { ok = false; break; }
+                    }
+                check(ok, tag + ": == the host copy, zero rows past the source, the rest untouched");
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -337,6 +441,8 @@ int main() {
     moe_case(Moe{ 2560, 384, 2560, 256, 1, 256, 10, 240, 237, true }, 257,
              "moe_gemm_w4a8 down, 240 routed rows");
     embed_q();
+    embed_rows();
+    gather();
     std::printf("%s: %d of %d checks failed\n", fails ? "FAIL" : "PASS", fails, checks);
     return fails ? 1 : 0;
 }

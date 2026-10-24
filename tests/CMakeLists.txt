@@ -401,7 +401,8 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
 # argemm: MAINLOBE's ar_gemm_hc_write (the int8 narrow tile with the all-reduce + hc write
 # epilogue) on two emulated ranks, against the unfused chain and its f32 model.
 # cliff: MAINLOBE's launches stepped past the full-card cliff (r4d_cliff_rows) in the small model
-# ops and the MoE (r4d_model_bf16.hip, r4d_moe.hip), each against the same work clear of it.
+# ops and the MoE (r4d_model_bf16.hip, r4d_moe.hip), each against the same work clear of it, and the
+# loads-first row copies of embed_lookup and gather_rows.
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec argemm
                   cliff)
 set(R4D_EMU_BUILT OFF)
