@@ -115,6 +115,11 @@ inline unsigned __byte_perm(unsigned x, unsigned y, unsigned s) {
 #define __builtin_amdgcn_s_barrier() __syncthreads()
 #define __builtin_amdgcn_fence(...) ((void)0)
 #define __builtin_amdgcn_sched_barrier(m) ((void)0)
+/* r4d_ar_seq.h's push check (the 2-rank all-reduce family, PR #209) sleeps and times out on the
+ * card's 100 MHz wall clock. The fork's r4d_gemm_fp8a8.hip includes that header for its fused
+ * all-reduce, so the emulator sees these; nothing it runs reaches the check. */
+#define __builtin_amdgcn_s_sleep(n) ((void)0)
+inline unsigned long long wall_clock64() { return 0ull; }
 /* LDS atomics: fibers switch only at barriers, so a plain read-modify-write is indivisible */
 template <class T>
 inline T atomicAdd(T* p, T v) { const T o = *p; *p = o + v; return o; }
