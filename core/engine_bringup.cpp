@@ -3284,6 +3284,9 @@ int Engine::start() {
     RAD_TRY(plan());
     RAD_TRY(load_weights());
     RAD_TRY(configure_kv());
+    /* MAINLOBE kernel timeline (RADIANCE_TIMELINE): before the contexts, so their lanes are named
+     * and every recorded pass carries its ops. Nothing happens unless the variable is set. */
+    RAD_TRY(timeline_open());
 
     for (auto& r : ranks_) {
         LogRank lr(r->index);

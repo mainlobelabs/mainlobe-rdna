@@ -2,6 +2,7 @@
 #include "ctx.h"
 #include "xp_state.h"
 #include "rad_internal.h"
+#include "device/timeline.h"
 
 #include <algorithm>
 #include <chrono>
@@ -108,6 +109,7 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     }
     std::memset((void*)x->box, 0, sizeof(XpBox) * kXpGroups);
     std::memset(x->done, 0, 4 * kXpGroups);
+    if (tl::on()) (void)tl_name_stream(x->stream, -1, "xp");   /* MAINLOBE kernel timeline */
     x->layers.resize((size_t)nl);
     XpState* xs = x.get();
     x->thr = std::thread([this, xs] { xp_serve(*xs); });

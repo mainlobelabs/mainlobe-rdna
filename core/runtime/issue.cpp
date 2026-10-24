@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include "ctx.h"
 #include "device/device.h"
+#include "device/timeline.h"
 #include "wtab.h"
 
 #include <cstring>
@@ -918,6 +919,14 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     const bool host_paused = rec_ && dom == RAD_DOMAIN_HOST;
     if (host_paused) tape_pause(true);
     const int rec0 = rec_ && !host_paused ? tape_mark() : 0;
+
+    /* MAINLOBE kernel timeline: the dispatches this op's launch writes carry its handle, in a tape
+     * too, so a played pass is labelled as it was issued (core/device/timeline.h). */
+    struct TlOp {
+        bool on;
+        explicit TlOp(rad_op op) : on(tl::on()) { if (on) tl::t_op = (int32_t)op; }
+        ~TlOp() { if (on) tl::t_op = -1; }
+    } tl_op(h);
 
     /* In a staged pass a collective holds the card's link; the stager's copy lists yield meanwhile
      * (see rad_link_hold). Taken after every wait this op's operands put on the stream, so nothing

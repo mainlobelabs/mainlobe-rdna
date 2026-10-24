@@ -13,6 +13,7 @@
 #include "build/startup.h"
 #include "build/rad_build.h"
 #include "device/device.h"
+#include "device/timeline.h"
 #include "format/radfile.h"
 #include "gen_config.h"
 #include "sample/accept.h"
@@ -83,6 +84,8 @@ Engine::~Engine() {
      * landing in a freed arena is a GPU memory fault. */
     for (auto& r : ranks_)
         if (RadStream s = r->mover.transfer_stream()) (void)rad_stream_sync(s);
+    /* MAINLOBE kernel timeline: an engine stopped inside the window writes what it recorded. */
+    if (tl::on()) timeline_write(true);
     for (auto& r : ranks_) r->ctx.shutdown();
     step_state_fini();
     ranks_.clear();
@@ -452,6 +455,9 @@ int Engine::step_loop() {
         }
         idle = 0;
         if (t_on) phase_mark(PH_PLAN);
+        /* MAINLOBE kernel timeline: what this thread issues for the step between its passes (advances,
+         * read-backs, the step's end, the next step's upload) is the step's glue. */
+        if (tl::on()) tl::set_pass(tl::Pass{ b->step, 0, 0, 0, tl::kGlue });
 
         /* Zero freshly assigned recurrent slots before the step that reads them. The manager
          * records the grab but cannot write (StateClear in core/mem/kv.h); the list is empty except
@@ -776,6 +782,8 @@ int Engine::step_loop() {
         /* The step ends here, after its draft rounds, so step timing includes them
          * (Scheduler::step_finished). */
         sched_.step_finished();
+        /* MAINLOBE kernel timeline: after the window's last step, the capture is written. */
+        if (tl::on()) timeline_step(b->step);
         tier_tick();
         loan_tick(/*idle=*/false);
         const uint64_t now = rad_mono_ns();
