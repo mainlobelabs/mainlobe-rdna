@@ -1997,6 +1997,8 @@ void Builder::finish_layouts() {
                     const int st = ki->layout ? ki->layout(r.geom.params(), r.geom.n_params(),
                                                            operand, &w.enc, w.sel, t, w.n_sel, &L)
                                               : RAD_E_UNSUPPORTED;
+                    /* Reads the bytes uninterpreted (a prefetch): no claim (rad_abi.h). */
+                    if (st == RAD_LAYOUT_ANY) continue;
                     char enc[256];
                     rad_enc_format(&w.enc, enc, sizeof enc);
                     if (st == RAD_E_DTYPE) {

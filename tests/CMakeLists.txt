@@ -406,8 +406,10 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
 # loads-first row copies of embed_lookup and gather_rows.
 # hcread: MAINLOBE's hc_read in one launch (the tunable `launch` 1) against the split launches,
 # byte for byte, and the split launches against a host model of the read.
+# prefetch: the weight read beside the all-reduces (r4d_prefetch.hip, compiled into the test with
+# a stand-in for the tuned workgroup count): every word it should take once, nothing past it.
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec argemm
-                  cliff hcread)
+                  cliff hcread prefetch)
 set(R4D_EMU_BUILT OFF)
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   # No fiber switch for this ISA.
@@ -447,7 +449,7 @@ else()
                 ${R4D_EMU}/test_f32.cpp ${R4D_EMU}/test_mhc.cpp ${R4D_EMU}/test_fp8f32.cpp
                 ${R4D_EMU}/test_kda.cpp ${R4D_EMU}/test_moemx.cpp ${R4D_EMU}/test_mla.cpp
                 ${R4D_EMU}/test_moefuse.cpp ${R4D_EMU}/test_spec.cpp ${R4D_EMU}/test_argemm.cpp
-                ${R4D_EMU}/test_cliff.cpp ${R4D_EMU}/test_hcread.cpp)
+                ${R4D_EMU}/test_cliff.cpp ${R4D_EMU}/test_hcread.cpp ${R4D_EMU}/test_prefetch.cpp)
       get_filename_component(stem ${src} NAME_WE)
       set(lang "")
       if(src MATCHES "\\.hip$")
@@ -484,7 +486,7 @@ else()
   endif()
 endif()
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec argemm cliff hcread)
+  foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec argemm cliff hcread prefetch)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The attention cases take about 11 s, 7 of them in the two long prefills on the WMMA kernel,
@@ -495,7 +497,7 @@ if(R4D_EMU_BUILT)
   endforeach()
   set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
-                       r4d_emu_spec r4d_emu_argemm r4d_emu_cliff r4d_emu_hcread
+                       r4d_emu_spec r4d_emu_argemm r4d_emu_cliff r4d_emu_hcread r4d_emu_prefetch
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can
   # load one -- expand bit for bit, shrink to its bound. kda_update is held to libref's within

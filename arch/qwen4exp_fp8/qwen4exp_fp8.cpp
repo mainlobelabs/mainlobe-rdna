@@ -110,6 +110,9 @@ struct Layer {
     QsaIndexer   qsa;        /* full-attention layers only; inert when the checkpoint has none */
     GdnFP8       gdn;
     MoeFP8       mlp;
+    /* MAINLOBE RADIANCE_PREFETCH (declare_prefetch): the reads beside hc_mix's and hc_ffn's
+     * reducing writes; no read unless the deployment asks. */
+    PrefetchRead pf_mix{}, pf_ffn{};
 };
 
 struct Model {
@@ -196,6 +199,9 @@ struct Model {
     bool      pipe_cu_tried = false;
 
     std::vector<Layer> layers;
+    /* MAINLOBE RADIANCE_PREFETCH: the read beside the embedding's all-reduce, of the first
+     * connection's weights (declare_prefetch). */
+    PrefetchRead pf_embed{};
 
     rad_weight w_tok = 0, w_lm_head = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0, op_gather = 0, op_logits = 0;
@@ -258,6 +264,150 @@ static void block_slice(int64_t nb, int world, int64_t place, int64_t* lo, int64
     const int64_t b0 = place * base + std::min<int64_t>(place, extra);
     *lo = b0 * RAD_FP8_BLOCK;
     *hi = (b0 + base + (place < extra ? 1 : 0)) * RAD_FP8_BLOCK;
+}
+
+/* ============================== MAINLOBE: weight reads beside the all-reduces ==============================
+ *
+ * RADIANCE_PREFETCH (docs/GUIDE.md §8; rad_arch.h, prefetch_beside). At a decode step each trunk
+ * all-reduce leaves the card's memory idle for its round trip (through pinned host memory under
+ * --p2p off), and the kernels after it then stream their weights from memory. A read on the second
+ * lane in that window puts those weights' leading bytes in the 64 MB Infinity Cache. One read a
+ * window, in the order the kernels stream them, at most prefetch_budget() (20 MiB) in all; by
+ * target (prefetch_targets):
+ *
+ *   hc      beside each reducing write (ar_hc_write, ar_gather_hc_write) and the embedding's
+ *           all-reduce: the next connection's norm, gains and mixing matrices, 6.7 MB at E4M3 --
+ *           the feed-forward connection's beside the mixer's write, the next layer's attention
+ *           connection's (the final mixer's after the last layer) beside the feed-forward's;
+ *   in      after them in the read beside the feed-forward's write (and the embedding's): the
+ *           next layer's input projection, the delta net's in_proj_qkvz or the indexer's
+ *           projection and q_proj;
+ *   router  after them in the read beside the mixer's write: the router;
+ *   out     beside the recurrence or the attention, where no all-reduce is: the block's own out
+ *           projection, as upstream reads the 31B's down_proj beside its attention.
+ *
+ * hc_read is the first target: ~97 calls a step, 14-16 % of a step at one sequence, each a
+ * latency-bound stream of 6.7 MB of mixing matrices (~32 us a call profiled, ~200 GB/s). The MTP
+ * head takes the same reads beside its two writes and its attention. None at one rank (no
+ * all-reduce to sit beside), none where no library serves `prefetch`, none beside a write that
+ * runs the out projection itself (--fused-hc-ar's ar_gemm_hc_write has no push-landed check,
+ * #209), and none beside the all-reduce in front of the n-gram layer, whose PLE work, not the next
+ * connection, follows it. A read never waits on a copy: the trunk's weights stay in VRAM under
+ * expert-tiered placement. */
+static std::vector<rad_weight> conn_weights(const HyperConn& h) {
+    return { h.w_norm, h.w_inj, h.w_down, h.w_up };
+}
+/* What one connection's read streams of its weights: the f32 norm gain, the bf16 inject rows and
+ * the two mixing matrices' codes, as their tensors state them. */
+static int64_t conn_bytes(const HyperConn& h) {
+    const int64_t HN = h.hn();
+    return HN * 4 + (h.w_inj ? h.c.hc * HN * 2 : 0) + 2 * h.c.lowrank * HN * (h.mix_e4m3 ? 1 : 2);
+}
+static void lin_weights(std::vector<rad_weight>& v, const LinearFP8& l) {
+    v.push_back(l.ws);   /* the scales first: small, and read beside the codes */
+    v.push_back(l.w);
+}
+
+static void declare_prefetch(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
+    const Geom& g = m.g;
+    const int t = prefetch_targets();
+    const bool say = g.rank == 0 && !ctx->shape_probe;
+    if (t < 0 && say)
+        fprintf(stderr, "radiance: qwen4exp: RADIANCE_PREFETCH=%s is not 0, 1 or a list of hc, in, "
+                        "out and router: no weight reads\n", std::getenv("RADIANCE_PREFETCH"));
+    if (t <= 0) return;
+    if (g.world < 2 || !rad_op_declared(b, "prefetch")) {
+        if (say)
+            fprintf(stderr, "radiance: qwen4exp: RADIANCE_PREFETCH: no weight reads (%s)\n",
+                    g.world < 2 ? "one rank: no all-reduce to sit beside"
+                                : "no kernel library serves `prefetch`");
+        return;
+    }
+    const bool hc = t & kPrefetchHc, in = t & kPrefetchIn, out = t & kPrefetchOut;
+    const bool router = t & kPrefetchRouter;
+    const int64_t budget = prefetch_budget();
+    auto conn = [&](const HyperConn& h) {
+        return hc ? conn_weights(h) : std::vector<rad_weight>{};
+    };
+    /* What runs after a layer's first connection: the indexer and the attention, or the delta net,
+     * each starting with its input projection. */
+    auto first_reads = [&](const Layer& lay) {
+        std::vector<rad_weight> v = conn(lay.hc_mix);
+        if (!in) return v;
+        if (lay.full) {
+            lin_weights(v, lay.qsa.proj);
+            lin_weights(v, lay.attn.qg);
+        } else {
+            v.push_back(lay.gdn.in.ws);
+            v.push_back(lay.gdn.w_ab);
+            v.push_back(lay.gdn.in.w);
+        }
+        return v;
+    };
+    int n_ar = 0, n_head = 0, n_out = 0;
+    if (m.op_embed_ar && !m.layers.empty() && m.ple_layer != 0) {
+        m.pf_embed = decl_prefetch(b, first_reads(m.layers[0]), budget);
+        n_ar += m.pf_embed.op != 0;
+    }
+    for (size_t l = 0; l < m.layers.size(); ++l) {
+        Layer& lay = m.layers[l];
+        if (lay.hc_mix.op_ar_write) {
+            std::vector<rad_weight> v = conn(lay.hc_ffn);
+            if (router) v.push_back(lay.mlp.w_router);
+            lay.pf_mix = decl_prefetch(b, v, budget);
+            n_ar += lay.pf_mix.op != 0;
+        }
+        if (lay.hc_ffn.op_ar_write && (int64_t)l + 1 != m.ple_layer) {
+            lay.pf_ffn = decl_prefetch(b, l + 1 < m.layers.size() ? first_reads(m.layers[l + 1])
+                                                                   : conn(m.mixer),
+                                       budget);
+            n_ar += lay.pf_ffn.op != 0;
+        }
+        if (out) {
+            std::vector<rad_weight> o;
+            lin_weights(o, lay.full ? lay.attn.o : lay.gdn.out);
+            PrefetchRead& r = lay.full ? lay.attn.pf_out : lay.gdn.pf_out;
+            r = decl_prefetch(b, o, budget);
+            n_out += r.op != 0;
+        }
+    }
+    if (m.have_mtp) {
+        MtpHcBlock& h = m.mtp;
+        if (h.hc_attn.op_ar_write) {
+            std::vector<rad_weight> v = conn(h.hc_mlp);
+            if (router) v.push_back(h.mlp.w_router);
+            h.pf_attn = decl_prefetch(b, v, budget);
+            n_head += h.pf_attn.op != 0;
+        }
+        if (h.hc_mlp.op_ar_write) {
+            h.pf_mlp = decl_prefetch(b, conn(h.mixer), budget);
+            n_head += h.pf_mlp.op != 0;
+        }
+        if (out) {
+            std::vector<rad_weight> o;
+            lin_weights(o, h.attn.o);
+            h.attn.pf_out = decl_prefetch(b, o, budget);
+            n_head += h.attn.pf_out.op != 0;
+        }
+    }
+    if (say && !m.layers.empty()) {
+        std::string what, first;
+        for (const char* w : { hc ? "hc" : "", in ? "in" : "", out ? "out" : "",
+                               router ? "router" : "" })
+            if (*w) what += (what.empty() ? "" : ",") + std::string(w);
+        if (hc) {
+            char mb[64];
+            snprintf(mb, sizeof mb, " (each a connection's %.1f MB first)",
+                     (double)conn_bytes(m.layers[0].hc_ffn) / 1e6);
+            first = mb;
+        }
+        fprintf(stderr, "radiance: qwen4exp: RADIANCE_PREFETCH=%s: %d weight reads beside the "
+                        "trunk's all-reduces%s, %d beside its recurrences and attentions, %d in "
+                        "the MTP head a pass; at most %lld MiB a read, on the second lane at "
+                        "decode steps of up to %lld rows\n",
+                what.c_str(), n_ar, first.c_str(), n_out, n_head, (long long)(budget >> 20),
+                (long long)kPrefetchRows);
+    }
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
@@ -1427,6 +1577,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     "speculate");
     }
 
+    /* MAINLOBE RADIANCE_PREFETCH: every weight above declared, the reads over them. They name no
+     * buffer, so where they sit in the declaration moves no buffer's planned life. */
+    declare_prefetch(b, m, ctx);
+
     /* The vision tower, last: an encoder pass issues nothing else, so its activations share the
      * arena with every buffer above. Its weight groups start past every text layer and the MTP
      * head. */
@@ -1624,13 +1778,17 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
 static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
     const Geom& g = m.g;
     const int64_t T = batch->n_tok;
+    /* MAINLOBE RADIANCE_PREFETCH: the height the reads beside the all-reduces are judged by. */
+    const int64_t ph = prefetch_height(batch);
     RAD_ISSUE(c, m.op_embed,
               praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
     m.mrows.step(c, batch, m.a_x.x, T);
     /* Unconditional, unlike qwen35_fp8's: the first block has no norm to fold it into, only a
      * gated-residual read. */
-    if (m.op_embed_ar)
+    if (m.op_embed_ar) {
+        prefetch_beside(c, m.pf_embed, ph);
         RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE);
+    }
     /* The PLE's hash, ahead of every layer: its host gather waits for it, and the layers issued
      * between the two keep the device busy while the host gathers (rad_block_ple.h). */
     if (m.ple_layer >= 0) m.ple.ids(c, batch);
@@ -1648,10 +1806,14 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
          * already normed and quantised by the connection (`ext_in`), so `w.h` is final. */
         if (l.full) { l.qsa.step(c, l.attn.w.h, batch, pcu); l.attn.step(c, batch); }
         else        l.gdn.step(c, batch);
+        /* MAINLOBE RADIANCE_PREFETCH: beside each reducing write (declare_prefetch), never beside
+         * one that runs the out projection itself. */
+        if (l.hc_mix.takes_ar(T) && !l.hc_mix.takes_proj(T)) prefetch_beside(c, l.pf_mix, ph);
         l.hc_mix.write(c, T, 0, T);
         dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
         l.hc_ffn.read_pieces(c, T);
         l.mlp.step(c, batch);
+        if (l.hc_ffn.takes_ar(T)) prefetch_beside(c, l.pf_ffn, ph);
         l.hc_ffn.write(c, T, 0, T);
         dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
     }

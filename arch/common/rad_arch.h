@@ -587,6 +587,124 @@ inline rad_op rw(RadBuilder* b, rad_op h,
     return h;
 }
 
+/* ---- A weight read into the on-die cache beside a collective (libr4d `prefetch`, docs/OPS.md;
+ * upstream v1.11.0). At decode heights a GEMM streams its weight once from memory, and a
+ * collective in front of it leaves the card's memory idle for its round trip. prefetch_beside
+ * issues a `prefetch` of the weights the kernels after the collective stream, behind the kernel
+ * before it, so the two do not share the memory, and those kernels find the leading bytes in the
+ * cache. Nothing it reads or writes is a model value, so on the second lane it keeps that lane's
+ * rules with no buffer named (core/runtime/ctx.h): it is no collective, keeps no counter and
+ * touches no arena byte.
+ *
+ * Only at decode and verify heights, up to kPrefetchRows rows (a plain decode's one, a DFlash2
+ * verify's 8 a sequence, Flash-Next's 4 a sequence at up to four sequences), and never on a step
+ * that carries a prompt's rows (prefetch_height): upstream's reads beside the prefill all-reduces
+ * made a freshly started 31B server's first greedy reply differ, through a slot-reuse race in its
+ * four-rank all-reduce (cured there by a full fence on prefill-sized messages), and the reads stay
+ * off prompt steps all the same.
+ *
+ * Upstream reads on lane 0 where launches chain: its chained form waits for the GEMM in its own
+ * prologue and starts as the GEMM's last block ends (6-8 % faster on 4x R9700 than lane 1). This
+ * tree has no chained launches, so the read always goes on lane 1 behind a join from lane 0,
+ * upstream's form where launches do not chain: it starts some microseconds after the GEMM (an
+ * event between two queues). The join's record on lane 0 rides on the GEMM's completion signal in
+ * a played pass (core/device/aql.cpp, a_tape_play), so lane 0 takes no packet more. A read of a
+ * weight whose copy is still in flight would take the stream wait for lane 0 too
+ * (Ctx::resolve_weight keeps one a weight); the weights read here never move, since trunk weights
+ * stay in VRAM and only tests stage a weight by op (Mover::prefetch_to_op).
+ *
+ * MAINLOBE: off unless RADIANCE_PREFETCH asks (prefetch_targets, docs/GUIDE.md §8), and a read
+ * takes up to kPrefetchWeights weights (the op's `w`..`w7`), at most kPrefetchMaxBytes over all of
+ * them: upstream's one read a collective, at its per-read size. */
+constexpr int64_t kPrefetchRows = 16;
+constexpr int     kPrefetchWeights = 8;
+/* Upstream's read size (rad_gemma4_dflash.h, kPrefetchBytes): on 4x R9700, 16 and 24 MB decoded
+ * 1-2 % slower than 20, and 12 MB about 6 %. */
+constexpr int64_t kPrefetchMaxBytes = (int64_t)20 << 20;
+
+/* What a plugin's reads take, from RADIANCE_PREFETCH (read at declare): unset, empty, `0` or `off`
+ * is none (the default); `1`, `on` or `all` is every target; otherwise a comma-separated list of
+ *   hc      what the next gated-residual connection's read streams: its norm, gains and mixing
+ *           matrices;
+ *   in      the next block's input projection, after the connection's weights in the same read;
+ *   out     a block's out projection, beside its recurrence or attention;
+ *   router  the routed feed-forward's router, after the connection's weights.
+ * -1 for a word not in that list, which a plugin reports and treats as none. */
+enum { kPrefetchHc = 1, kPrefetchIn = 2, kPrefetchOut = 4, kPrefetchRouter = 8,
+       kPrefetchAll = kPrefetchHc | kPrefetchIn | kPrefetchOut | kPrefetchRouter };
+inline int prefetch_targets() {
+    const char* e = std::getenv("RADIANCE_PREFETCH");
+    if (!e || !*e || !std::strcmp(e, "0") || !std::strcmp(e, "off")) return 0;
+    if (!std::strcmp(e, "1") || !std::strcmp(e, "on") || !std::strcmp(e, "all"))
+        return kPrefetchAll;
+    static const struct { const char* word; int bit; } kWords[] = {
+        { "hc", kPrefetchHc }, { "in", kPrefetchIn }, { "out", kPrefetchOut },
+        { "router", kPrefetchRouter },
+    };
+    int bits = 0;
+    for (const char* p = e;;) {
+        const char* q = std::strchr(p, ',');
+        const size_t n = q ? (size_t)(q - p) : std::strlen(p);
+        int bit = 0;
+        for (const auto& w : kWords)
+            if (n && std::strlen(w.word) == n && !std::strncmp(p, w.word, n)) bit = w.bit;
+        if (!bit) return -1;   /* an unknown or empty word */
+        bits |= bit;
+        if (!q) return bits;
+        p = q + 1;
+    }
+}
+/* RADIANCE_PREFETCH_MB: a read's bytes over all its weights, in MiB, held to 1..20 (default 20,
+ * kPrefetchMaxBytes). Read at declare. */
+inline int64_t prefetch_budget() {
+    const char* e = std::getenv("RADIANCE_PREFETCH_MB");
+    long long mb = e && *e ? std::atoll(e) : (long long)(kPrefetchMaxBytes >> 20);
+    if (mb < 1) mb = 1;
+    if (mb > (kPrefetchMaxBytes >> 20)) mb = kPrefetchMaxBytes >> 20;
+    return (int64_t)mb << 20;
+}
+
+/* The height a step's reads are judged by: its rows on a decode step (decode, verify and the
+ * drafter's passes), none at all on one that carries a prompt's rows. */
+inline int64_t prefetch_height(const RadBatch* batch) {
+    return batch && batch->phase == RAD_PHASE_DECODE ? batch->n_tok : INT64_MAX;
+}
+
+/* One read: a `prefetch` of up to kPrefetchWeights weights, in the order the kernels after it
+ * stream them, `bytes` in all (each weight gives at most what it holds). `op` 0 is no read. */
+struct PrefetchRead {
+    rad_op     op = 0;
+    rad_weight w[kPrefetchWeights] = {};
+    int        n = 0;
+    int64_t    bytes = 0;
+};
+
+/* The read of `ws` in order (zero handles are skipped, and weights past kPrefetchWeights), `bytes`
+ * in all, where a library serves `prefetch`; no read otherwise. */
+inline PrefetchRead decl_prefetch(RadBuilder* b, const std::vector<rad_weight>& ws,
+                                  int64_t bytes) {
+    PrefetchRead r;
+    if (!b || bytes <= 0 || !rad_op_declared(b, "prefetch")) return r;
+    for (rad_weight w : ws)
+        if (w && r.n < kPrefetchWeights) r.w[r.n++] = w;
+    if (!r.n) return r;
+    r.op = RAD_OP(b, "prefetch", RAD_PARAMS(RAD_INT("bytes", bytes)), r.w, r.n);
+    if (r.op) r.bytes = bytes;
+    return r;
+}
+
+/* Issues `r` on lane 1 behind everything lane 0 has issued, at a step of `height`
+ * (prefetch_height) up to kPrefetchRows, and returns to lane 0. Call it after the kernel in front
+ * of the collective and before the collective. */
+inline void prefetch_beside(RadCtx* c, const PrefetchRead& r, int64_t height) {
+    if (!r.op || height > kPrefetchRows) return;
+    RadOperand opd[kPrefetchWeights];
+    for (int i = 0; i < kPrefetchWeights; ++i) opd[i] = i < r.n ? RAD_W(r.w[i]) : RAD_NONE;
+    if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK)
+        rad_issue(c, r.op, opd, kPrefetchWeights, RAD_N_BATCH);
+    rad_lane(c, 0);
+}
+
 /* ================================================================== geometry */
 /* Dimensions come from model metadata, so one plugin covers every size in a family. Sharded
  * dimensions are already divided by world_size: the plugin declares divided dimensions and emits

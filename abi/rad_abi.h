@@ -135,7 +135,13 @@ typedef struct RadLayout {
  *   RAD_E_DTYPE        the kernel does not read this encoding (an fp8 GEMM handed int4, a rotated
  *                      weight to a kernel that does not rotate its activation). A declare-time
  *                      error naming the weight, the encoding and the kernel.
- *   RAD_E_SHAPE        the selected planes, or their extents, are not what the kernel reads. */
+ *   RAD_E_SHAPE        the selected planes, or their extents, are not what the kernel reads.
+ *   RAD_LAYOUT_ANY     the kernel reads the stored bytes without interpreting them (a prefetch
+ *                      into the cache), so it takes whatever form another reader chose and claims
+ *                      none: the builder does not count it when settling the stored form, and the
+ *                      runtime's layout check accepts it. A weight only such kernels read is
+ *                      stored as it is. */
+#define RAD_LAYOUT_ANY 1
 typedef int (*RadLayoutFn)(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                            const int* sel, const RadTensor* planes, int n_planes,
                            RadLayout* out);

@@ -8097,6 +8097,329 @@ TEST(flashnext_fused_hc_ar_takes_the_out_projection_on_exact_wire_steps) {
     CHECK_EQ(issues_of(b, *v[0], "ar_hc_write").size(), (size_t)meta.n_layers);
 }
 
+namespace {
+
+/* An environment variable for the life of a scope, put back after: the RADIANCE_PREFETCH switches
+ * are read at declare. */
+struct ScopedEnv {
+    std::string key, old;
+    bool        had = false;
+    ScopedEnv(const char* k, const char* v) : key(k) {
+        if (const char* o = std::getenv(k)) { had = true; old = o; }
+        if (v) setenv(k, v, 1);
+        else   unsetenv(k);
+    }
+    ~ScopedEnv() {
+        if (had) setenv(key.c_str(), old.c_str(), 1);
+        else     unsetenv(key.c_str());
+    }
+};
+
+/* A pass's lane-0 issues: each op with its row count and its operands but for raw pointers (the
+ * batch arrays, a kit's own). Lane 0 is everything the model computes. */
+std::vector<std::string> lane0_issues(const RadBuilder& b, const RadCtx& c) {
+    std::vector<std::string> v;
+    for (const RecIssue& i : c.issues) {
+        if (i.lane != 0) continue;
+        const RecOp* o = b.op_of(i.op);
+        std::string s = (o ? o->op : std::string("<null>")) + " #" + std::to_string(i.op) + " n" +
+                        std::to_string(i.n);
+        for (const RadOperand& d : i.opd)
+            s += " " + std::to_string(d.kind) + "/" + std::to_string(d.dtype) + "/" +
+                 std::to_string(d.handle) + "/" + std::to_string(d.offset) + "/" +
+                 std::to_string(d.rows) + "/" + std::to_string(d.cols);
+        v.push_back(s);
+    }
+    return v;
+}
+
+const std::string& wname(const RadBuilder& b, rad_weight w) { return b.weights[w - 1].name; }
+
+}  /* namespace */
+
+/* MAINLOBE RADIANCE_PREFETCH (qwen4exp_fp8.cpp declare_prefetch, rad_arch.h prefetch_beside). At
+ * two ranks, `hc` declares one read beside each reducing write -- the next connection's norm,
+ * gains and mixing matrices, the final mixer's after the last layer, none in front of the n-gram
+ * layer -- one beside the embedding's all-reduce and two in the MTP head; `1` adds the router, the
+ * next input projection and a read of each block's out projection beside its recurrence or
+ * attention. At a decode or verify step of up to 16 rows each read is issued on lane 1 behind a
+ * join from lane 0, right before the all-reduce (or the core) it sits beside, and lane 0's issues
+ * are exactly the reads-off step's: same ops, order and operands. A 32-row verify, a prompt chunk
+ * and a mixed step issue none; one rank, a library without the op, an unknown value or the switch
+ * off declare none; with --fused-hc-ar the fused write's step reads nothing beside it. */
+TEST(flashnext_prefetch_reads_the_next_weights_beside_each_all_reduce_on_lane_one) {
+    using namespace rad::arch;
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    auto encs = [&](RadBuilder& b) {
+        b.encs = { { "draft_head", u2_head() } };
+        for (const char* t : { "attn_qg.weight", "attn_k.weight", "attn_v.weight",
+                               "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                               "ffn_gate_up_shexp.weight", "ffn_down_shexp.weight" })
+            b.encs.push_back({ t, i8 });
+    };
+    auto n_declared = [](const RadBuilder& b) {
+        int n = 0;
+        for (const RecOp& o : b.ops) n += o.op == "prefetch";
+        return n;
+    };
+    const int L = (int)meta.n_layers;
+    /* One engine step's passes: a verify of four sequences (16 rows) and the head's history pass
+     * and rounds; a verify of eight (32 rows); four plain decode rows; a prompt chunk; a mixed
+     * step. */
+    struct Steps {
+        std::vector<std::unique_ptr<Kit>> k;
+        std::vector<std::vector<std::unique_ptr<RadCtx>>> v;
+    };
+    auto run_all = [&](RadBuilder& b, int rank, int world) {
+        Steps s;
+        s.k.push_back(kit(b, std::vector<int>(4, 4), {}));
+        s.k.push_back(history_pass(b, *s.k[0]));
+        s.k.push_back(round_pass(b, 4, 2));
+        s.k.push_back(round_pass(b, 4, 3));
+        s.k.push_back(kit(b, std::vector<int>(8, 4), {}));
+        s.k.push_back(kit(b, { 1, 1, 1, 1 }, {}));
+        s.k.push_back(kit(b, {}, { 64 }, 300));
+        s.k.push_back(kit(b, { 1, 4 }, { 6 }, 300));
+        s.v.push_back(run_passes(b, qwen4exp_fp8::step,
+                                 { s.k[0].get(), s.k[1].get(), s.k[2].get(), s.k[3].get() }, rank,
+                                 world));
+        for (size_t i = 4; i < s.k.size(); ++i)
+            s.v.push_back(run_passes(b, qwen4exp_fp8::step, { s.k[i].get() }, rank, world));
+        return s;
+    };
+
+    for (int world : { 1, 2 })
+        for (int rank = 0; rank < world; ++rank) {
+            /* The reads-off step, the reference for lane 0. */
+            RadBuilder off;
+            encs(off);
+            RadBuildCtx ctx = q4_ctx(rank, world);
+            {
+                ScopedEnv e("RADIANCE_PREFETCH", nullptr);
+                REQUIRE_EQ(qwen4exp_fp8::declare(&off, &meta, &ctx), RAD_OK);
+            }
+            CHECK_EQ(n_declared(off), 0);
+            const Steps ref = run_all(off, rank, world);
+            for (const auto& v : ref.v) {
+                CHECK_PASSES(off, v);
+                for (const auto& c : v) {
+                    CHECK(c->joins.empty());
+                    for (const RecIssue& i : c->issues) CHECK_EQ(i.lane, 0);
+                }
+            }
+
+            for (const char* level : { "hc", "1" }) {
+                const bool all = !std::strcmp(level, "1");
+                RadBuilder b;
+                encs(b);
+                {
+                    ScopedEnv e("RADIANCE_PREFETCH", level);
+                    ScopedEnv mb("RADIANCE_PREFETCH_MB", nullptr);
+                    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+                }
+                const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+                if (world == 1) {
+                    CHECK_EQ(n_declared(b), 0);   /* no all-reduce to sit beside */
+                    continue;
+                }
+                /* What is declared: the embedding's, L beside the mixers' writes, L - 1 beside the
+                 * feed-forwards' (none in front of the n-gram layer), two in the head; with `1`
+                 * also the L + 1 out projections. */
+                REQUIRE(m.ple_layer >= 1 && m.ple_layer < L);
+                REQUIRE(m.have_mtp);
+                CHECK_EQ(n_declared(b), 1 + L + (L - 1) + 2 + (all ? L + 1 : 0));
+                for (const RecOp& o : b.ops)
+                    if (o.op == "prefetch") {
+                        CHECK_EQ(pint(&o, "bytes"), (long long)20 << 20);
+                        CHECK(o.reads.empty() && o.writes.empty());
+                    }
+                auto same = [](const PrefetchRead& r, std::vector<rad_weight> want) {
+                    std::vector<rad_weight> got(r.w, r.w + r.n), w;
+                    for (rad_weight x : want) if (x) w.push_back(x);
+                    return r.op != 0 && got == w;
+                };
+                auto conn = [](const HyperConn& h) {
+                    return std::vector<rad_weight>{ h.w_norm, h.w_inj, h.w_down, h.w_up };
+                };
+                for (int l = 0; l < L; ++l) {
+                    const qwen4exp_fp8::Layer& lay = m.layers[(size_t)l];
+                    std::vector<rad_weight> mix = conn(lay.hc_ffn);
+                    if (all) mix.push_back(lay.mlp.w_router);
+                    CHECK(same(lay.pf_mix, mix));
+                    if (l + 1 == m.ple_layer) {
+                        CHECK_EQ(lay.pf_ffn.op, (rad_op)0);
+                    } else if (l + 1 < L) {
+                        const qwen4exp_fp8::Layer& nx = m.layers[(size_t)l + 1];
+                        std::vector<rad_weight> ffn = conn(nx.hc_mix);
+                        if (all && nx.full)
+                            for (rad_weight x : { nx.qsa.proj.ws, nx.qsa.proj.w, nx.attn.qg.ws,
+                                                  nx.attn.qg.w })
+                                ffn.push_back(x);
+                        if (all && !nx.full)
+                            for (rad_weight x : { nx.gdn.in.ws, nx.gdn.w_ab, nx.gdn.in.w })
+                                ffn.push_back(x);
+                        CHECK(same(lay.pf_ffn, ffn));
+                    } else {
+                        CHECK(same(lay.pf_ffn, conn(m.mixer)));
+                    }
+                    const PrefetchRead& po = lay.full ? lay.attn.pf_out : lay.gdn.pf_out;
+                    const LinearFP8& out = lay.full ? lay.attn.o : lay.gdn.out;
+                    if (all) CHECK(same(po, { out.ws, out.w }));
+                    else     CHECK_EQ(po.op, (rad_op)0);
+                }
+                /* The trunk's in-projection read is int8 codes after their scales, and the
+                 * mixing matrices are the connection's own. */
+                CHECK(wname(b, m.layers[0].pf_mix.w[2]).find("ffn_hc_down") != std::string::npos);
+                CHECK(same(m.pf_embed, all ? std::vector<rad_weight>{ m.layers[0].hc_mix.w_norm,
+                                                                      m.layers[0].hc_mix.w_inj,
+                                                                      m.layers[0].hc_mix.w_down,
+                                                                      m.layers[0].hc_mix.w_up,
+                                                                      m.layers[0].gdn.in.ws,
+                                                                      m.layers[0].gdn.w_ab,
+                                                                      m.layers[0].gdn.in.w }
+                                           : conn(m.layers[0].hc_mix)));
+                CHECK(same(m.mtp.pf_mlp, conn(m.mtp.mixer)));
+
+                const Steps got = run_all(b, rank, world);
+                REQUIRE_EQ(got.v.size(), ref.v.size());
+                for (size_t s = 0; s < got.v.size(); ++s) {
+                    REQUIRE_EQ(got.v[s].size(), ref.v[s].size());
+                    CHECK_PASSES(b, got.v[s]);
+                    for (size_t p = 0; p < got.v[s].size(); ++p) {
+                        const RadCtx& c = *got.v[s][p];
+                        /* Lane 0 is the reads-off step's, issue for issue. */
+                        CHECK(lane0_issues(b, c) == lane0_issues(off, *ref.v[s][p]));
+                        const std::vector<std::string> ops = issued_ops(b, c);
+                        int n_pf = 0, n_beside_ar = 0;
+                        for (size_t i = 0; i < c.issues.size(); ++i) {
+                            const bool pf = ops[i] == "prefetch";
+                            CHECK_EQ(c.issues[i].lane, pf ? 1 : 0);
+                            if (!pf) continue;
+                            ++n_pf;
+                            /* behind a join from lane 0 taken right before it */
+                            bool joined = false;
+                            for (const RecJoin& j : c.joins)
+                                joined |= j.at == i && j.from == 0 && j.to == 1;
+                            CHECK(joined);
+                            /* and right before what it sits beside: a reducing write or the
+                             * embedding's all-reduce, or for an out projection the core */
+                            REQUIRE(i + 1 < ops.size() && i > 0);
+                            const std::string& next = ops[i + 1];
+                            const RecIssue& is = c.issues[i];
+                            REQUIRE_EQ(is.opd.size(), (size_t)8);
+                            const std::string& w0 = wname(b, is.opd[0].handle);
+                            const bool out_read = w0.find("ssm_out") != std::string::npos ||
+                                                  w0.find("attn_output") != std::string::npos;
+                            if (out_read) {
+                                CHECK(next != "ar_hc_write" && next != "ar_gather_hc_write" &&
+                                      next != "all_reduce");
+                                CHECK(ops[i - 1] == "gemm_nt" || ops[i - 1] == "gemm_nt_q");
+                            } else {
+                                CHECK(next == "ar_hc_write" || next == "ar_gather_hc_write" ||
+                                      next == "all_reduce");
+                                CHECK(w0.find("hc_norm") != std::string::npos);
+                                ++n_beside_ar;
+                            }
+                        }
+                        /* Pass 0 of step 0 is the 16-row verify, 1..3 the head's passes; step 1
+                         * is the 32-row verify, step 2 four decode rows; 3 and 4 carry prompt
+                         * rows. */
+                        int want = 0, want_ar = 0;
+                        if ((s == 0 && p == 0) || s == 2) {
+                            want_ar = 1 + L + (L - 1);
+                            want = want_ar + (all ? L : 0);
+                        } else if (s == 0) {
+                            want_ar = 2;
+                            want = want_ar + (all ? 1 : 0);
+                        }
+                        CHECK_EQ(n_beside_ar, want_ar);
+                        CHECK_EQ(n_pf, want);
+                        CHECK_EQ((int)c.joins.size(), n_pf);
+                    }
+                }
+            }
+        }
+
+    /* Each target alone or in a list: `in` reads the next input projection beside the
+     * feed-forwards' writes and the embedding's (none after the last layer, whose next read is the
+     * final mixer's), `out` the L + 1 out projections, `router` the routers beside the mixers'
+     * writes and the head's attention write; an unknown word declares nothing. */
+    {
+        const struct { const char* v; int n; } kLists[] = {
+            { "hc,in", 1 + L + (L - 1) + 2 }, { "out", L + 1 }, { "router", L + 1 },
+            { "in", 1 + (L - 2) }, { "in,out,hc,router", 1 + L + (L - 1) + 2 + L + 1 },
+            { "hc,bogus", 0 }, { "hc,", 0 },
+        };
+        for (const auto& k : kLists) {
+            RadBuilder b;
+            encs(b);
+            RadBuildCtx ctx = q4_ctx(0, 2);
+            ScopedEnv e("RADIANCE_PREFETCH", k.v);
+            REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+            if (n_declared(b) != k.n) fprintf(stderr, "    RADIANCE_PREFETCH=%s\n", k.v);
+            CHECK_EQ(n_declared(b), k.n);
+            const auto ver = kit(b, std::vector<int>(4, 4), {});
+            const auto v = run_passes(b, qwen4exp_fp8::step, { ver.get() }, 0, 2);
+            CHECK_PASSES(b, v);
+        }
+    }
+
+    /* Off without a library serving the op, with an unknown value, and below the budget's floor
+     * and above its ceiling. */
+    for (int how = 0; how < 4; ++how) {
+        RadBuilder b;
+        encs(b);
+        if (how == 0) b.undeclared.insert("prefetch");
+        RadBuildCtx ctx = q4_ctx(0, 2);
+        ScopedEnv e("RADIANCE_PREFETCH", how == 1 ? "sometimes" : "hc");
+        ScopedEnv mb("RADIANCE_PREFETCH_MB", how == 2 ? "0" : how == 3 ? "64" : nullptr);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        if (how < 2) {
+            CHECK_EQ(n_declared(b), 0);
+            continue;
+        }
+        for (const RecOp& o : b.ops)
+            if (o.op == "prefetch") CHECK_EQ(pint(&o, "bytes"), how == 2 ? 1ll << 20 : 20ll << 20);
+    }
+    {
+        RadBuilder b;
+        encs(b);
+        RadBuildCtx ctx = q4_ctx(0, 2);
+        ScopedEnv e("RADIANCE_PREFETCH", "on");
+        ScopedEnv mb("RADIANCE_PREFETCH_MB", "8");
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK_EQ(n_declared(b), 1 + L + (L - 1) + 2 + L + 1);
+        for (const RecOp& o : b.ops)
+            if (o.op == "prefetch") CHECK_EQ(pint(&o, "bytes"), 8ll << 20);
+    }
+
+    /* --fused-hc-ar: a step whose mixer write runs the out projection reads nothing beside that
+     * write or in front of it (ar_gemm_hc_write has no push-landed check), and still reads beside
+     * the feed-forward's write. */
+    {
+        RadBuilder b;
+        encs(b);
+        RadBuildCtx ctx = q4_ctx(0, 2);
+        ctx.fused_hc_ar = 1;
+        ScopedEnv e("RADIANCE_PREFETCH", "1");
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        const auto k = kit(b, std::vector<int>(4, 4), {});
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        const std::vector<std::string> ops = issued_ops(b, *v[0]);
+        CHECK_EQ(issues_of(b, *v[0], "ar_gemm_hc_write").size(), (size_t)L);
+        int n_pf = 0;
+        for (size_t i = 0; i < ops.size(); ++i) {
+            if (ops[i] != "prefetch") continue;
+            ++n_pf;
+            CHECK(i + 1 < ops.size() && ops[i + 1] != "ar_gemm_hc_write");
+        }
+        CHECK_EQ(n_pf, 1 + (L - 1));   /* the embedding's and the feed-forwards' */
+    }
+}
+
 /* Sparse attention issues one row per query, chunked by the split-KV scratch it declared, never
  * by `max_seqs`: with four sequences allowed, a 1024-token chunk after a long history is one
  * launch of the gated form, or four of 256 rows where only the plain form resolves. Rows of four

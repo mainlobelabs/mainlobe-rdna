@@ -148,6 +148,10 @@ struct MtpHcBlock {
     rad_weight w_dh = 0, w_dhs = 0;
 
     HyperConn    hc_attn{}, hc_mlp{}, mixer{};
+    /* MAINLOBE RADIANCE_PREFETCH: the reads beside the two reducing writes, of what the next
+     * connection's read and the kernels after it stream (prefetch_beside, rad_arch.h); set by the
+     * plugin after declare, no read by default. */
+    PrefetchRead pf_attn{}, pf_mlp{};
     AttnGatedFP8 attn{};
     QsaIndexer   qsa{};
     /* The indexer's window bounds for a pass wider than its score plane (QsaIndexer::step), set by
@@ -534,6 +538,9 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
     qsa.step(c, attn.w.h, batch, qsa_win_cu);
     attn.step(c, batch);
 
+    /* MAINLOBE: beside the reducing write, never beside one that folds the out projection in. */
+    const int64_t ph = prefetch_height(batch);
+    if (hc_attn.takes_ar(T) && !hc_attn.takes_proj(T)) prefetch_beside(c, pf_attn, ph);
     hc_attn.write(c, T, 0, T);
 
     /* A history pass with drafting rows continues on those rows alone (round 1): they are moved
@@ -548,6 +555,7 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
 
     hc_mlp.read_pieces(c, L);
     mlp.step_rows(c, L);
+    if (hc_mlp.takes_ar(L)) prefetch_beside(c, pf_mlp, ph == INT64_MAX ? ph : L);
     hc_mlp.write(c, L, 0, L);
 
     /* The carry, only if a later round reads it: a history pass is round 1, followed by round 2

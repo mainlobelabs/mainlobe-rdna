@@ -359,6 +359,8 @@ void r4d_cfg_split  (const RadArgs*, struct R4dSplitCfg*);
 void r4d_cfg_ar     (const RadArgs*, struct R4dArCfg*);
 void r4d_cfg_topk   (const RadArgs*, struct R4dTopkCfg*);
 void r4d_cfg_mv     (const RadArgs*, struct R4dMvCfg*);
+/* The prefetch's workgroup count (the row's `nb` axis). */
+int  r4d_cfg_prefetch_nb(const RadArgs*);
 
 }  /* extern "C" */
 
