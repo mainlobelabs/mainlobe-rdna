@@ -159,6 +159,20 @@ Names used throughout:
 - **`--draft-live-kv` keeps the drafter's history pass, and that pass costs ~7 ms a step at 8 x 232K.** So it lost to both
   3 drafts and no drafter: 210 vs 231 / 260 tok/s. Off.
 
+## Profiling on this stack (2026-10-25)
+
+- **rocprofv3 can't be used on Radiance here yet.** Launched under rocprofv3 (`--kernel-trace`, with or without memory-copy
+  tracing, with or without `HSA_ENABLE_IPC_MODE_LEGACY=0`), the server dies in the all-reduce setup (`ar_ipc_alloc threw: hip:
+  invalid argument`, then a GPU memory fault). Attach mode needs the target started with `ROCP_TOOL_ATTACH=1`, and that alone
+  hung Radiance's AQL queue on device 0 (no queue advance; the attach then failed with status 5). The same server without
+  either starts fine.
+- **A GPU timeline needs another route:** HSA queue profiling, i.e. dispatch start/end from the completion signals, inside the
+  AQL backend. Until then, judge kernel work by A/B step time.
+- **Process lesson:** bash defers a trap until the foreground child exits. A window script must run anything long (loads,
+  `docker stop -t 300` of a hung container) as `cmd & CHILD=$!; wait`, so that an abort reaches the trap at once. The prof3
+  abort waited on a `docker stop` of a hung server and cost ~17 min of production. To recover, `docker kill` the test
+  container.
+
 ## Backlog
 
 - Draft-off v2: skip the history pass too, and measure acceptance after resume. v1 (`--draft-live-kv`, which keeps the history
