@@ -86,6 +86,10 @@ struct OpPlan {
     /* The conventional all_reduce, whose `n` is the message's element count, so its link bytes
      * can be counted (ar_bytes) apart from the expert mover's. */
     bool          billed = false;
+    /* MAINLOBE arpf2: the conventional `prefetch` (docs/OPS.md), which reads weights and writes
+     * nothing a step reads or writes. Issued on lane 0 it starts beside the kernel issued before
+     * it (rad_dev_dispatch_beside; haz_mark keeps that in a played pass) instead of after it. */
+    bool          beside = false;
     /* Runtime LoRA: this gemm's row in Program::lora_sites, -1 for every op that is not one. */
     int32_t       lora_site = -1;
 };
@@ -479,12 +483,15 @@ private:
         int32_t  rec0 = 0, rec1 = 0;      /* its dispatches in the tape */
         uint32_t op = 0;
         bool     opaque = false;
+        /* MAINLOBE arpf2: issued beside the kernel before it (OpPlan::beside, lane 0). Its
+         * dispatch joins what is in flight however opaque that is, and orders nothing. */
+        bool     beside = false;
         uint32_t rd = 0, n_rd = 0, wr = 0, n_wr = 0;   /* into haz_rng_ */
     };
     std::vector<HazOp> haz_ops_;
     std::vector<std::pair<uintptr_t, uintptr_t>> haz_rng_;
     void haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int n_opd, int rec0,
-                  int rec1);
+                  int rec1, bool beside = false);
     int  haz_mark(PassTape& t);
 
     static constexpr size_t  kTapes      = 24;     /* recorded passes kept, least recently used out */
@@ -636,7 +643,12 @@ private:
      *
      * The overlap works because a many-block spinning kernel on one stream does not starve a
      * bandwidth-bound kernel on another: the all-reduce's min(M, 256) blocks spin on a peer flag,
-     * and a spinner plus a large copy on two streams cost the max of the two, not the sum. */
+     * and a spinner plus a large copy on two streams cost the max of the two, not the sum.
+     *
+     * MAINLOBE arpf2: the lane is one more hardware queue. On 2x R9700, decode with weight reads
+     * on it ran every lane-0 kernel of one rank ~25 us late while it held work (mainlobe/ARPF2.md).
+     * RADIANCE_LANE1_PRIORITY=low builds it at the queue's low priority (lane_init), to test that;
+     * unset, it is built at the normal one. */
     RadStream lane1_      = nullptr;
     bool      own_lane1_  = false;
     int       lane_       = 0;

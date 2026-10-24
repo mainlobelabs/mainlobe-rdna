@@ -955,6 +955,12 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         }
     }
 
+    /* MAINLOBE arpf2: a `prefetch` on lane 0 starts beside the kernel issued before it, not after
+     * it (OpPlan::beside). It reads weights and writes nothing, so nothing waits on it but the next
+     * ordered dispatch, which waits for both. On lane 1 it keeps the order its join gave it. */
+    const bool beside = p.beside && lane_ == 0 && dom == RAD_DOMAIN_DEVICE;
+    if (beside) rad_dev_dispatch_beside(1);
+
     int s;
     if (profiling_ && dom == RAD_DOMAIN_HOST) {
 
@@ -1033,6 +1039,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     } else {
         s = ip.launch(la, cur_stream());
     }
+    if (beside) rad_dev_dispatch_beside(0);   /* a launch that dispatched nothing leaves none */
     if (hold) {
         /* Always released, by a barrier unless the launch ended the hold itself
          * (RAD_LINK_ENDED); otherwise a list waiting on the hold never ends. */
@@ -1042,7 +1049,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     if (host_paused) tape_pause(false);
 
     if (s < 0) return abort_step(h, b, dom, ip, n, s);
-    if (rec_ && !host_paused) haz_note(p, ip, t, n_opd, rec0, tape_mark());
+    if (rec_ && !host_paused) haz_note(p, ip, t, n_opd, rec0, tape_mark(), beside);
 
     if (dom == RAD_DOMAIN_HOST) {
         rad_dev_host_wrote();
@@ -1072,12 +1079,13 @@ void* Ctx::scratch_take(int region, int64_t bytes) {
 
 /* What one device op of a pass being recorded reads and writes; see HazOp in ctx.h. */
 void Ctx::haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int n_opd, int rec0,
-                   int rec1) {
+                   int rec1, bool beside) {
     if (rec1 <= rec0) return;
     HazOp o;
     o.rec0 = rec0;
     o.rec1 = rec1;
     o.op = (uint32_t)(&p - plans_.data());
+    o.beside = beside;
     const RadOpSchema* sc = p.info ? p.info->schema : nullptr;
     o.opaque = p.collective || !sc || sc->n_operands != n_opd || !ip.row || !ip.row->concurrent;
     std::pair<uintptr_t, uintptr_t> rd[MAX_OPERANDS + 1], wr[MAX_OPERANDS + 1];

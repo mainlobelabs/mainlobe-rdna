@@ -139,6 +139,14 @@ extern "C" int     rad_stream_gate(RadStream s, void** gate);
 extern "C" int     rad_gate_open(void* gate);
 extern "C" int64_t rad_gate_room(RadStream s);
 
+/* MAINLOBE arpf2: the next kernel this thread dispatches may start beside the packets in front of
+ * it on its stream (no AQL barrier bit), as a played pass's unordered dispatches do; the dispatch
+ * after it is ordered as usual, so it waits for both. Only for a launch that touches nothing a
+ * step reads or writes -- the conventional `prefetch` on lane 0 (Ctx::issue_body). `on` 0 drops a
+ * request no dispatch took. A backend without packets, or one that cannot honour it (a ride
+ * pending, a system-scope acquire due), keeps the order: always correct, only slower. */
+extern "C" void    rad_dev_dispatch_beside(int on);
+
 namespace rad {
 
 /* A recorded pass, owned by the backend that recorded it. See DeviceBackend::tape_begin. */
@@ -332,6 +340,8 @@ struct DeviceBackend {
     int     (*tl_name)(RadStream s, int lane, const char* role);
     int     (*tl_collect)(int device, int timeout_ms, int64_t* ts_freq);
     void    (*tl_close)(int device);
+    /* ---- MAINLOBE arpf2: see rad_dev_dispatch_beside. Null on a backend without packets. */
+    void    (*dispatch_beside)(int on);
 };
 
 

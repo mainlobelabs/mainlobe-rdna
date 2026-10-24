@@ -614,6 +614,9 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                     brows(w.attn.x, T));
     }
+    /* MAINLOBE arpf2: the lane-0 form of the out projection's read, started beside the
+     * attention. */
+    if (!out_fused(T)) prefetch_after(c, pf_out, prefetch_height(batch));
 
     if (gated) {
         /* the sparse attention gated and quantised in its merge */

@@ -615,10 +615,13 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
     qsa.step(c, attn.w.h, batch, qsa_win_cu);
     attn.step(c, batch);
 
-    /* MAINLOBE: beside the reducing write, never beside one that folds the out projection in. */
+    /* MAINLOBE: beside the reducing write, never beside one that folds the out projection in; in
+     * front of it on lane 1, or (arpf2) right after it on lane 0. */
     const int64_t ph = prefetch_height(batch);
-    if (hc_attn.takes_ar(T) && !hc_attn.takes_proj(T)) prefetch_beside(c, pf_attn, ph);
+    const bool attn_pf = hc_attn.takes_ar(T) && !hc_attn.takes_proj(T);
+    if (attn_pf) prefetch_beside(c, pf_attn, ph);
     hc_attn.write(c, T, 0, T);
+    if (attn_pf) prefetch_after(c, pf_attn, ph);
 
     /* A history pass with drafting rows continues on those rows alone (round 1): they are moved
      * to the front of `hw` and the rest of the head runs over them. */
@@ -632,8 +635,10 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
 
     hc_mlp.read_pieces(c, L);
     mlp.step_rows(c, L);
-    if (hc_mlp.takes_ar(L)) prefetch_beside(c, pf_mlp, ph == INT64_MAX ? ph : L);
+    const bool mlp_pf = hc_mlp.takes_ar(L);
+    if (mlp_pf) prefetch_beside(c, pf_mlp, ph == INT64_MAX ? ph : L);
     hc_mlp.write(c, L, 0, L);
+    if (mlp_pf) prefetch_after(c, pf_mlp, ph == INT64_MAX ? ph : L);
 
     /* The carry, only if a later round reads it: a history pass is round 1, followed by round 2
      * when depth > 1; the last round is followed by a trunk step. */

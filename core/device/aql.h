@@ -63,8 +63,11 @@ bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* 
 /* ------------------------------------------------------------------ fence policy
  *
  * Extra fence scope for the next dispatch on this thread, beyond the agent scope every kernel
- * gets. Set by the backend around its own blits; cleared by the dispatch that consumes it. */
-enum : uint8_t { kFenceAcquireSystem = 1, kFenceReleaseSystem = 2 };
+ * gets. Set by the backend around its own blits; cleared by the dispatch that consumes it.
+ * kFenceBeside (MAINLOBE arpf2, rad_dev_dispatch_beside) is no scope: the dispatch goes without
+ * the barrier bit where dispatch() can let it, and a tape keeps it in the record's flags, so two
+ * recordings that differ in it differ. */
+enum : uint8_t { kFenceAcquireSystem = 1, kFenceReleaseSystem = 2, kFenceBeside = 4 };
 void set_next_fence(uint8_t f);
 
 }  // namespace aql

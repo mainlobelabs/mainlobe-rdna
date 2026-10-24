@@ -24,11 +24,16 @@
 //   * a weight whose element width the tensor does not state is skipped rather than read for
 //     `bytes` (upstream read it unclamped);
 //   * no chained form: this tree has no chained launches (upstream's RadKernelChainFn), so the
-//     read always goes on the second lane, behind a join (rad_arch.h prefetch_beside).
+//     read goes on the second lane, behind a join (rad_arch.h prefetch_beside), or (arpf2) on the
+//     first lane right after the kernel it sits beside, which the core launches without the AQL
+//     barrier bit so the two run together (rad_arch.h prefetch_after, Ctx::issue_body).
 #include "r4d.h"
 #include "r4d_args.h"
 #include "r4d_emit.h"
 #include <cstdint>
+#if defined(__HIP__)
+#include <hip/hip_ext.h>   // hipExtLaunchKernelGGL, for r4d_selftest's any-order launch below
+#endif
 
 // Where a lane's fold goes. On the card an empty asm keeps the loads; a test may define it to
 // collect the folds (tests/r4d_emu/test_prefetch.cpp), as it may R4D_EMIT.
@@ -83,7 +88,12 @@ extern "C" int r4d_rad_layout_any(const RadParam*, int, int, const RadEncoding*,
   return RAD_LAYOUT_ANY;
 }
 
-extern "C" int r4d_rad_prefetch(const RadArgs* a, RadStream stream) {
+namespace {
+
+/* The launch's list and workgroup count from its arguments: RAD_OK with *words 0 for a read of
+ * nothing, or a refusal. */
+int pf_plan(const RadArgs* a, PfList* out, unsigned long long* out_words, int* out_nb) {
+  *out_words = 0;
   const RadTensor* w0 = r4d_opt(a, 0);
   if (!w0 || !w0->data) return R4D_NO(RAD_E_INVAL);
   long long left = r4d_geti_or(a, "bytes", 0);
@@ -108,8 +118,39 @@ extern "C" int r4d_rad_prefetch(const RadArgs* a, RadStream stream) {
     words += L.n16[k];
     left -= take;
   }
-  if (!words) return RAD_OK;
   int nb = r4d_cfg_prefetch_nb(a);
   if (nb < 1) nb = 64;
+  *out = L;
+  *out_words = words;
+  *out_nb = nb;
+  return RAD_OK;
+}
+
+}  // namespace
+
+extern "C" int r4d_rad_prefetch(const RadArgs* a, RadStream stream) {
+  PfList L{};
+  unsigned long long words = 0;
+  int nb = 0;
+  const int rc = pf_plan(a, &L, &words, &nb);
+  if (rc != RAD_OK || !words) return rc;
   return R4D_EMIT(stream, prefetch_kernel, dim3((unsigned)nb), dim3(256), 0, L);
 }
+
+#if defined(__HIP__)
+/* MAINLOBE arpf2, r4d_selftest --perfarpf only: the same read launched through HIP's own runtime
+ * with its any-order flag, so the packet goes without the AQL barrier bit and starts beside the
+ * kernel before it on its stream -- what the engine's lane-0 form does through its own backend
+ * (Ctx::issue_body, rad_dev_dispatch_beside), without the engine. HIP streams only: the engine's
+ * AQL backend serves hipLaunchKernel and nothing calls this there. */
+extern "C" int r4d_selftest_prefetch_any_order(const RadArgs* a, RadStream stream) {
+  PfList L{};
+  unsigned long long words = 0;
+  int nb = 0;
+  const int rc = pf_plan(a, &L, &words, &nb);
+  if (rc != RAD_OK || !words) return rc;
+  hipExtLaunchKernelGGL(prefetch_kernel, dim3((unsigned)nb), dim3(256), 0, (hipStream_t)stream,
+                        nullptr, nullptr, hipExtAnyOrderLaunch, L);
+  return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+#endif

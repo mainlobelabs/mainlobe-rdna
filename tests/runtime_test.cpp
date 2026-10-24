@@ -1966,6 +1966,79 @@ TEST(a_lane_built_mid_step_starts_behind_lane_zero) {
     CHECK_EQ(dev_get(f, f.ctx.buf_ptr(y)), 4242);
 }
 
+/* MAINLOBE arpf2: a `prefetch` issued on lane 0 starts beside the kernel before it (OpPlan::beside,
+ * rad_dev_dispatch_beside; haz_mark keeps that in a played pass) and orders nothing, so the op
+ * after it still waits for the op before it. A writer whose last copy lands late, the read, then a
+ * copy of what the writer wrote, recorded and played where the backend records (a card), issued
+ * where it does not (the host backend). Were the read to order the copy behind itself alone, the
+ * copy would start beside the writer and see the poison. On a card the played pass also leaves
+ * the read unordered: one more than the same pass without it. */
+namespace {
+const int64_t kPfBytes = 64 << 10;
+uint8_t* g_pf_src = nullptr;
+uint8_t* g_pf_dst = nullptr;
+/* A dispatch that touches no byte of the step: a copy between two buffers of its own. */
+int k_pf(const RadArgs* a, RadStream s) {
+    rad_memcpy_async(g_pf_dst, g_pf_src, kPfBytes, s);
+    return record("prefetch", a, s);
+}
+const RadParamSpec   g_pf_params[] = { { "bytes", RAD_P_INT, RAD_REQUIRED } };
+const RadOperandSpec g_pf_opds[]   = { { "w", RAD_OPD_WEIGHT, 0 } };
+const RadOpSchema    g_pf_schema   = { "prefetch", g_pf_params, 1, g_pf_opds, 1, "reads w" };
+const RadParamSpec   g_w1_params[] = { { "M", RAD_P_INT, RAD_REQUIRED } };
+const RadOperandSpec g_wr_opds[]   = { { "x", RAD_OPD_OUT, 0 } };
+const RadOpSchema    g_wr_schema   = { "late_write", g_w1_params, 1, g_wr_opds, 1, "writes x" };
+const RadOperandSpec g_cp_opds[]   = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
+const RadOpSchema    g_cp_schema   = { "copy", g_w1_params, 1, g_cp_opds, 2, "y = x" };
+}  /* namespace */
+
+TEST(a_prefetch_on_lane_zero_starts_beside_the_kernel_before_it_and_orders_nothing) {
+    ord_setup();
+    if (!g_pf_src) {
+        g_pf_src = (uint8_t*)rad_dev_alloc(kPfBytes, RAD_MEM_DEVICE);
+        g_pf_dst = (uint8_t*)rad_dev_alloc(kPfBytes, RAD_MEM_DEVICE);
+    }
+    REQUIRE(g_pf_src && g_pf_dst);
+    int64_t unordered[2] = { 0, 0 };
+    for (int with_pf = 0; with_pf < 2; ++with_pf) {
+        Fixture f;
+        rad_weight w = f.add_weight("blk.0.w", RAD_BF16, 8, 4, g_weight_bytes);
+        rad_buf x = f.add_buffer("x", RAD_I32, 4, 1, 0);
+        rad_buf y = f.add_buffer("y", RAD_I32, 4, 1, 256);
+        rad_op wr = f.add_op("rope", "M", { 8192 }, { k_late_write }, { "late_write" }, &g_wr_schema, {});
+        rad_op cp = f.add_op("rope", "M", { 8192 }, { k_copy }, { "copy" }, &g_cp_schema, {});
+        rad_op pf = f.add_op("prefetch", "M", { 8192 }, { k_pf }, { "prefetch" }, &g_pf_schema, { w });
+        /* Concurrent rows with no scratch, so the replay's analysis may overlap what has no
+         * hazard and must order what has one. */
+        for (rad_op o : { wr, cp, pf }) {
+            rad::Resolved& r = f.P.ops[o].bands[0].dom[RAD_DOMAIN_DEVICE];
+            r.scratch_bytes = 0;
+            const_cast<rad::KernelRow*>(r.row)->concurrent = true;
+        }
+        CHECK_OK(f.start(nullptr, false, /*record=*/true));
+        for (int round = 0; round < 6; ++round) {
+            *g_ord_value = 7000 + 10 * with_pf + round;
+            dev_put(f, f.ctx.buf_ptr(x), -7);
+            dev_put(f, f.ctx.buf_ptr(y), -8);
+            CHECK_OK(f.step(1, round, [&](Ctx& c) {
+                const RadOperand ox[1] = { RAD_B(x) };
+                CHECK_OK(c.issue(wr, ox, 1, RAD_N_BATCH));
+                if (with_pf) {
+                    const RadOperand ow[1] = { RAD_W(w) };
+                    CHECK_OK(c.issue(pf, ow, 1, RAD_N_BATCH));
+                }
+                const RadOperand oc[2] = { RAD_B(x), RAD_B(y) };
+                CHECK_OK(c.issue(cp, oc, 2, RAD_N_BATCH));
+            }));
+            CHECK_EQ(dev_get(f, f.ctx.buf_ptr(y)), 7000 + 10 * with_pf + round);
+        }
+        unordered[with_pf] = f.ctx.pass_counts().unordered;
+        if (f.ctx.records_passes()) CHECK(f.ctx.pass_counts().played >= 3);
+    }
+    /* Where passes are played the read went beside the writer in each of them. */
+    if (rad::tape_supported()) CHECK(unordered[1] > unordered[0]);
+}
+
 /* A calibration tap's gram_accum sums across passes while its plugin counts the summed rows in
  * step; a played pass reissues the sum without calling step (#122). A program holding one records
  * no passes; one without records them wherever the backend can. */

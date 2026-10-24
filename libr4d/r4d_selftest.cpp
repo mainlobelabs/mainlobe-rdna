@@ -52,6 +52,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cerrno>
 #include <cstdarg>
@@ -23781,6 +23783,425 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
     }
 }
 
+/* ------------------------------------------------------------------ MAINLOBE arpf2: --perfarpf
+ *
+ * The weight read beside the all-reduces (mainlobe/ARPF2.md) on two cards, in isolation. On the
+ * cards (2026-10-25) RADIANCE_PREFETCH made ar_hc_write ~30x slower under --profile-ops (14 to
+ * 440 us a call on one rank) while every lane-0 kernel of the other rank ran ~25 us late; this
+ * takes the engine out and keeps the shape of a decode step at one user.
+ *
+ * Each rank (a thread a card) runs, `iters` times on its lane-0 stream: `small` short kernels (a
+ * layer's norms, quantisers and small GEMMs; a 256 KiB read on 8 workgroups each), one cold 8 MiB
+ * weight stream (the GEMM in front of the all-reduce; a pool of 24 such weights, 192 MiB, past
+ * the 64 MB last-level cache), then ar_hc_write through pinned host memory (`ar_hc_write_host`,
+ * --p2p off) at Flash-Next's decode shape: 4 rows (one sequence's verify), n 2560, hc 4. The read
+ * beside it takes `MB` (default 6.7, one connection's mixing matrices) of the NEXT iteration's
+ * weight, so a read that lands shows as a faster GEMM stand-in. Arms, each on both ranks at once:
+ *
+ *   base       the chain alone
+ *   l1-read    + the engine's lane-1 form: lane 1 waits for an event recorded behind the GEMM
+ *              stand-in (hipStreamWaitEvent, a barrier packet on lane 1), then reads
+ *   l1-wait    + lane 1 takes the waits and no read
+ *   l1-idle    + lane 1 made, used once before the run, then idle
+ *   l1-free    + lane 1 reads with no wait (it runs whenever the card takes it)
+ *   l1-low     l1-read with lane 1 at the lowest stream priority (RADIANCE_LANE1_PRIORITY=low)
+ *   l1-nb16    l1-read on 16 workgroups, l1-nb4 on 4 (RADIANCE_TUNE=prefetch:nb=16 / 4)
+ *   l0-after   the read on lane 0 right after the all-reduce, ordered: what serialising costs
+ *   l0-beside  the same launched with HIP's any-order flag, no barrier bit, so it runs beside the
+ *              all-reduce: the engine's RADIANCE_PREFETCH_LANE=0 (Ctx::issue_body)
+ *   x-base     base with `extra` more streams a card, each waiting every iteration on the event
+ *              behind the GEMM stand-in and then running a short kernel (the engine's mover and
+ *              expert-prefetch queues, which wait on the compute stream's progress)
+ *   x-l1-read  l1-read beside those
+ *   x-l0-beside l0-beside beside those
+ *
+ * Per arm: the iteration (wall time on lane 0 over `iters`, with lane 1 joined back at the end as
+ * the engine joins it at a step's end; each rank and the slower), its tenths' spread (a slow mode
+ * that comes and goes shows there), and from a second, bracketed run (an event pair around each
+ * of the all-reduce, the GEMM stand-in, the first short kernel and the read, as --profile-ops
+ * brackets every op) their own times. HIP maps streams onto a few hardware queues
+ * (GPU_MAX_HW_QUEUES, 4 by default) beside the null stream's, so run it with GPU_MAX_HW_QUEUES=8
+ * to give every stream its own queue as the engine's backend does. */
+namespace arpf {
+
+enum Arm : int {
+    kBase, kL1Read, kL1Wait, kL1Idle, kL1Free, kL1Low, kL1Nb16, kL1Nb4, kL0After, kL0Beside,
+    kXBase, kXL1Read, kXL0Beside, kArms
+};
+struct ArmInfo { const char* name; const char* what; };
+const ArmInfo kInfo[kArms] = {
+    { "base",        "the chain alone" },
+    { "l1-read",     "lane 1 waits, then reads (the engine's form)" },
+    { "l1-wait",     "lane 1 waits, no read" },
+    { "l1-idle",     "lane 1 made, idle" },
+    { "l1-free",     "lane 1 reads, no wait" },
+    { "l1-low",      "l1-read, lane 1 at low priority" },
+    { "l1-nb16",     "l1-read on 16 workgroups" },
+    { "l1-nb4",      "l1-read on 4 workgroups" },
+    { "l0-after",    "read on lane 0 after the all-reduce, ordered" },
+    { "l0-beside",   "read on lane 0 beside the all-reduce (any-order)" },
+    { "x-base",      "base + extra waiting streams" },
+    { "x-l1-read",   "l1-read + extra waiting streams" },
+    { "x-l0-beside", "l0-beside + extra waiting streams" },
+};
+bool lane1(int a) { return (a >= kL1Read && a <= kL1Nb4) || a == kXL1Read; }
+bool reads1(int a) {
+    return a == kL1Read || a == kL1Free || a == kL1Low || a == kL1Nb16 || a == kL1Nb4 ||
+           a == kXL1Read;
+}
+bool waits1(int a) { return lane1(a) && a != kL1Idle && a != kL1Free; }
+bool reads0(int a) { return a == kL0After || a == kL0Beside || a == kXL0Beside; }
+bool beside0(int a) { return a == kL0Beside || a == kXL0Beside; }
+bool extras(int a) { return a >= kXBase; }
+
+constexpr int64_t kM = 4, kN = 2560, kHc = 4;          /* the decode write's shape */
+constexpr int     kPool = 24;                           /* weights of 8 MiB */
+constexpr int64_t kWeight = 8ll << 20;
+constexpr int64_t kSmall = 256ll << 10;
+constexpr int64_t kTiny = 16ll << 10;
+constexpr int     kTenths = 10;
+
+struct Opts { int iters = 2000; double mb = 6.7; int small = 8; int extra = 2; };
+
+/* What a card measured for one arm. `us` < 0: not run. */
+struct Res {
+    int    rc = RAD_OK;
+    double iter_us = -1.0, host_us = 0.0;
+    double tenth_lo = 0.0, tenth_hi = 0.0;
+    double ar_us = 0.0, gemm_us = 0.0, small_us = 0.0, read_us = 0.0;
+};
+
+struct Rank {
+    const RadKernelInfo* ar = nullptr;
+    const RadKernelInfo* pf = nullptr;
+    int (*any_order)(const RadArgs*, RadStream) = nullptr;
+    int rank = 0, dev = 0;
+    Opts o;
+    StBarrier* bar = nullptr;
+    std::atomic<int>* failed = nullptr;   /* shared: a rank that cannot go on stops both */
+    std::vector<int> arms;
+    int rc_init = RAD_OK;
+    std::vector<Res> res;
+    int lo_prio = 0, hi_prio = 0;
+};
+
+double now_us() {
+    return (double)std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count() / 1e3;
+}
+
+/* One read through the prefetch row: `bytes` of `w` (a u8 tensor of `cap` bytes) on `nb`
+ * workgroups; the any-order launch where `any`. */
+int read(const Rank& t, void* w, int64_t cap, int64_t bytes, int nb, hipStream_t s, bool any) {
+    RadTensor ts[1] = { T(w, RAD_U8, { cap }) };
+    RadParam ps[2] = { PI("bytes", bytes), PI("nb", nb) };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts; a.n_t = 1;
+    a.p = ps; a.n_p = 2;
+    return any ? t.any_order(&a, (RadStream)s) : t.pf->launch(&a, (RadStream)s);
+}
+
+void worker(Rank* t) {
+    t->res.assign((size_t)kArms, Res{});
+    if (st_set_device(t->dev) != hipSuccess) t->rc_init = RAD_E_DEVICE;
+    std::vector<RadParam> ip = { PI("world_size", 2), PI("M", kM), PI("n", kN), PI("hc", kHc),
+                                 PS("dtype", "bf16"), PI("wire", 0) };
+    void* inst = nullptr;
+    if (t->rc_init == RAD_OK) t->rc_init = t->ar->init(ip.data(), (int)ip.size(), t->rank, 2, &inst);
+    /* Allocated here, not through dalloc: two rank threads would race on g_allocs. */
+    void *y = nullptr, *inj = nullptr, *h = nullptr, *pool = nullptr, *small = nullptr;
+    const size_t yb = (size_t)(kM * kN * 2), ib = (size_t)(kM * kHc * 2), hb = (size_t)(kM * kHc * kN * 2);
+    if (t->rc_init == RAD_OK &&
+        (hipMalloc(&y, yb) != hipSuccess || hipMalloc(&inj, ib) != hipSuccess ||
+         hipMalloc(&h, hb) != hipSuccess || hipMalloc(&pool, (size_t)(kPool * kWeight)) != hipSuccess ||
+         hipMalloc(&small, (size_t)kSmall) != hipSuccess))
+        t->rc_init = RAD_E_NOMEM;
+    if (t->rc_init == RAD_OK) {
+        /* Small values so the repeated sum stays finite for a while; it is timed, not checked. */
+        std::vector<uint16_t> hy((size_t)(kM * kN), h_to_bf16(1e-3f));
+        std::vector<uint16_t> hi((size_t)(kM * kHc), h_to_bf16(1e-3f));
+        st_memcpy(y, hy.data(), yb, hipMemcpyHostToDevice);
+        st_memcpy(inj, hi.data(), ib, hipMemcpyHostToDevice);
+        st_memset(h, 0, hb);
+        st_memset(pool, 0x3c, (size_t)(kPool * kWeight));
+        st_memset(small, 0x3c, (size_t)kSmall);
+    }
+    if (t->rc_init != RAD_OK) t->failed->store(1);
+    t->bar->wait();
+
+    RadTensor at[3] = { T(y, RAD_BF16, { kM, kN }), T(inj, RAD_BF16, { kM, kHc }),
+                        T(h, RAD_BF16, { kM, kHc * kN }) };
+    RadArgs aa;
+    std::memset(&aa, 0, sizeof(aa));
+    aa.t = at; aa.n_t = 3;
+    aa.p = ip.data(); aa.n_p = (int)ip.size();
+    aa.instance = inst;
+    aa.rank = t->rank;
+    aa.world_size = 2;
+    char* const wpool = (char*)pool;
+    const int64_t rbytes = std::min<int64_t>(kWeight, (int64_t)(t->o.mb * 1e6) & ~15ll);
+
+    for (int arm : t->arms) {
+        Res& r = t->res[(size_t)arm];
+        /* The arm's streams: lane 0 always; lane 1 at its priority; the extras. */
+        hipStream_t l0 = nullptr, l1 = nullptr;
+        std::vector<hipStream_t> xs;
+        hipEvent_t join = nullptr, l1end = nullptr;
+        bool okk = !t->failed->load();
+        okk = okk && hip_ck(hipStreamCreateWithFlags(&l0, hipStreamNonBlocking),
+                            "hipStreamCreateWithFlags", __LINE__) == 0;
+        if (okk && lane1(arm))
+            okk = hip_ck(hipStreamCreateWithPriority(&l1, hipStreamNonBlocking,
+                                                     arm == kL1Low ? t->lo_prio : 0),
+                         "hipStreamCreateWithPriority", __LINE__) == 0;
+        for (int x = 0; okk && extras(arm) && x < t->o.extra; ++x) {
+            hipStream_t s = nullptr;
+            okk = hip_ck(hipStreamCreateWithFlags(&s, hipStreamNonBlocking),
+                         "hipStreamCreateWithFlags", __LINE__) == 0;
+            xs.push_back(s);
+        }
+        okk = okk && hip_ck(hipEventCreateWithFlags(&join, hipEventDisableTiming),
+                            "hipEventCreateWithFlags", __LINE__) == 0 &&
+              hip_ck(hipEventCreateWithFlags(&l1end, hipEventDisableTiming),
+                     "hipEventCreateWithFlags", __LINE__) == 0;
+        if (okk && arm == kL1Idle) {   /* used once, so the queue exists, then idle */
+            okk = read(*t, small, kSmall, kTiny, 1, l1, false) == RAD_OK;
+            st_stream_sync(l1);
+        }
+        if (!okk) { r.rc = RAD_E_DEVICE; t->failed->store(1); }
+        const int nb = arm == kL1Nb16 ? 16 : arm == kL1Nb4 ? 4 : 64;
+
+        /* One iteration; `ev`, when given, takes the bracketing events [ar, gemm, small, read]
+         * pairs. */
+        auto iter = [&](int i, hipEvent_t* ev) -> int {
+            int rc = RAD_OK;
+            for (int k = 0; k < t->o.small && rc == RAD_OK; ++k) {
+                if (ev && k == 0) st_ev_record(ev[4], l0);
+                rc = read(*t, small, kSmall, kSmall, 8, l0, false);
+                if (ev && k == 0) st_ev_record(ev[5], l0);
+            }
+            char* const wnow = wpool + (size_t)(i % kPool) * (size_t)kWeight;
+            char* const wnext = wpool + (size_t)((i + 1) % kPool) * (size_t)kWeight;
+            if (ev) st_ev_record(ev[2], l0);
+            if (rc == RAD_OK) rc = read(*t, wnow, kWeight, kWeight, 64, l0, false);
+            if (ev) st_ev_record(ev[3], l0);
+            if (waits1(arm) || !xs.empty())
+                hip_ck(hipEventRecord(join, l0), "hipEventRecord", __LINE__);
+            if (waits1(arm))
+                hip_ck(hipStreamWaitEvent(l1, join, 0), "hipStreamWaitEvent", __LINE__);
+            if (reads1(arm) && rc == RAD_OK) {
+                if (ev) st_ev_record(ev[6], l1);
+                rc = read(*t, wnext, kWeight, rbytes, nb, l1, false);
+                if (ev) st_ev_record(ev[7], l1);
+            }
+            if (ev) st_ev_record(ev[0], l0);
+            if (rc == RAD_OK) rc = t->ar->launch(&aa, (RadStream)l0);
+            if (ev) st_ev_record(ev[1], l0);
+            if (reads0(arm) && rc == RAD_OK) {
+                if (ev) st_ev_record(ev[6], l0);
+                rc = read(*t, wnext, kWeight, rbytes, 64, l0, beside0(arm));
+                if (ev) st_ev_record(ev[7], l0);
+            }
+            /* The mover's and the expert prefetch's queues: each waits on lane 0's progress (the
+             * expert prefetch rides on its next dispatch) and runs a short kernel. */
+            for (hipStream_t s : xs) {
+                hip_ck(hipStreamWaitEvent(s, join, 0), "hipStreamWaitEvent", __LINE__);
+                if (rc == RAD_OK) rc = read(*t, small, kSmall, kTiny, 1, s, false);
+            }
+            return rc;
+        };
+        auto sync_all = [&] {
+            if (l1) {   /* lane 1 back into lane 0, as the engine joins it at a step's end */
+                hip_ck(hipEventRecord(l1end, l1), "hipEventRecord", __LINE__);
+                hip_ck(hipStreamWaitEvent(l0, l1end, 0), "hipStreamWaitEvent", __LINE__);
+            }
+            st_stream_sync(l0);
+            for (hipStream_t s : xs) st_stream_sync(s);
+        };
+
+        /* Warm-up, then the timed run, then the bracketed one; both ranks start each together.
+         * Every rank passes every barrier whatever its state, so a failing rank ends the arm on
+         * both instead of leaving the other spinning in its all-reduce. */
+        const int warm = std::max(50, t->o.iters / 4);
+        t->bar->wait();
+        bool go = !t->failed->load();
+        for (int i = 0; go && i < warm; ++i)
+            if (t->failed->load() || (r.rc = iter(i, nullptr)) != RAD_OK) {
+                t->failed->store(1);
+                go = false;
+            }
+        if (okk) sync_all();
+        t->bar->wait();
+        go = !t->failed->load();
+        if (go) {
+            std::vector<hipEvent_t> te(kTenths + 1);
+            for (hipEvent_t& e : te) st_ev_create(&e);
+            const int per = std::max(1, t->o.iters / kTenths);
+            const double h0 = now_us();
+            st_ev_record(te[0], l0);
+            for (int i = 0; i < per * kTenths && r.rc == RAD_OK; ++i) {
+                if (t->failed->load()) { r.rc = RAD_E_STATE; break; }   /* the other rank stopped */
+                r.rc = iter(warm + i, nullptr);
+                if ((i + 1) % per == 0) {
+                    if (l1 && (i + 1) == per * kTenths) {
+                        hip_ck(hipEventRecord(l1end, l1), "hipEventRecord", __LINE__);
+                        hip_ck(hipStreamWaitEvent(l0, l1end, 0), "hipStreamWaitEvent", __LINE__);
+                    }
+                    st_ev_record(te[(size_t)((i + 1) / per)], l0);
+                }
+            }
+            r.host_us = (now_us() - h0) / (double)(per * kTenths);
+            if (r.rc != RAD_OK) t->failed->store(1);
+            sync_all();
+            float ms = 0.0f;
+            st_ev_elapsed(&ms, te[0], te[kTenths]);
+            r.iter_us = (double)ms * 1000.0 / (double)(per * kTenths);
+            r.tenth_lo = 1e30; r.tenth_hi = 0.0;
+            for (int k = 0; k < kTenths; ++k) {
+                float m = 0.0f;
+                st_ev_elapsed(&m, te[(size_t)k], te[(size_t)k + 1]);
+                const double u = (double)m * 1000.0 / (double)per;
+                r.tenth_lo = std::min(r.tenth_lo, u);
+                r.tenth_hi = std::max(r.tenth_hi, u);
+            }
+            for (hipEvent_t e : te) st_ev_destroy(e);
+        }
+        t->bar->wait();
+        go = !t->failed->load();
+        if (go) {
+            const int nbr = std::min(256, std::max(32, t->o.iters / 8));
+            std::vector<hipEvent_t> be((size_t)nbr * 8);
+            for (hipEvent_t& e : be) st_ev_create(&e);
+            for (int i = 0; i < nbr && r.rc == RAD_OK; ++i)
+                r.rc = iter(warm + t->o.iters + i, &be[(size_t)i * 8]);
+            if (r.rc != RAD_OK) t->failed->store(1);
+            sync_all();
+            double s[4] = { 0, 0, 0, 0 };
+            for (int i = 0; i < nbr; ++i)
+                for (int k = 0; k < 4; ++k) {
+                    if (k == 3 && !reads1(arm) && !reads0(arm)) continue;
+                    float m = 0.0f;
+                    st_ev_elapsed(&m, be[(size_t)i * 8 + 2 * k], be[(size_t)i * 8 + 2 * k + 1]);
+                    s[k] += (double)m * 1000.0;
+                }
+            r.ar_us = s[0] / nbr; r.gemm_us = s[1] / nbr; r.small_us = s[2] / nbr;
+            r.read_us = s[3] / nbr;
+            for (hipEvent_t e : be) st_ev_destroy(e);
+        }
+        t->bar->wait();
+        if (join) st_ev_destroy(join);
+        if (l1end) st_ev_destroy(l1end);
+        for (hipStream_t s : xs) hip_ck(hipStreamDestroy(s), "hipStreamDestroy", __LINE__);
+        if (l1) hip_ck(hipStreamDestroy(l1), "hipStreamDestroy", __LINE__);
+        if (l0) hip_ck(hipStreamDestroy(l0), "hipStreamDestroy", __LINE__);
+    }
+    if (inst && t->ar->fini) t->ar->fini(inst);
+    for (void* p : { y, inj, h, pool, small }) if (p) st_free(p);
+}
+
+}  /* namespace arpf */
+
+static void arpf_perf(const Plugin& pl, const arpf::Opts& o) {
+    using namespace arpf;
+    int nd = 0;
+    if (hipGetDeviceCount(&nd) != hipSuccess) nd = 0;
+    std::vector<int> devs;
+    for (int d = 0; d < nd; ++d) {
+        hipDeviceProp_t p;
+        if (hipGetDeviceProperties(&p, d) == hipSuccess && !std::strncmp(p.gcnArchName, "gfx1201", 7))
+            devs.push_back(d);
+    }
+    if (devs.size() < 2) {
+        skip("--perfarpf", "needs two gfx1201 cards (HIP_VISIBLE_DEVICES=0,1)");
+        return;
+    }
+    const RadKernelInfo* ar = find(pl, "ar_hc_write_host");
+    const RadKernelInfo* pf = find(pl, "prefetch");
+    if (!ar || !pf) { ok("--perfarpf: rows ar_hc_write_host and prefetch", false, "row absent"); return; }
+    int (*any)(const RadArgs*, RadStream) = nullptr;
+    {
+        void* p = dlsym(pl.h, "r4d_selftest_prefetch_any_order");
+        std::memcpy(&any, &p, sizeof p);
+    }
+    int lo = 0, hi = 0;
+    if (hipDeviceGetStreamPriorityRange(&lo, &hi) != hipSuccess) lo = hi = 0;
+    const char* hwq = std::getenv("GPU_MAX_HW_QUEUES");
+    std::printf("--perfarpf: ar_hc_write through pinned host memory (--p2p off) at M %lld n %lld "
+                "hc %lld on devices %d and %d, %d iterations an arm of %d short kernels, an 8 MiB "
+                "weight stream and the all-reduce; a read of %.1f MB beside it; %d extra streams "
+                "in the x- arms\n", (long long)kM, (long long)kN, (long long)kHc, devs[0], devs[1],
+                o.iters, o.small, o.mb, o.extra);
+    std::printf("  HIP: GPU_MAX_HW_QUEUES=%s (HIP's default is 4: past it streams share hardware "
+                "queues; 8 gives each its own); stream priorities %d (least) .. %d; any-order "
+                "launch %s\n", hwq ? hwq : "unset", lo, hi,
+                any ? "present" : "absent (no l0-beside arms)");
+    std::atomic<int> failed{0};
+    StBarrier bar(2);
+    Rank rk[2];
+    for (int r = 0; r < 2; ++r) {
+        Rank& x = rk[r];
+        x.ar = ar; x.pf = pf; x.any_order = any; x.rank = r; x.dev = devs[(size_t)r];
+        x.o = o; x.bar = &bar; x.failed = &failed; x.lo_prio = lo; x.hi_prio = hi;
+        for (int a = 0; a < kArms; ++a) {
+            if (beside0(a) && !any) continue;
+            if (extras(a) && o.extra <= 0) continue;
+            x.arms.push_back(a);
+        }
+    }
+    std::thread t0(worker, &rk[0]), t1(worker, &rk[1]);
+    t0.join();
+    t1.join();
+    if (rk[0].rc_init != RAD_OK || rk[1].rc_init != RAD_OK) {
+        ok("--perfarpf: the all-reduce instance and buffers on both cards", false,
+           fmt("init rc %d / %d", rk[0].rc_init, rk[1].rc_init));
+        return;
+    }
+    std::printf("\n  %-12s %-50s %17s %8s %13s | %-34s\n", "arm", "", "iteration us r0/r1",
+                "vs base", "tenths r0", "bracketed us (rank 1): AR GEMM short read");
+    const Res& b0 = rk[0].res[kBase];
+    const Res& b1 = rk[1].res[kBase];
+    const double base = std::max(b0.iter_us, b1.iter_us);
+    for (int a : rk[0].arms) {
+        const Res& r0 = rk[0].res[(size_t)a];
+        const Res& r1 = rk[1].res[(size_t)a];
+        if (r0.rc != RAD_OK || r1.rc != RAD_OK || r0.iter_us < 0 || r1.iter_us < 0) {
+            std::printf("  %-12s %-50s  not run (rc %d / %d)\n", kInfo[a].name, kInfo[a].what,
+                        r0.rc, r1.rc);
+            continue;
+        }
+        const double it = std::max(r0.iter_us, r1.iter_us);
+        std::printf("  %-12s %-50s %8.1f /%7.1f %+7.1f%% %6.1f-%-6.1f | %6.1f %6.1f %6.1f %6.1f "
+                    "(r0: %.1f %.1f)\n",
+                    kInfo[a].name, kInfo[a].what, r0.iter_us, r1.iter_us,
+                    base > 0 ? 100.0 * (it - base) / base : 0.0, r0.tenth_lo, r0.tenth_hi,
+                    r1.ar_us, r1.gemm_us, r1.small_us, r1.read_us, r0.ar_us, r0.small_us);
+    }
+    const double host = std::max(b0.host_us, b1.host_us);
+    std::printf("\n  host enqueue %.1f us an iteration at base (GPU %.1f): %s\n", host, base,
+                host > 0.8 * base ? "close to the GPU time, so the run may be host-bound -- read "
+                                    "the arms against each other, not as absolute times"
+                                  : "the GPU sets the pace");
+    /* The questions ARPF2.md asks of this table. */
+    auto it_of = [&](int a) {
+        const Res& r0 = rk[0].res[(size_t)a];
+        const Res& r1 = rk[1].res[(size_t)a];
+        return r0.iter_us < 0 || r1.iter_us < 0 ? -1.0 : std::max(r0.iter_us, r1.iter_us);
+    };
+    auto pct = [&](int a) {
+        const double v = it_of(a);
+        return v < 0 || base <= 0 ? 0.0 : 100.0 * (v - base) / base;
+    };
+    std::printf("  reads on lane 1 %+.1f %%, its waits alone %+.1f %%, an idle lane 1 %+.1f %%, "
+                "reads with no wait %+.1f %%; low priority %+.1f %%, 16 / 4 workgroups %+.1f / "
+                "%+.1f %%; lane 0 ordered %+.1f %%, beside %+.1f %%\n",
+                pct(kL1Read), pct(kL1Wait), pct(kL1Idle), pct(kL1Free), pct(kL1Low), pct(kL1Nb16),
+                pct(kL1Nb4), pct(kL0After), any ? pct(kL0Beside) : 0.0);
+    std::printf("  RESULT arpf %s\n", pct(kL1Read) > 10.0 ? "REPRODUCED: the lane-1 reads slow the "
+                "chain; see which other arms do" : "not reproduced at this size: the lane-1 reads "
+                "cost under 10 %");
+}
+
 /* ------------------------------------------------------------------ the device sweep */
 
 /* embed_lookup_q against a host gather of the same bytes, through the host side's own conversions.
@@ -27173,6 +27594,14 @@ static void usage(void) {
                 "  --perfhc1 M [iters]:  MAINLOBE: hc_read_e4m3 at Qwen3.8-Flash-Next's shape and M\n"
                 "             decode rows, the split launches against the one launch (tunable\n"
                 "             `launch` 1, each `upw`), over 24 connections' weights back to back.\n"
+                "  --perfarpf [iters] [MB] [short] [extra]:  MAINLOBE arpf2 (mainlobe/ARPF2.md), two\n"
+                "             cards: Flash-Next's decode all-reduce through pinned host memory\n"
+                "             (ar_hc_write_host) behind short kernels and a cold weight stream, alone\n"
+                "             and with a read of MB (6.7) beside it in each form -- on lane 1 behind\n"
+                "             a wait, waits alone, an idle lane 1, no wait, low priority, 16 / 4\n"
+                "             workgroups, on lane 0 ordered and beside (any-order), and with `extra`\n"
+                "             (2) waiting streams; iteration and bracketed per-op times. Skips on one\n"
+                "             card. Run with GPU_MAX_HW_QUEUES=8.\n"
                 "  --perfhc M [iters]:  hc_read_e4m3 at Qwen3.8-Flash-Next's shape and M rows, every\n"
                 "             prefill-tile form (PF2 from M=512) compared byte for byte and timed\n"
                 "             as one op each;\n"
@@ -27316,6 +27745,9 @@ int main(int argc, char** argv) {
     int mf_it = 200;
     long long kda_m = 0, proj_m = 0;
     int kda_it = 50, proj_it = 100;
+    bool arpf_on = false;                       /* MAINLOBE arpf2 --perfarpf */
+    int arpf_it = 2000, arpf_small = 8, arpf_extra = 2;
+    double arpf_mb = 6.7;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--real")) {
             if (i + 5 >= argc) { usage(); return 2; }
@@ -27445,6 +27877,13 @@ int main(int argc, char** argv) {
             ar8_n = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar8_it = (int)std::strtol(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar8_dt = argv[++i];
+        } else if (!std::strcmp(argv[i], "--perfarpf")) {
+            /* MAINLOBE arpf2: the read beside the decode all-reduce, two cards. */
+            arpf_on = true;
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) arpf_it = (int)std::strtol(argv[++i], nullptr, 0);
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) arpf_mb = std::strtod(argv[++i], nullptr);
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) arpf_small = (int)std::strtol(argv[++i], nullptr, 0);
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) arpf_extra = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--perfmhcpre")) {
             /* mhc_pre and mhc_post at GLM's shape, 16-byte rows against pitched ones. */
             if (i + 1 >= argc) { usage(); return 2; }
@@ -27649,6 +28088,21 @@ int main(int argc, char** argv) {
         skip("eight-rank all-reduce timing", "built without HIP");
 #endif
         return 0;
+    }
+    if (arpf_on) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        arpf::Opts o;
+        o.iters = arpf_it > 0 ? arpf_it : 2000;
+        o.mb = arpf_mb > 0.0 && arpf_mb <= 8.0 ? arpf_mb : 6.7;
+        o.small = arpf_small >= 0 && arpf_small <= 64 ? arpf_small : 8;
+        o.extra = arpf_extra >= 0 && arpf_extra <= 8 ? arpf_extra : 2;
+        arpf_perf(pl, o);
+#else
+        (void)arpf_it; (void)arpf_mb; (void)arpf_small; (void)arpf_extra;
+        skip("--perfarpf", "built without HIP");
+#endif
+        return g_fail ? 1 : 0;
     }
     if (mhc_m) {
         if (!load(&pl, path)) return 1;

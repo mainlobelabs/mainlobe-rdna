@@ -492,6 +492,8 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     w.o.cq() ? brows(w.o.cq(), DT) : RAD_NONE,
                     w.o.cq() ? brows(w.o.cs(), DT) : RAD_NONE);
     }
+    /* MAINLOBE arpf2: the lane-0 form of the same read, started beside the recurrence. */
+    if (!out_fused(T)) prefetch_after(c, pf_out, prefetch_height(batch));
 
     /* The output a piece at a time where the caller takes the all-reduce that way (ArPieces): the
      * gated norm, quantiser and out projection are per row, so a pure prefill step can finish them
