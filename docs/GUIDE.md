@@ -2983,6 +2983,7 @@ reductions running on fewer blocks: Qwen3.8-27B's 41k-token prefill 9.5 s uncapp
 | `RADIANCE_CALIB_DIR` | where an engine run writes calibration data for a recipe's `gptq calib=DIR` |
 | `RADIANCE_CALIB_TOKENS` | with `RADIANCE_CALIB_DIR`, the tokens the calibration tap accumulates before it writes and switches itself off (default 65536) |
 | `RADIANCE_G3_CALIB_LAYERS` | `lo:hi`: `arch/gemma3`'s calibration tap over layers lo to hi - 1 only, to take a large model's Grams in passes (docs/ARCHITECTURES.md) |
+| `RADIANCE_ML_CALIB_TRUNK` | MAINLOBE, `arch/qwen4exp_fp8`: with `RADIANCE_CALIB_DIR`, also tap the trunk projections' inputs (the mixer read for `ssm_inz` / `attn_qg` / `attn_k` / `attn_v`, the out projections' inputs as rank `.part` files), for a six-bit trunk's GPTQ (mainlobe/INT6.md). `RADIANCE_ML_CALIB_LAYERS` `lo:hi` narrows the layers; `RADIANCE_ML_CALIB_MOE=0` leaves the MoE block's own tap off |
 | `RADIANCE_PROFILE_EVERY` | with `--profile-ops`, dump the per-op table every N steps (default 32) |
 | `RADIANCE_LOG_STEPS` | log one line per step: its phase, sequences, and each one's token count and context (§4.5) |
 | `RADIANCE_AR8_SHARD_WEIGHTS`, `RADIANCE_AR8_PIECES` | the eight-rank two-shot's shard weights (`auto`, the default, reads the PCIe links; `off`; or eight integers) and piece count, with `RADIANCE_AR8_SHARD_WEIGHTS_MIN_ELEMS` and `RADIANCE_AR8_PIECES_MIN_ELEMS` for the message size each starts at (§4.7) |
