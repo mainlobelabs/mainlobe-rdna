@@ -149,10 +149,20 @@ Names used throughout:
   - Its lead is kernel time. Its 461K / 676K pools can't hold 8 x 232K.
   - pc-rc1's native prefix cache works (87K warm TTFT 0.69 s), but it runs without MTP, at about half speed.
 
+## Window 2 (2026-10-24 evening, `$ML_RESULTS/livekv2/RESULTS.md`)
+
+- **sd2 and sd3 are at parity.** Two alternated repeats each, both with the vision tower in RAM: 232K N=1/2, 116K N=4 and
+  1-user speed all within run-to-run spread, and T=0 identical. Window 1's low-N dip on Q came from Q's other flags.
+- **`--live-kv-admit 1000000` (image sd4) matches the best static policy at both shapes.**
+  - 8 x 232K arriving together finish in 25.0 s (all at once: 42.6 s; static 4 slots: 25.2 s).
+  - 6 x 145K finish in 14.4 s (8 slots: 14.5 s; static 4 slots: 19.0 s).
+- **`--draft-live-kv` keeps the drafter's history pass, and that pass costs ~7 ms a step at 8 x 232K.** So it lost to both
+  3 drafts and no drafter: 210 vs 231 / 260 tok/s. Off.
+
 ## Backlog
 
-- Live-KV-aware admission (~1M) and load-aware draft depth (the two biggest 8 x 262K levers, measured 2026-10-24).
-- Repeat the low-N long-context cells: sd2 + vision-ram vs sd3 + vision-ram, to settle #209's cost.
+- Draft-off v2: skip the history pass too, and measure acceptance after resume. v1 (`--draft-live-kv`, which keeps the history
+  pass) lost: 210 vs 231 tok/s at 8 x 232K. Low priority while `--live-kv-admit` holds the live context near 1M.
 
 - `--max-num-batched-tokens 6144` and `--prefill-interleave` for concurrent prompt reading.
 - The R1 T=1 slow path.
