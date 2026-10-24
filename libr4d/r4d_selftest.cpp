@@ -4884,6 +4884,154 @@ static void i8a8_numeric(const Plugin& pl, const char* row, int64_t M, int64_t N
     ok(nm, rel < 5e-3, d);
 }
 
+/* MAINLOBE W6A8 (r4d_gemm_fp8a8.hip's W6 instantiations): quant_act_i8g on a bf16 activation, then
+ * an i6a8 GEMM on its codes, against the planes' meaning as i8a8_numeric measures it, and against
+ * the int8 twin `twin` over the same codes widened to int8 and stored by the twin's own hooks: byte
+ * for byte, which is the claim the format rests on (each stored byte four times its code, a quarter
+ * of the scale in the fold). The weight is i6 with a bf16 scale per row per 128 K (libquant's
+ * `codes=i6 group=128 scale=bf16`), every code from -32 to 31 present; the hooks' inverse must
+ * give the planes back and the scale plane must be the twin's bytes. */
+static void i6a8_numeric(const Plugin& pl, const char* row, const char* twin, int64_t M, int64_t N,
+                         int64_t K) {
+    if (!sel(row) && !sel("quant_act_i8g")) return;
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "%s numeric M=%lld N=%lld K=%lld", row, (long long)M,
+                  (long long)N, (long long)K);
+    const RadKernelInfo* r  = find(pl, row);
+    const RadKernelInfo* r8 = find(pl, twin);
+    const RadKernelInfo* qz = find(pl, "quant_act_i8g");
+    if (!r || !r8 || !qz || !r->layout || !r->relayout || !r8->layout || !r8->relayout) {
+        ok(nm, false, "rows or hooks absent");
+        return;
+    }
+    const int64_t nkb = K / 128;
+    Planes p6, p8;
+    p6.enc = rad_enc_affine(RAD_I6, RAD_BF16, 1, 128);
+    p8.enc = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    p6.size(N, K);
+    p8.size(N, K);
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t k = 0; k < K; ++k) {
+            const int code = (int)((n * 37 + k * 11 + (k / 128) * 5) % 64) - 32;
+            rad_store_bits(p6.data[0].data() + n * p6.row_bytes(0), 6, k, (uint32_t)code & 63u);
+            p8.data[0][(size_t)(n * K + k)] = (uint8_t)(int8_t)code;
+        }
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t g = 0; g < nkb; ++g) {
+            const float s = std::ldexp(1.0f, (int)((n / 16) % 5) - 9 - (int)(g % 3)) *
+                            (1.0f + 0.125f * (float)((n * 7 + g) % 5));
+            rad_store_f32(p6.data[1].data(), RAD_BF16, n * nkb + g, s);
+            rad_store_f32(p8.data[1].data(), RAD_BF16, n * nkb + g, s);
+        }
+    const std::vector<RadParam> lp6 = { PI("N", N), PI("K", K), PI("group", 128), PS("dtype", "i6a8") };
+    const std::vector<RadParam> lp8 = { PI("N", N), PI("K", K), PI("group", 128), PS("dtype", "i8a8") };
+    std::vector<uint8_t> w6q, w6s, w8q, w8s;
+    const int s1 = stored(r, lp6, 2, p6, { "codes" }, &w6q), s2 = stored(r, lp6, 3, p6, { "scale" }, &w6s);
+    const int s3 = stored(r8, lp8, 2, p8, { "codes" }, &w8q), s4 = stored(r8, lp8, 3, p8, { "scale" }, &w8s);
+    if (s1 != RAD_OK || s2 != RAD_OK || s3 != RAD_OK || s4 != RAD_OK) {
+        ok(nm, false, "relayout rc " + std::to_string(s1) + "/" + std::to_string(s2) + "/" +
+                          std::to_string(s3) + "/" + std::to_string(s4));
+        return;
+    }
+    {
+        std::string why;
+        const std::string what = std::string(row) + " i6 tiles and tile-major scales invert";
+        ok(what.c_str(), restores(r, lp6, 2, p6, { "codes" }, w6q, &why) &&
+                         restores(r, lp6, 3, p6, { "scale" }, w6s, &why), why);
+        const std::string w2 = std::string(row) + " stores the int8 twin's scale plane";
+        ok(w2.c_str(), w6s == w8s, "the stored scale planes differ");
+        const std::string w3 = std::string(row) + " stores N*K*6/8 bytes of codes";
+        ok(w3.c_str(), (int64_t)w6q.size() == N * K * 3 / 4, std::to_string(w6q.size()) + " bytes");
+    }
+
+    std::vector<uint16_t> ha((size_t)(M * K));
+    for (int64_t i = 0; i < M; ++i)
+        for (int64_t k = 0; k < K; ++k)
+            ha[(size_t)(i * K + k)] = h_to_bf16((float)(((i * 7 + k * 13) % 401) - 200) * 0.05f *
+                                                ((k % 3) ? 1.f : -1.f) * ((k % 517 == 3) ? 30.f : 1.f));
+    void* d_a  = dalloc(ha.size() * 2);
+    void* d_q  = dalloc((size_t)(M * K));
+    void* d_qs = dalloc((size_t)(M * nkb) * 4);
+    void* d_w6 = dalloc(w6q.size());
+    void* d_w8 = dalloc(w8q.size());
+    void* d_s  = dalloc(w6s.size());
+    void* d_y6 = dalloc((size_t)(M * N) * 2);
+    void* d_y8 = dalloc((size_t)(M * N) * 2);
+    if (!d_a || !d_q || !d_qs || !d_w6 || !d_w8 || !d_s || !d_y6 || !d_y8) {
+        ok(nm, false, "hipMalloc failed");
+        return;
+    }
+    st_memcpy(d_a, ha.data(), ha.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_w6, w6q.data(), w6q.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_w8, w8q.data(), w8q.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_s, w6s.data(), w6s.size(), hipMemcpyHostToDevice);
+
+    auto launch = [&](const RadKernelInfo* k, std::vector<RadTensor> ts, std::vector<RadParam> ps) {
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        a.world_size = 1;
+        void* scr = nullptr;
+        if (k->scratch) {
+            const int64_t need = k->scratch(&a);
+            if (need > 0) { scr = dalloc((size_t)need); a.scratch = scr; a.scratch_bytes = need; }
+        }
+        const int rc = k->launch(&a, (RadStream) nullptr);
+        return rc == RAD_OK && st_stream_sync(nullptr) == hipSuccess ? RAD_OK : (rc ? rc : -1);
+    };
+    int rc = launch(qz, { T(d_a, RAD_BF16, { M, K }), T(d_q, RAD_I8, { M, K }), T(d_qs, RAD_F32, { M, nkb }) },
+                    { PI("M", M), PI("n", K), PI("group", 128), PS("dtype", "bf16") });
+    if (rc != RAD_OK) { ok(nm, false, "quant_act_i8g rc " + std::to_string(rc)); return; }
+    std::vector<int8_t> hq((size_t)(M * K));
+    std::vector<float> hqs((size_t)(M * nkb));
+    st_memcpy(hq.data(), d_q, hq.size(), hipMemcpyDeviceToHost);
+    st_memcpy(hqs.data(), d_qs, hqs.size() * 4, hipMemcpyDeviceToHost);
+
+    auto gemm = [&](const RadKernelInfo* k, void* w, uint32_t wdt, void* y, const char* dt) {
+        std::vector<RadTensor> ts = {
+            T(d_q, RAD_I8, { M, K }), T(d_qs, RAD_F32, { M, nkb }), T(w, wdt, { N, K }),
+            T(d_s, RAD_BF16, { N, nkb }), T(y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }),
+            T(nullptr, RAD_U8, { 1 }),
+        };
+        absent(ts[5]); absent(ts[6]);
+        return launch(k, ts, { PI("M", M), PI("N", N), PI("K", K), PI("group", 128), PS("dtype", dt) });
+    };
+    rc = gemm(r, d_w6, RAD_I6, d_y6, "i6a8");
+    const int rc8 = gemm(r8, d_w8, RAD_I8, d_y8, "i8a8");
+    if (rc != RAD_OK || rc8 != RAD_OK) {
+        ok(nm, false, "rc=" + std::to_string(rc) + " twin rc=" + std::to_string(rc8));
+        return;
+    }
+    std::vector<uint16_t> hy6((size_t)(M * N)), hy8((size_t)(M * N));
+    st_memcpy(hy6.data(), d_y6, hy6.size() * 2, hipMemcpyDeviceToHost);
+    st_memcpy(hy8.data(), d_y8, hy8.size() * 2, hipMemcpyDeviceToHost);
+    int64_t differ = 0;
+    for (size_t i = 0; i < hy6.size(); ++i) differ += hy6[i] != hy8[i];
+    {
+        const std::string what = std::string(row) + " == " + twin + " over the widened codes, M=" +
+                                 std::to_string(M) + " N=" + std::to_string(N) + " K=" + std::to_string(K);
+        ok(what.c_str(), differ == 0, std::to_string(differ) + " outputs differ");
+    }
+    const int64_t nstep = N > 96 ? N / 96 : 1;
+    double num = 0, den = 0;
+    for (int64_t i = 0; i < M; ++i)
+        for (int64_t n = 0; n < N; n += (n + nstep < N ? nstep : 1)) {
+            double acc = 0;
+            for (int64_t k = 0; k < K; ++k)
+                acc += (double)hq[(size_t)(i * K + k)] * hqs[(size_t)(i * nkb + k / 128)] *
+                       (double)(int8_t)p8.data[0][(size_t)(n * K + k)] *
+                       rad_load_f32(p6.data[1].data(), RAD_BF16, n * nkb + k / 128);
+            const double d = (double)h_bf16(hy6[(size_t)(i * N + n)]) - acc;
+            num += d * d;
+            den += acc * acc;
+        }
+    const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    char d[64];
+    std::snprintf(d, sizeof d, "rel_l2 %.3e", rel);
+    ok(nm, rel < 5e-3, d);
+}
+
 /* The rotated int8 trunk against the f32 product it approximates. i8a8_numeric's reference uses
  * the quantiser's own codes, so it would pass with the weight and activation rotated by different
  * transforms; this one measures meaning. The weight is quantised on the host as libquant writes
@@ -17210,9 +17358,15 @@ static void w8_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int iters
     };
     absent(i8g[5]); absent(i8g[6]);
     run("gemm_i8a8_tiled", "i8a8", i8g);
+    /* MAINLOBE W6A8: the int8 twins over a 6-bit weight, three quarters of the bytes (any bytes
+     * are valid tiles); the same activation and scale planes. */
+    std::vector<RadTensor> i6g = i8g;
+    i6g[2] = T(d_w, RAD_I6, { N, K });
+    run("gemm_i6a8_tiled", "i6a8", i6g);
     if (M <= 64) {
         run("gemm_fp8a8_nt_m16", "fp8a8", fp8);
         run("gemm_i8a8_nt_m16", "i8a8", i8g);
+        run("gemm_i6a8_nt_m16", "i6a8", i6g);
     }
 }
 
@@ -24620,6 +24774,15 @@ static void device_phase(const Plugin& pl) {
         i8a8_numeric(pl, "gemm_i8a8_nt_m16", 64, 512, 640);
         i8a8_numeric(pl, "gemm_i8a8_tiled", 200, 256, 640);
         i8a8_numeric(pl, "gemm_i8a8_tiled", 2048, 512, 2560);
+        /* MAINLOBE W6A8: a ragged shape, the per-rank decode shapes of the INT6 trunk (input
+         * projection at a 1-user verify, out projection at an 8-user one), split-K, and prefill. */
+        i6a8_numeric(pl, "gemm_i6a8_nt_m16", "gemm_i8a8_nt_m16", 5, 272, 384);
+        i6a8_numeric(pl, "gemm_i6a8_nt_m16", "gemm_i8a8_nt_m16", 4, 8192, 2560);
+        i6a8_numeric(pl, "gemm_i6a8_nt_m16", "gemm_i8a8_nt_m16", 32, 2560, 3072);
+        i6a8_numeric(pl, "gemm_i6a8_nt_m16", "gemm_i8a8_nt_m16", 16, 256, 2048);
+        i6a8_numeric(pl, "gemm_i6a8_nt_m16", "gemm_i8a8_nt_m16", 64, 512, 640);
+        i6a8_numeric(pl, "gemm_i6a8_tiled", "gemm_i8a8_tiled", 200, 256, 640);
+        i6a8_numeric(pl, "gemm_i6a8_tiled", "gemm_i8a8_tiled", 2048, 6144, 2560);
         /* The bias GEMM: three shapes on the 128 x 128 kernel (ragged N with an unaligned pitch;
          * an aligned ragged N with a K tail; K below one tile) and one on the 64 x 64 kernel. */
         bias_gemm_numeric(pl, 1100, 1001, 200, 1, true, false);
@@ -25829,8 +25992,8 @@ static void usage(void) {
                 "             byte for byte with the host arithmetic, with GB/s and TFLOP/s.\n"
                 "  --perfq N K M [iters]:  the block-quantised trunk rows GLM resolves to: E4M3 with\n"
                 "             F32 block scales and the three OCP-MXFP4 rows, GB/s on weight + scales.\n"
-                "  --perfw8 N K M [iters]:  the 8-bit trunk GEMMs -- block E4M3 W8A8 and the int8\n"
-                "             rows -- at one shape, each with its TFLOP/s.\n"
+                "  --perfw8 N K M [iters]:  the 8-bit trunk GEMMs -- block E4M3 W8A8, the int8\n"
+                "             rows and their 6-bit W6A8 twins -- at one shape, each with its TFLOP/s.\n"
                 "  --perfw2 N K M [iters]:  the int2 DFlash2 draft head at every variant it has.\n"
                 "  --perfhc M [iters]:  hc_read_e4m3 at Qwen3.8-Flash-Next's shape and M rows, every\n"
                 "             prefill-tile form (PF2 from M=512) compared byte for byte and timed\n"

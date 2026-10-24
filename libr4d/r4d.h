@@ -692,6 +692,16 @@ int  r4d_logits_gemm_i8(long a, long wq, long c, int M, int K, int N, int a_ld, 
 int  r4d_gemm_i8a8_tiled(long a, long ascale, long wq, long ws, long c,
                          int M, int K, int N, int a_ld, int sa_ld, int w_ld, int sw_ld,
                          long stream);
+// MAINLOBE i6a8: the same two GEMMs over a 6-bit weight. wq is r4d_i6_frag.h's tile order
+// ([N/16][K/128] tiles of 1536 bytes, written by r4d_fp8_layout.cpp's i6 hooks), ws the int8
+// twins' tile-major bf16 scale plane, the activation theirs. Byte-identical to the int8 twins over
+// the codes widened to int8; the narrow one's scratch is r4d_gemm_fp8a8_nt_m16_scratch's.
+int  r4d_gemm_i6a8_nt_m16(long a, long ascale, long wq, long ws, long c,
+                          int M, int K, int N, int a_ld, int sa_ld, int w_ld, int sw_ld,
+                          long scratch, long scratch_bytes, long stream);
+int  r4d_gemm_i6a8_tiled(long a, long ascale, long wq, long ws, long c,
+                         int M, int K, int N, int a_ld, int sa_ld, int w_ld, int sw_ld,
+                         long stream);
 int  r4d_gemm_fp8a8_block(void);
 // MAINLOBE ar_gemm_hc_write (r4d_gemm_fp8a8.hip, ARHC): r4d_gemm_i8a8_nt_m16's tile with the
 // two-rank all-reduce of C and the gated residual's write as its epilogue. `y` is C [M][N] bf16
