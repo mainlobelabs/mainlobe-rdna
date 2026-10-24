@@ -463,6 +463,16 @@ int64_t r4d_rad_moe_gemm_bf16_scratch(const RadArgs*);
 int     r4d_rad_moe_gather         (const RadArgs*, RadStream);
 int     r4d_rad_scale_rows         (const RadArgs*, RadStream);
 int64_t r4d_rad_moe_gather_scratch (const RadArgs*);
+/* MAINLOBE RADIANCE_MOE_FUSED (r4d_moe_dec.hip): a decode step's routed gate_up and the shared
+ * expert's, each with its quantiser, in one launch; the downs and the weighted combine in a second.
+ * init takes the instance's arrival counters (either op) and fini returns them; a launch with no
+ * instance is refused. moe_dec_up's scratch holds the shared gate_up's K-slice partials. The layout
+ * hooks are moe_gemm_q's for the expert tables and gemm_nt_q's at i8a8 for the shared weight. */
+int  r4d_rad_moe_dec_init(const RadParam*, int, int rank, int world, void** out);
+void r4d_rad_moe_dec_fini(void*);
+int     r4d_rad_moe_dec_up         (const RadArgs*, RadStream);
+int64_t r4d_rad_moe_dec_up_scratch (const RadArgs*);
+int     r4d_rad_moe_dec_down       (const RadArgs*, RadStream);
 
 /* -- quantisation, norms and the fusions (r4d_*quant*.hip, r4d_qk_norm_rope_gate.hip) -- */
 int r4d_rad_quant_act_i8          (const RadArgs*, RadStream);
@@ -546,6 +556,8 @@ R4D_HOOKS(w4)
 R4D_HOOKS(w2a8)
 R4D_HOOKS(moe_w4)
 R4D_HOOKS(moe_w4_mod4)
+R4D_HOOKS(moe_dec_up)
+R4D_HOOKS(moe_dec_down)
 #undef R4D_HOOKS
 int r4d_rad_layout_fp8_rowmajor(const RadParam*, int, int, const RadEncoding*, const int*,
                                 const RadTensor*, int, RadLayout*);

@@ -573,6 +573,70 @@ TEST(a_weight_table_resolves_only_the_entries_that_moved) {
     CHECK(v[2] == (void*)moved_expert);
 }
 
+/* MAINLOBE RADIANCE_MOE_FUSED: two ops naming one run of weights share its table (the fused MoE
+ * decode ops name the runs of the separate GEMMs they stand in for), so a weight is one entry of
+ * one table, which the expert prefetch needs (Ctx::xp_bind binds no weight held in two). Both
+ * issues are handed the same device array and a move is resolved once for both; an op naming
+ * another run keeps its own table. Bound at prepare (weight_opd) and on a miss at issue alike. */
+TEST(two_ops_naming_one_run_share_its_table) {
+    static uint16_t expert_bytes[4][32], moved_expert[32];
+    for (int declared = 0; declared < 2; ++declared) {
+        Fixture f;
+        std::vector<rad_weight> w;
+        for (int e = 0; e < 4; ++e)
+            w.push_back(f.add_weight(("blk.0.e" + std::to_string(e)).c_str(), RAD_BF16, 8, 4,
+                                     expert_bytes[e]));
+        rad_buf x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+        rad_buf y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+        const std::vector<rad_weight> w3 = { w[0], w[1], w[2] };
+        rad_op a = f.add_op("moe_gemm", "M", { 8192 }, { k_pre }, { "prefill" }, &g_moe_schema, w);
+        rad_op b = f.add_op("moe_gemm", "M", { 8192 }, { k_pre }, { "prefill" }, &g_moe_schema, w);
+        rad_op c3 = f.add_op("moe_gemm", "M", { 8192 }, { k_pre }, { "prefill" }, &g_moe_schema, w3);
+        if (declared) {
+            f.P.ops[a].weight_opd = { 1, 1, 1, 1 };
+            f.P.ops[b].weight_opd = { 1, 1, 1, 1 };
+            f.P.ops[c3].weight_opd = { 1, 1, 1 };
+        }
+        TableResidency res;
+        res.slot.assign(f.P.weights.size(), rad::WeightSlot{});
+        for (int e = 0; e < 4; ++e) res.slot[(size_t)w[(size_t)e]].ptr = expert_bytes[e];
+        CHECK_OK(f.start(&res));
+
+        auto issue_all = [&](int step_no) {
+            g_rec.clear();
+            CHECK_OK(f.step(4, step_no, [&](Ctx& c) {
+                RadOperand o4[3] = { RAD_B(x), RAD_WTAB(w[0], 4), RAD_B(y) };
+                RadOperand o3[3] = { RAD_B(x), RAD_WTAB(w[0], 3), RAD_B(y) };
+                CHECK_OK(c.issue(a, o4, 3, RAD_N_BATCH));
+                CHECK_OK(c.issue(b, o4, 3, RAD_N_BATCH));
+                CHECK_OK(c.issue(c3, o3, 3, RAD_N_BATCH));
+            }));
+            REQUIRE_EQ(g_rec.size(), (size_t)3);
+        };
+        auto entries = [&](size_t i, int n) {
+            std::vector<void*> v((size_t)n, nullptr);
+            CHECK_OK(rad_memcpy_async(v.data(), g_rec[i].t[1].data, n * sizeof(void*),
+                                      f.ctx.stream()));
+            CHECK_OK(rad_stream_sync(f.ctx.stream()));
+            return v;
+        };
+
+        issue_all(0);
+        CHECK(g_rec[0].t[1].data == g_rec[1].t[1].data);
+        CHECK(g_rec[2].t[1].data != g_rec[0].t[1].data);
+        CHECK_EQ(res.lookups, 4 + 3);              /* the shared table walked once, the other once */
+        for (int e = 0; e < 4; ++e) CHECK(entries(1, 4)[(size_t)e] == (void*)expert_bytes[e]);
+
+        res.move(w[2], moved_expert);
+        issue_all(1);
+        CHECK_EQ(res.lookups, 4 + 3 + 2);          /* one entry, once for the shared table */
+        CHECK(entries(0, 4)[2] == (void*)moved_expert);
+        CHECK(entries(1, 4)[2] == (void*)moved_expert);
+        CHECK(entries(2, 3)[2] == (void*)moved_expert);
+        CHECK(entries(1, 4)[3] == (void*)expert_bytes[3]);
+    }
+}
+
 /* A table's run is fixed by the declaration. The weights declared at a table position (OpInfo::
  * weight_opd) are bound as one table before the first step. A declared run with a gap is refused
  * there (the kernel strides from one base, so a gap reads the wrong expert), and an issue naming

@@ -8706,6 +8706,213 @@ TEST(flashnext_draft_select_takes_the_head_chains_in_one_op_a_round) {
             }
 }
 
+/* MAINLOBE RADIANCE_MOE_FUSED (rad_block_moe_fp8.h: dec_rows; mainlobe/MOEDEC.md). With the
+ * codebook experts (w4nl64a8h) and an int8 shared expert, `1` declares moe_dec_up and moe_dec_down
+ * in every routed block, over its moe_gemm_q pair's tables and the shared linears' weights, M up
+ * to 32, at one rank and two. A decode or verify step of up to 32 rows issues them where the
+ * routed GEMMs, the quantisers, the shared arm and the gather were, and the write behind the
+ * block takes no gather; a layer keeping experts plain runs their pair between the two. A step
+ * wider than 32 rows issues exactly the switch-off step's ops. Off (unset, `0`, a word it does not
+ * know), without a library declaring the ops, with one of them unresolved, or with block-fp8
+ * experts, the graph and every step are the switch-off ones. Every pass lints clean. */
+TEST(flashnext_moe_fused_runs_the_experts_in_two_launches_at_decode) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    RadEncoding cb;   /* the codebook at an E4M3 scale a 64 of K, as the recipe stores experts */
+    rad_enc_clear(&cb);
+    rad_enc_copy_str(cb.scheme, "affine");
+    rad_enc_copy_str(cb.transform, "fwht128");
+    rad_enc_add_plane(&cb, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&cb, "scale", RAD_F8E4M3, 1, 64);
+    rad_enc_add_plane(&cb, "scale.1", RAD_F32, 0, 0);
+    rad_enc_add_table(&cb, "table", RAD_F32, 1, 16);
+    REQUIRE(rad_enc_valid(&cb));
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    auto encs = [&](RadBuilder& b, bool codebook) {
+        /* As the served container holds them (qwen4exp-w4nl64-i8-hc8m.recipe): the QSA indexer's
+         * projection as the checkpoint holds it; layer 1 keeps experts 3 and 10 plain. */
+        b.encs = { { "draft_head", u2_head() }, { "qsa_qk", plain },
+                   { "blk.1.ffn_gate_up_exps.3.weight", plain },
+                   { "blk.1.ffn_down_exps.3.weight", plain },
+                   { "blk.1.ffn_gate_up_exps.10.weight", plain },
+                   { "blk.1.ffn_down_exps.10.weight", plain } };
+        for (const char* t : { "attn_qg.weight", "attn_k.weight", "attn_v.weight",
+                               "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                               "ffn_gate_up_shexp.weight", "ffn_down_shexp.weight" })
+            b.encs.push_back({ t, i8 });
+        if (codebook) {
+            b.encs.push_back({ "ffn_gate_up_exps", cb });
+            b.encs.push_back({ "ffn_down_exps", cb });
+        }
+    };
+    auto n_op = [](const RadBuilder& b, const char* name) {
+        int n = 0;
+        for (const RecOp& o : b.ops) n += o.op == name;
+        return n;
+    };
+    const int L = (int)meta.n_layers;
+    /* An engine step's passes: four decode rows; a verify of four sequences (16 rows) with the
+     * head's history pass and rounds; a verify of eight (32 rows); a prompt chunk; a mixed step
+     * of 45 rows. */
+    struct Steps {
+        std::vector<std::unique_ptr<Kit>> k;
+        std::vector<std::vector<std::unique_ptr<RadCtx>>> v;
+    };
+    auto run_all = [&](RadBuilder& b, int rank, int world) {
+        Steps s;
+        s.k.push_back(kit(b, { 1, 1, 1, 1 }, {}));
+        s.k.push_back(kit(b, std::vector<int>(4, 4), {}));
+        s.k.push_back(history_pass(b, *s.k[1]));
+        s.k.push_back(round_pass(b, 4, 2));
+        s.k.push_back(kit(b, std::vector<int>(8, 4), {}));
+        s.k.push_back(kit(b, {}, { 64 }, 300));
+        s.k.push_back(kit(b, { 1, 4 }, { 40 }, 300));
+        s.v.push_back(run_passes(b, qwen4exp_fp8::step, { s.k[0].get() }, rank, world));
+        s.v.push_back(run_passes(b, qwen4exp_fp8::step,
+                                 { s.k[1].get(), s.k[2].get(), s.k[3].get() }, rank, world));
+        for (size_t i = 4; i < s.k.size(); ++i)
+            s.v.push_back(run_passes(b, qwen4exp_fp8::step, { s.k[i].get() }, rank, world));
+        return s;
+    };
+
+    for (int world : { 1, 2 })
+        for (int rank = 0; rank < world; ++rank) {
+            /* The switch-off graph and steps, the reference. */
+            RadBuilder off;
+            encs(off, true);
+            RadBuildCtx ctx = q4_ctx(rank, world);
+            ctx.tp_wire_lossy = 1;
+            ctx.tp_wire_min_bytes = 128 << 10;
+            {
+                ScopedEnv e("RADIANCE_MOE_FUSED", nullptr);
+                REQUIRE_EQ(qwen4exp_fp8::declare(&off, &meta, &ctx), RAD_OK);
+            }
+            CHECK_EQ(n_op(off, "moe_dec_up") + n_op(off, "moe_dec_down"), 0);
+            const Steps ref = run_all(off, rank, world);
+            for (const auto& v : ref.v) CHECK_PASSES(off, v);
+
+            RadBuilder b;
+            encs(b, true);
+            {
+                ScopedEnv e("RADIANCE_MOE_FUSED", "1");
+                REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+            }
+            const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+            REQUIRE(m.trunk_i8);
+            REQUIRE(m.have_mtp);
+            CHECK_EQ(m.moecfg.fused_rows, (int64_t)32);
+            /* Every trunk block and the head's take the pair, and their writes know it. */
+            int blocks = 0;
+            auto pair_of = [&](const rad::arch::MoeFP8& mlp, const rad::arch::HyperConn& hc) {
+                ++blocks;
+                CHECK_EQ(mlp.dec_rows, (int64_t)32);
+                CHECK_EQ(hc.moe_fused_rows, mlp.dec_rows);
+                const RecOp* up = b.op_of(mlp.op_dec_up);
+                const RecOp* dn = b.op_of(mlp.op_dec_down);
+                const RecOp* gu = b.op_of(mlp.op_gu);
+                const RecOp* gd = b.op_of(mlp.op_dn);
+                REQUIRE(up && dn && gu && gd);
+                CHECK(up->op == "moe_dec_up" && dn->op == "moe_dec_down");
+                /* The separate GEMMs' tables, then the shared linear's two weights. */
+                std::vector<rad_weight> wu = gu->w, wd = gd->w;
+                wu.push_back(mlp.sh_gate_up.w);
+                wu.push_back(mlp.sh_gate_up.ws);
+                wd.push_back(mlp.sh_down.w);
+                wd.push_back(mlp.sh_down.ws);
+                CHECK(up->w == wu);
+                CHECK(dn->w == wd);
+                for (const char* k : { "N", "K", "n_expert", "top_k", "N_odd", "K_odd" }) {
+                    CHECK_EQ(pint(up, k), pint(gu, k));
+                    CHECK_EQ(pint(dn, k), pint(gd, k));
+                }
+                CHECK_EQ(param(up, "M")->ihi, (long long)32);
+                CHECK_EQ(param(dn, "M")->ihi, (long long)32);
+                CHECK_EQ(pint(up, "N_sh"), 2 * mlp.c.n_ff_shared);
+                CHECK_EQ(pint(dn, "K_sh"), mlp.c.n_ff_shared);
+                CHECK_EQ(param(up, "dtype")->sval, std::string("w4nl64a8h"));
+                CHECK_EQ(param(dn, "act")->sval, std::string("sigmoid"));
+                /* Declared after the ops they stand in for, the gather and the shared arm. */
+                CHECK(mlp.op_dec_up > mlp.op_gather && mlp.op_dec_up > mlp.sh_down.op);
+                CHECK(mlp.op_dec_down == mlp.op_dec_up + 1);
+            };
+            for (int l = 0; l < L; ++l) pair_of(m.layers[(size_t)l].mlp, m.layers[(size_t)l].hc_ffn);
+            pair_of(m.mtp.mlp, m.mtp.hc_mlp);
+            CHECK_EQ(n_op(b, "moe_dec_up"), blocks);
+            CHECK_EQ(n_op(b, "moe_dec_down"), blocks);
+            CHECK(!m.layers[1].mlp.prot.empty());
+
+            const Steps got = run_all(b, rank, world);
+            REQUIRE_EQ(got.v.size(), ref.v.size());
+            for (size_t s = 0; s < got.v.size(); ++s) {
+                REQUIRE_EQ(got.v[s].size(), ref.v[s].size());
+                CHECK_PASSES(b, got.v[s]);
+                for (size_t p = 0; p < got.v[s].size(); ++p) {
+                    const RadCtx& c = *got.v[s][p];
+                    const std::vector<std::string> ops = issued_ops(b, c);
+                    const bool wide = s >= 3;   /* the prompt chunk and the 45-row mixed step */
+                    if (wide) {
+                        CHECK(ops == issued_ops(off, *ref.v[s][p]));
+                        CHECK(issues_of(b, c, "moe_dec_up").empty());
+                        continue;
+                    }
+                    /* The trunk's L blocks (the history pass and the round run the head's). */
+                    const size_t blk = (s == 1 && p > 0) ? 1 : (size_t)L;
+                    CHECK_EQ(issues_of(b, c, "moe_dec_up").size(), blk);
+                    CHECK_EQ(issues_of(b, c, "moe_dec_down").size(), blk);
+                    for (const char* gone : { "moe_gemm_q", "gated_had_quant_fp8", "gated_quant_fp8",
+                                              "moe_gather", "moe_gather_inv", "ar_gather_hc_write" })
+                        CHECK(issues_of(b, c, gone).empty());
+                    /* No shared linear runs as a GEMM of its own. */
+                    for (const RecIssue* i : issues_of(b, c, "gemm_nt_q"))
+                        for (const RadOperand& od : i->opd)
+                            if (od.kind == RAD_OPK_WEIGHT)
+                                CHECK(wname(b, od.handle).find("shexp") == std::string::npos);
+                    /* Two reducing writes a trunk layer at two ranks, the feed-forward's plain. */
+                    if (world == 2 && blk == (size_t)L)
+                        CHECK_EQ(issues_of(b, c, "ar_hc_write").size(), (size_t)(2 * L));
+                    /* Layer 1's plain experts run their pair between its two launches, and each
+                     * launch reads the rows of this step. */
+                    if (blk == (size_t)L) {
+                        std::vector<size_t> at;
+                        for (size_t i = 0; i < ops.size(); ++i)
+                            if (ops[i] == "moe_dec_up" || ops[i] == "moe_dec_down" ||
+                                ops[i] == "moe_gemm")
+                                at.push_back(i);
+                        REQUIRE(at.size() >= 6);
+                        CHECK(ops[at[2]] == "moe_dec_up" && ops[at[3]] == "moe_gemm" &&
+                              ops[at[4]] == "moe_gemm" && ops[at[5]] == "moe_dec_down");
+                    }
+                    const int64_t rows = s == 0 ? 4 : s == 2 ? 32 : 16;
+                    for (const RecIssue* i : issues_of(b, c, "moe_dec_up"))
+                        if (blk == (size_t)L) CHECK_EQ(i->n, rows);
+                }
+            }
+        }
+
+    /* Off: `0`, a word it does not know, no library declaring the ops, one of them unresolved,
+     * and block-fp8 experts. Each declares nothing the switch-off graph lacks (the unresolved
+     * op is recorded, as any refused op is) and issues what it does. */
+    for (int how = 0; how < 5; ++how) {
+        RadBuilder b;
+        encs(b, how != 4);
+        if (how == 2) b.undeclared.insert("moe_dec_down");
+        if (how == 3) b.refuse.insert("moe_dec_down");
+        RadBuildCtx ctx = q4_ctx(0, 2);
+        ScopedEnv e("RADIANCE_MOE_FUSED", how == 0 ? "0" : how == 1 ? "sometimes" : "on");
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK_EQ(n_op(b, "moe_dec_down"), how == 3 ? L + 1 : 0);
+        CHECK_EQ(n_op(b, "moe_dec_up"), how == 3 ? L + 1 : 0);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].layers[0].mlp.dec_rows, (int64_t)0);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].layers[0].hc_ffn.moe_fused_rows, (int64_t)0);
+        const auto k = kit(b, std::vector<int>(4, 4), {});
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        CHECK(issues_of(b, *v[0], "moe_dec_up").empty());
+        CHECK_EQ(issues_of(b, *v[0], "ar_gather_hc_write").size(), (size_t)L);
+    }
+}
+
 /* Sparse attention issues one row per query, chunked by the split-KV scratch it declared, never
  * by `max_seqs`: with four sequences allowed, a 1024-token chunk after a long history is one
  * launch of the gated form, or four of 256 rows where only the plain form resolves. Rows of four

@@ -1827,6 +1827,8 @@ at every size.
 | `moe_gemm_q` | `M`(range) `N` `K` `n_expert` `top_k` `group` `a_order` `dtype` `N_odd`/opt `K_odd`/opt `parts`/opt | `a`, `a_scale`?, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_odd`wt, `w_odd_scale`wt → `y` |
 | `moe_gemm_q_mod4` | `M`(range) `N` `K` `n_expert` `top_k` `group` `a_order` `dtype` `N_1`/opt `K_1`/opt `N_2`/opt `K_2`/opt `N_3`/opt `K_3`/opt `parts`/opt | `a`, `a_scale`?, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_1`wt, `w_1_scale`wt, `w_2`wt, `w_2_scale`wt, `w_3`wt, `w_3_scale`wt → `y` |
 | `scale_rows` | `M`(range) `n` `act` `dtype` | `x`, `s`, `add`? → `y` |
+| `moe_dec_up` | `M`(range) `N` `K` `n_expert` `top_k` `group` `dtype` `N_odd`/opt `K_odd`/opt `parts`/opt `N_sh` `sh_dtype` | `a`, `a_scale`, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_odd`wt, `w_odd_scale`wt → `gate_up`, `q`, `q_scale`; `sh_a`, `sh_a_scale`, `sh_w`w, `sh_w_scale`w → `sh_q`, `sh_q_scale` |
+| `moe_dec_down` | `M`(range) `N` `K` `n_expert` `top_k` `group` `dtype` `N_odd`/opt `K_odd`/opt `K_sh` `sh_dtype` `act`:str/opt | `a`, `a_scale`, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_odd`wt, `w_odd_scale`wt, `expert_w`, `y_expert`:inout → `y`; `sh_a`, `sh_a_scale`, `sh_w`w, `sh_w_scale`w, `shared_gate` → `shared` |
 
 The arithmetic is the same whether a kernel is handed the tables or the stacked form
 ([Weight operands and weight tables](#weight-operands-and-weight-tables)).
@@ -1896,6 +1898,29 @@ expert-major band. At GLM's TP4 slices the GLM prefill form (jobs of 32 rows of 
 loads a stage ahead) takes from 512 rows; elsewhere the row groups (16 sorted rows a block) serve.
 Every form gives the bytes of one per-element sequence, restated on the host by
 `tests/r4d_emu/test_moemx.cpp`.
+
+**`moe_dec_up`** and **`moe_dec_down`** (MAINLOBE, device-only; `mainlobe/MOEDEC.md`) are a
+decode step's routed block in two launches, for a step of up to 32 tokens with the codebook
+experts at E4M3 scales (`w4nl64a8h`) and an int8 shared expert. `moe_dec_up` is `moe_gemm_q`'s
+routed gate_up (`a_order` token, `parts` 2) into `gate_up` with `gated_had_quant_fp8` (silu) over
+it into `q`/`q_scale`, and the shared expert's `gemm_nt_q` at `sh_dtype` i8a8 (`N_sh` its gate_up
+width, over `sh_a`) with `gated_quant_fp8` (silu, int8 codes) over that into `sh_q`/`sh_q_scale`.
+`moe_dec_down` is `moe_gemm_q`'s routed down (`a_order` sorted) into `y_expert`, the shared
+expert's int8 down (`K_sh` wide, over `sh_a`) into `shared`, and `moe_gather` over both into `y`
+with the shared arm folded under `act`. The parameters and the first eight operands are
+`moe_gemm_q`'s, so the expert tables sit where its layout hook expects them, and the shared
+linear's weight and scale are fixed weights after the tables. `y_expert` is read as well as
+written: rows another GEMM wrote first (a layer's plain protected experts, sorted last) are summed
+with the rest and left as they were. Only the rows a run of routed experts covers are computed: a
+narrower class's columns past its width in `gate_up` and `q`, and every row past the routed ones,
+are left alone, where the separate GEMM writes zeros the down projection never reads. Everything
+else is byte-identical to the separate launches (`tests/r4d_emu/test_moedec.cpp`).
+
+libr4d's `moe_dec_up_w4nl64` and `moe_dec_down_w4nl64` take two parity tables of up to 512 experts,
+`top_k` up to 32, `M` up to 32, the shared gate_up at most 16 quantiser groups (`N_sh` up to 4096)
+and the shared down at `N` from 2048, where the narrow int8 tile never splits K. Both count their
+work items done on arrival counters an instance takes at init, so they serve concurrently like
+`router_gemm_topk_scatter`.
 
 **`moe_gemm_q_mod4`** is the same GEMM over four classes by the expert's number mod 4. `w`/`w_scale`
 hold class 0 at `[N, K]` and `w_q`/`w_q_scale` class `q` at `[N_q, K_q]` (defaulting to `N`, `K`);

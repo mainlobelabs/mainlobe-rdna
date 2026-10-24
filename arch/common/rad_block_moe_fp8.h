@@ -251,6 +251,10 @@ struct MoeFP8 {
          * `expert_rot` that is rotated, the same basis the packer quantises in. */
         int     calib        = 0;
         int64_t rows         = 0;   /* tokens per pass; 0 means the whole step */
+        /* MAINLOBE RADIANCE_MOE_FUSED (rad_arch.h: moe_fused_rows): a pass of at most this many
+         * tokens runs both experts in two launches where the layer is the form they serve
+         * (MoeFP8::dec_rows); 0, the default, declares neither. */
+        int64_t fused_rows   = 0;
     };
 
     /* Only the four planes with one row per (token, slot) are a pass tall; everything else has one
@@ -389,6 +393,21 @@ struct MoeFP8 {
      * not). Where gather_taken() agrees, the block leaves its routed rows unsummed. */
     int64_t gather_out_rows = 0;
     int64_t gather_out_rows6 = 0;
+    /* MAINLOBE RADIANCE_MOE_FUSED (mainlobe/MOEDEC.md): a pass of at most `dec_rows` tokens runs
+     * the routed and shared experts as two launches, `op_dec_up` (moe_dec_up: both gate_ups and
+     * their quantisers) and `op_dec_down` (moe_dec_down: both downs and the weighted sum with the
+     * shared arm folded in, into `h.x`), with the protected experts' three launches between them.
+     * The router stays. declare_dec() asks for the pair where Config::fused_rows does and the
+     * layer is the one form it serves; `dec_rows` is 0 otherwise. On those passes the write behind
+     * the block takes no gather (HyperConn::moe_fused_rows, which the architecture sets from
+     * `dec_rows`), so both decide on the same T. */
+    int64_t dec_rows = 0;
+    rad_op  op_dec_up = 0, op_dec_down = 0;
+    int  declare_dec(RadBuilder* b, int64_t wq0, int64_t wq1);
+    bool dec_takes(int64_t T, int64_t rows) const { return T <= dec_rows && rows == T; }
+    void pass_dec(RadCtx* c, int64_t r0, int64_t rows, bool gate_done) const;
+    /* The protected experts' three launches (op_pgu, gq_prot, op_pdn) over the trailing offsets. */
+    void issue_prot(RadCtx* c, int64_t r0, int64_t rows) const;
     /* The calibration tap's accumulators and ops; zero unless `Config::calib`. `calib_rows` and
      * `calib_done` are mutable because `pass` is const. The count is per block, so every block
      * reaches its target on the same pass. */
@@ -1456,6 +1475,10 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     }
 
+    /* ---- MAINLOBE RADIANCE_MOE_FUSED: the two launches, after every op they stand in for
+     * (declare_dec). */
+    if (c.fused_rows > 0 && !c.expert_bf16) RAD_ARCH_TRY(declare_dec(b, wq[0], wq[1]));
+
     if (g.world > 1)
         op_ar = rw(b, RAD_OP(b, "all_reduce",
                        RAD_PARAMS(RAD_INT("world_size", g.world),
@@ -1610,6 +1633,11 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
      * tables. */
     (void)rad_expert_prefetch_step(c_, layer);
+    /* MAINLOBE RADIANCE_MOE_FUSED: a pass dec_rows covers runs both experts and the gather in two
+     * launches (pass_dec); every other runs the launches below. */
+    if (dec_takes(T, rows)) {
+        pass_dec(c_, r0, rows, (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
+    } else {
     if (c.expert_bf16)
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
@@ -1660,16 +1688,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     /* The protected experts, over the trailing offsets: the quantised down GEMM zeroed their
      * sorted rows as past its live count, and this down GEMM writes them afterwards (ordered by
      * the shared `edn`). */
-    if (op_pgu) {
-        const int64_t np = (int64_t)prot.size();
-        const RadOperand poff = brow_slice(w.eoff, n_reg, np + 1, 1);
-        RAD_ISSUE_N(c_, op_pgu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
-                    RAD_WTAB(w_pgu[0], np), brows(w.sorted, rows * k), poff,
-                    brows(b_pgu, rows * k));
-        gq_prot.step(c_, b_pgu, rows * k, 0, rows * k);
-        RAD_ISSUE_N(c_, op_pdn, rows, brows(pff.x, rows * k), RAD_WTAB(w_pdn[0], np),
-                    brows(w.sorted, rows * k), poff, brows(w.edn, rows * k));
-    }
+    issue_prot(c_, r0, rows);
     if (shared) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
     /* The calibration tap reads the GEMMs' operands and writes nothing they touch, so it does not
      * change the model's output. */
@@ -1723,6 +1742,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
                     gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
                     brow_slice(w.h.x, r0, rows, g.n_embd));
+    }
 
     /* A write that takes the all-reduce does it once for the whole step, deciding on T, so this
      * pass must ask with T, not its own rows. */
@@ -1731,6 +1751,156 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
         RAD_ISSUE_N(c_, op_add, rows, brow_slice(w.x, r0, rows, g.n_embd),
                     brow_slice(w.h.x, r0, rows, g.n_embd),
                     brow_slice(w.x, r0, rows, g.n_embd));
+}
+
+/* The protected experts' GEMM pair over the trailing offsets (declare: prot), with their gate
+ * between: gate_up into `b_pgu`, the gate into `pff`, down into their `edn` rows. */
+inline void MoeFP8::issue_prot(RadCtx* c_, int64_t r0, int64_t rows) const {
+    if (!op_pgu) return;
+    const int64_t k = c.top_k, np = (int64_t)prot.size();
+    const RadOperand poff = brow_slice(w.eoff, n_reg, np + 1, 1);
+    RAD_ISSUE_N(c_, op_pgu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                RAD_WTAB(w_pgu[0], np), brows(w.sorted, rows * k), poff,
+                brows(b_pgu, rows * k));
+    gq_prot.step(c_, b_pgu, rows * k, 0, rows * k);
+    RAD_ISSUE_N(c_, op_pdn, rows, brows(pff.x, rows * k), RAD_WTAB(w_pdn[0], np),
+                brows(w.sorted, rows * k), poff, brows(w.edn, rows * k));
+}
+
+/* MAINLOBE RADIANCE_MOE_FUSED: declares op_dec_up and op_dec_down (see dec_rows) where the layer
+ * is the one form they serve, and leaves dec_rows 0 otherwise, saying once why. The form: the
+ * codebook experts at E4M3 scales a 64 of K (w4nl64a8h, both projections, so rotated) in two
+ * parity tables holding every expert (no expert parallelism), the softmax router, no clamp, no
+ * calibration tap; an int8 shared expert whose gate_up reads the connection's int8 codes, whose
+ * gated quantiser writes int8 codes and no bf16 plane, and whose down reads those. Protected
+ * experts keep their own launches between the two (pass_dec).
+ *
+ * Declared after every op they stand in for, so each buffer they touch is already live across the
+ * block, and the shared arm's buffers are out of the sharing pool (declare), which their early
+ * issue relies on as the separate arm's does. An op that does not resolve leaves dec_rows 0. */
+inline int MoeFP8::declare_dec(RadBuilder* b, int64_t wq0, int64_t wq1) {
+    const char* why = nullptr;
+    if (fmt[0] != 5 || fmt[1] != 5 || ncls != 2 || !c.expert_rot || c.expert_mx)
+        why = "its experts are not w4nl64a8h in two parity tables";
+    else if (c.n_expert != c.n_expert_all)
+        why = "its experts are divided between ranks";
+    else if (c.calib || c.sigmoid_router || c.swiglu_limit > 0)
+        why = "it calibrates, routes by sigmoid or clamps its SwiGLU";
+    else if (!op_sgate || !gfold)
+        why = "it has no shared expert";
+    else if (!sh_gate_up.i8 || sh_gate_up.i8h || sh_gate_up.op_q || !sh_down.i8 || sh_down.i8h ||
+             sh_down.op_q || !w.h.q8 || !w.h.s8 || !w.sff.q8_fed || !gq_sh.op || gq_sh.op_q ||
+             gq_sh.op_quant || gq_sh.want_x)
+        why = "its shared expert is not int8 over int8 codes on both sides";
+    else if (!gq_exp.op || gq_exp.op_q || gq_exp.op_quant || gq_exp.want_x || !w.hr.q || !w.hr.s)
+        why = "its routed quantiser is not the rotated one alone";
+    else if (!rad_op_declared(b, "moe_dec_up") || !rad_op_declared(b, "moe_dec_down"))
+        why = "no loaded library declares moe_dec_up and moe_dec_down";
+    if (why) {
+        static bool told = false;
+        if (!told) rad_note(b, "RADIANCE_MOE_FUSED: layer %d keeps its separate expert launches: %s",
+                            layer, why);
+        told = true;
+        return RAD_OK;
+    }
+    const int64_t rows = c.fused_rows < c.rows ? c.fused_rows : c.rows;
+    /* The tables in operand order, each class's codes then scales (declare's `tables`), then the
+     * shared linear's two fixed weights. */
+    std::vector<rad_weight> wu, wd;
+    for (int q = 0; q < 2; ++q) {
+        for (int64_t s = q; s < n_reg; s += 2) wu.push_back(w_gu[(size_t)s]);
+        for (int64_t s = q; s < n_reg; s += 2) wu.push_back(w_gus[(size_t)s]);
+        for (int64_t s = q; s < n_reg; s += 2) wd.push_back(w_dn[(size_t)s]);
+        for (int64_t s = q; s < n_reg; s += 2) wd.push_back(w_dns[(size_t)s]);
+    }
+    wu.push_back(sh_gate_up.w);
+    wu.push_back(sh_gate_up.ws);
+    wd.push_back(sh_down.w);
+    wd.push_back(sh_down.ws);
+    const rad_op up = rw(b, rad_decl_op(b, "moe_dec_up",
+                                RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", 2 * wq0),
+                                           RAD_INT("K", g.n_embd), RAD_INT("n_expert", n_reg),
+                                           RAD_INT("top_k", c.top_k),
+                                           RAD_INT("group", RAD_FP8_BLOCK),
+                                           RAD_STR("dtype", kServed[5]), RAD_INT("N_odd", 2 * wq1),
+                                           RAD_INT("K_odd", g.n_embd), RAD_INT("parts", 2),
+                                           RAD_INT("N_sh", 2 * c.n_ff_shared),
+                                           RAD_STR("sh_dtype", "i8a8")),
+                                wu.data(), (int)wu.size()),
+                         {w.hr.q, w.hr.s, w.sorted, w.eoff, w.h.q8, w.h.s8},
+                         {w.egu, w.eff.q, w.eff.s, w.sff.q8, w.sff.s8});
+    /* `edn` is read as well as written only where the protected experts' down fills its trailing
+     * rows first; otherwise moe_dec_down reads back only rows it wrote. */
+    const rad_op down = rad_decl_op(b, "moe_dec_down",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", g.n_embd),
+                                               RAD_INT("K", wq0), RAD_INT("n_expert", n_reg),
+                                               RAD_INT("top_k", c.top_k),
+                                               RAD_INT("group", RAD_FP8_BLOCK),
+                                               RAD_STR("dtype", kServed[5]),
+                                               RAD_INT("N_odd", g.n_embd), RAD_INT("K_odd", wq1),
+                                               RAD_INT("K_sh", c.n_ff_shared),
+                                               RAD_STR("sh_dtype", "i8a8"),
+                                               RAD_STR("act",
+                                                       c.shared_ungated ? "none" : "sigmoid")),
+                                    wd.data(), (int)wd.size());
+    if (down) {
+        const rad_buf rd[9] = { w.eff.q, w.eff.s, w.sorted, w.eoff, w.ew, w.sff.q8, w.sff.s8,
+                                w.sgate, w.edn };
+        const rad_buf wr[3] = { w.edn, w.h.x, w.sout };
+        rad_op_reads (b, down, rd, op_pdn ? 9 : 8);
+        rad_op_writes(b, down, wr, 3);
+    }
+    if (!up || !down) {
+        static bool told = false;
+        if (!told) rad_note(b, "RADIANCE_MOE_FUSED: layer %d keeps its separate expert launches: "
+                               "moe_dec_up or moe_dec_down did not resolve", layer);
+        told = true;
+        return RAD_OK;
+    }
+    op_dec_up = up;
+    op_dec_down = down;
+    dec_rows = rows;
+    return RAD_OK;
+}
+
+/* MAINLOBE RADIANCE_MOE_FUSED: a pass's experts in two launches (dec_rows). The router, the rotated
+ * input and the prefetch's table patch are issued; `gate_done` says the router wrote the shared
+ * gate. The protected experts' launches run between the two: their down writes the trailing `edn`
+ * rows, which moe_dec_down sums with the rest and leaves as written. moe_dec_down writes the
+ * block's delta into `h.x`, as the gather does, and the write behind it takes no gather. */
+inline void MoeFP8::pass_dec(RadCtx* c_, int64_t r0, int64_t rows, bool gate_done) const {
+    const int64_t k = c.top_k, half = n_reg / 2, fs = c.n_ff_shared;
+    if (!gate_done && c.shared_ungated)
+        RAD_ISSUE_N(c_, op_sgate, rows, brow_slice(w.sgate, r0, rows, 1));
+    else if (!gate_done)
+        RAD_ISSUE_N(c_, op_sgate, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_sgate),
+                    brow_slice(w.sgate, r0, rows, 1));
+    RAD_ISSUE_N(c_, op_dec_up, rows,
+                brow_slice(w.hr.q, r0, rows, g.n_embd),
+                brow_slice(w.hr.s, r0, rows, g.n_embd / RAD_FP8_BLOCK),
+                RAD_WTAB(w_gu[0], half), RAD_WTAB(w_gus[0], half),
+                brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
+                RAD_WTAB(w_gu[1], half), RAD_WTAB(w_gus[1], half),
+                brows(w.egu, rows * k), brows(w.eff.q, rows * k), brows(w.eff.s, rows * k),
+                brow_slice(w.h.q8, r0, rows, g.n_embd),
+                brow_slice(w.h.s8, r0, rows, g.n_embd / RAD_FP8_BLOCK),
+                RAD_W(sh_gate_up.w), RAD_W(sh_gate_up.ws),
+                brow_slice(w.sff.q8, r0, rows, fs),
+                brow_slice(w.sff.s8, r0, rows, fs / RAD_FP8_BLOCK));
+    issue_prot(c_, r0, rows);
+    RAD_ISSUE_N(c_, op_dec_down, rows,
+                brows(w.eff.q, rows * k), brows(w.eff.s, rows * k),
+                RAD_WTAB(w_dn[0], half), RAD_WTAB(w_dns[0], half),
+                brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
+                RAD_WTAB(w_dn[1], half), RAD_WTAB(w_dns[1], half),
+                brow_slice(w.ew, r0, rows, k), brows(w.edn, rows * k),
+                brow_slice(w.h.x, r0, rows, g.n_embd),
+                brow_slice(w.sff.q8, r0, rows, fs),
+                brow_slice(w.sff.s8, r0, rows, fs / RAD_FP8_BLOCK),
+                RAD_W(sh_down.w), RAD_W(sh_down.ws),
+                brow_slice(w.sgate, r0, rows, 1), brow_slice(w.sout, r0, rows, g.n_embd));
+    /* This layer's streamed experts are consumed; the next layer's copies may start. */
+    (void)rad_expert_prefetch_mark(c_);
 }
 
 /* One pass of the per-expert tap. The scatter's expert offsets are copied back first (they decide

@@ -338,6 +338,8 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         RAD_ARCH_TRY(hc_mlp.declare_gather(b, gs));
         mlp.gather_out_rows  = hc_mlp.gather_rows;
         mlp.gather_out_rows6 = hc_mlp.gather_rows6;
+        /* MAINLOBE RADIANCE_MOE_FUSED: steps the block sums itself take no gather here. */
+        hc_mlp.moe_fused_rows = mlp.dec_rows;
     }
 
     /* ---- the carry (see the header: `mtp_enter` cannot run in place). */

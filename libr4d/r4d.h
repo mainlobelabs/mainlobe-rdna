@@ -601,6 +601,10 @@ int  r4d_gemm_fp8a8_nt_m16(long a, long ascale, long wq, long ws, long c,
                            long scratch, long scratch_bytes, long stream);
 long r4d_gemm_fp8a8_nt_m16_scratch(int M, int K, int N);
 int  r4d_gemm_fp8a8_nt_m16_max_m(void);
+// MAINLOBE: the K slices the launch above splits (M, K, N) into when its scratch is had: the slice
+// count (1, unsplit) and the slice width in `ck` (0 unsplit). For a kernel that reproduces the
+// split's sums (r4d_moe_dec.hip's shared gate_up), so it cannot drift from the launch's rule.
+int  r4d_gemm_fp8a8_nt_m16_split(int M, int K, int N, int* ck);
 // Test hook: pins the narrow tile's wave count, normally a launch heuristic over (N, M), for every
 // subsequent call on every thread; 0 restores the rule. Not for serving; r4d_selftest holds it for
 // one comparison. Unlike the split, the wave count is bit-comparable: it moves which wave owns an

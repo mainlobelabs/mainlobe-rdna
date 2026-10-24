@@ -133,6 +133,11 @@ struct HyperConn {
     GatherSrc  gsrc{};
     rad_op     op_ar_gather_write = 0, op_ar_gather_write6 = 0;
     int64_t    gather_rows = 0, gather_rows6 = 0;
+    /* MAINLOBE RADIANCE_MOE_FUSED: the block before this write sums its routed rows itself on
+     * steps of up to this many rows (MoeFP8::dec_rows, which the architecture copies here after
+     * the block's declare), so the write takes no gather on them and reduces the block's delta in
+     * `w.x.x` as after any other block. 0 leaves takes_gather as it was. */
+    int64_t    moe_fused_rows = 0;
 
     /* MAINLOBE --fused-hc-ar: the preceding block's out projection folded in front of the reducing
      * write (`ar_gemm_hc_write`): the GEMM's partial sums ARE the all-reduce's message. Declared
@@ -163,7 +168,7 @@ struct HyperConn {
      * one, so together they take every message. */
     int ar_take() const { return op_ar_write6 ? kArOutBoth : kArOutExact; }
     bool takes_gather(int64_t T) const {
-        return takes_ar(T) && gather_taken(g, T, gather_rows, gather_rows6);
+        return T > moe_fused_rows && takes_ar(T) && gather_taken(g, T, gather_rows, gather_rows6);
     }
 
     /* `name` is the declared prefix -- "blk.7.attn_hc" -- and `src` the checkpoint side. */

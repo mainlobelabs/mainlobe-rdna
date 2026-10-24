@@ -490,7 +490,11 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     r4d_archk_put(hck, peer_flags, nbw, s_slot, (unsigned)b, sq);
     /* The drain modes are r4d_ar_oneshot_2rank_exact's, selected by the same variant table. */
     if (drain == 1) __threadfence_system();
+    /* MAINLOBE: device code only, so tests/r4d_emu can build this unit for its gated quantisers
+     * (as r4d_gemm_fp8a8.hip's arhc_store_drain); the emulator never runs the all-reduce. */
+#if defined(__HIP_DEVICE_COMPILE__)
     else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#endif
     __syncthreads();
     if (tid == 0) {
         if (drain == 2) __threadfence_system();

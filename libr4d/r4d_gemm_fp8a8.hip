@@ -1298,6 +1298,17 @@ extern "C" long r4d_gemm_fp8a8_nt_m16_scratch(int M, int K, int N) {
     return k2 > 1 ? (long)k2 * M * N * (long)sizeof(float) : 0;
 }
 
+/* MAINLOBE: the split above as slices, for r4d_moe_dec.hip (see r4d.h). */
+extern "C" int r4d_gemm_fp8a8_nt_m16_split(int M, int K, int N, int* ck) {
+    if (ck) *ck = 0;
+    if (M <= 0 || K <= 0 || N <= 0 || M > r4d_gemm_fp8a8_nt_m16_max_m()) return 1;
+    uint32_t c = 0;
+    const uint32_t k2 = narrow_ksplit((uint32_t)N, (uint32_t)K, (uint32_t)M, &c);
+    if (k2 <= 1) return 1;
+    if (ck) *ck = (int)c;
+    return (int)k2;
+}
+
 // C[M,N] = A[M,K] @ dequant(Wq)[N,K]^T, M <= 64.
 //
 //   a       [M][K]                     E4M3, row-major, `a_ld` bytes a row (0 = K)
