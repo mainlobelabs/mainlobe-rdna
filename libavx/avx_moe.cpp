@@ -1373,6 +1373,72 @@ AVX_KERNEL(logit_rerank) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ draft_select (MAINLOBE) */
+/* As libref: row_topk's top-R of the coarse plane `y`, each candidate rescored against the head as
+ * logit_rerank rescores it, the best of the first G first and the rest in coarse order. Operands
+ * x, head, y -> pairs; a row with fewer than R columns pads with id -1 and -inf. */
+AVX_KERNEL(draft_select) {
+    if (!rad_args_have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *w = &a->t[1], *y = &a->t[2], *pairs = &a->t[3];
+    const int64_t N    = p_int(a, "N", y->rank >= 2 ? y->shape[y->rank - 1] : 0);
+    const int64_t R    = p_int(a, "R", 1);
+    const int64_t G    = p_int(a, "G", 1);
+    const int64_t K    = p_int(a, "n_embd", 0);
+    const int64_t NV   = p_int(a, "n_vocab", 0);
+    const int64_t voff = p_int(a, "vocab_off", 0);
+    if (N <= 0 || R <= 0 || G <= 0 || G > R || K <= 0 || NV <= 0) return RAD_E_SHAPE;
+    const int64_t M = numel(y) / N;
+    if (M <= 0 || numel(x) < M * K) return RAD_E_SHAPE;
+    if (pairs->dtype != RAD_F32 || numel(pairs) < M * R * 2) return RAD_E_SHAPE;
+    avxp::ScaledRows sr;
+    const bool joined = avxp::is_joined(w);
+    if (joined) {
+        if (const int st = avxp::scaled_rows(w, NV, K, &sr); st != RAD_OK) return st;
+    } else if (numel(w) < NV * K) {
+        return RAD_E_SHAPE;
+    }
+
+    AVX_PARALLEL_FOR_IF(M * (N + R * K) >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < M; ++m) {
+        float* yb = scratch_f32((size_t)std::max(N, K));
+        float* wb = scratch_f32_b((size_t)K);
+        float* sc = scratch_f32_c((size_t)R);
+        int32_t* id = (int32_t*)scratch_raw((size_t)R * sizeof(int32_t) + 64);
+        const float* yv = in_row(y, rowoff(y, m, N), N, yb);
+        /* x goes through the same scratch as the coarse row, which is done with once its top-R is
+         * taken. */
+        float pv = INFINITY;
+        int64_t pi = -1, n_c = 0;
+        std::vector<int64_t> cols((size_t)R);
+        for (; n_c < R; ++n_c) {
+            if (!topk_next_f32(yv, N, &pv, &pi)) break;
+            cols[(size_t)n_c] = pi;
+        }
+        const float* xv = in_row(x, rowoff(x, m, K), K, yb);
+        for (int64_t c = 0; c < R; ++c) { id[c] = -1; sc[c] = -INFINITY; }
+        for (int64_t c = 0; c < n_c; ++c) {
+            const int64_t local = cols[(size_t)c];
+            if (local >= NV) continue;                     /* not this rank's row */
+            if (joined) scaled_row(sr, local, K, wb);
+            else row_to_f32(w->dtype, byte_at(w->data, w->dtype, local * K), wb, K);
+            id[c] = (int32_t)(local + voff);
+            sc[c] = dotf(xv, wb, K);
+        }
+        int64_t gc = -1;
+        for (int64_t c = 0; c < std::min(G, n_c); ++c) {
+            if (id[c] < 0) continue;
+            if (gc < 0 || sc[c] > sc[gc] || (sc[c] == sc[gc] && id[c] < id[gc])) gc = c;
+        }
+        float* const out = (float*)pairs->data + m * R * 2;
+        for (int64_t c = 0; c < R; ++c) {
+            const int64_t e = gc < 0 ? c : (c == gc ? 0 : (c < gc ? c + 1 : c));
+            std::memcpy(out + e * 2, &id[c], sizeof(int32_t));
+            out[e * 2 + 1] = sc[c];
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ row_topk */
 /* Exact per-row top-R, descending, ties to the lower column: the router's selection without the
  * softmax (for drafter candidate sets and speculative trees).
@@ -1429,15 +1495,22 @@ AVX_KERNEL(row_topk_merge) {
     const int64_t R = p_int(a, "R", 1);
     const int64_t W = p_int(a, "world_size", 1);
     if (R <= 0 || W <= 0) return RAD_E_SHAPE;
+    /* MAINLOBE `run`: rank r's run is [r*run, (r+1)*run) and only its first R pairs are read; the
+     * outputs are R entries a row at their own row pitch (their last extent). */
+    const int64_t run = p_int(a, "run", 0);
+    if (run > 0 && run < R) return RAD_E_SHAPE;
+    const int64_t span = run > 0 ? run : R;
     /* Rows come from the operand; `M` is only the band's ceiling. */
-    const int64_t M = numel(g) / (W * R * 2);
+    const int64_t M = numel(g) / (W * span * 2);
     if (M <= 0) return RAD_E_SHAPE;
-    if (g->dtype != RAD_F32 || numel(g) < M * W * R * 2) return RAD_E_SHAPE;
-    if (numel(idx) < M * R || numel(val) < M * R) return RAD_E_SHAPE;
+    if (g->dtype != RAD_F32 || numel(g) < M * W * span * 2) return RAD_E_SHAPE;
+    const int64_t li = run > 0 && idx->rank >= 2 ? idx->shape[idx->rank - 1] : R;
+    const int64_t lv = run > 0 && val->rank >= 2 ? val->shape[val->rank - 1] : R;
+    if (li < R || lv < R || numel(idx) < M * li || numel(val) < M * lv) return RAD_E_SHAPE;
 
     AVX_PARALLEL_FOR_IF(M * W * R * R >= 4096)
     for (int64_t m = 0; m < M; ++m) {
-        const float* const row = (const float*)g->data + m * W * R * 2;
+        const float* const row = (const float*)g->data + m * W * span * 2;
         unsigned char* used = (unsigned char*)scratch_f32((size_t)(W * R) / 4 + 4);
         for (int64_t c = 0; c < W * R; ++c) used[c] = 0;
         for (int64_t r = 0; r < R; ++r) {
@@ -1446,16 +1519,17 @@ AVX_KERNEL(row_topk_merge) {
             int32_t bid = 0;
             for (int64_t c = 0; c < W * R; ++c) {
                 if (used[c]) continue;
+                const int64_t at = (c / R) * span + c % R;
                 int32_t id;
-                std::memcpy(&id, row + c * 2, sizeof id);
+                std::memcpy(&id, row + at * 2, sizeof id);
                 if (id < 0) continue;                      /* pad */
-                const float v = row[c * 2 + 1];
+                const float v = row[at * 2 + 1];
                 if (best < 0 || v > bv || (v == bv && id < bid)) { best = c; bv = v; bid = id; }
             }
             if (best >= 0) used[best] = 1;
-            st_int_dt(idx->dtype, idx->data, rowoff(idx, m, R) + r * laststride(idx),
+            st_int_dt(idx->dtype, idx->data, rowoff(idx, m, li) + r * laststride(idx),
                       best >= 0 ? (int64_t)bid : -1);
-            stt(val, rowoff(val, m, R) + r * laststride(val), best >= 0 ? bv : -INFINITY);
+            stt(val, rowoff(val, m, lv) + r * laststride(val), best >= 0 ? bv : -INFINITY);
         }
     }
     return RAD_OK;

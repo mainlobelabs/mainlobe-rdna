@@ -310,6 +310,38 @@ __global__ __launch_bounds__(R4D_TOPK_WAVE) void r4d_rowtopk_merge_kernel(
   }
 }
 
+// MAINLOBE: the same merge over the first R of each rank's `run` pairs, written at the outputs'
+// own row pitches. draft_select puts a rank's greedy choice first in its run, so R = 1 over the
+// gathered runs is the greedy chain's column 0, written straight into the proposal plane's
+// column 0. A separate kernel, so the plain form above stays as it was.
+__global__ __launch_bounds__(R4D_TOPK_WAVE) void r4d_rowtopk_merge_run_kernel(
+    const float* __restrict__ G, float* __restrict__ OV, int* __restrict__ OI, int R, int W,
+    int run, long ldv, long ldi) {
+  const int m = blockIdx.x;
+  const int lane = threadIdx.x;
+
+  unsigned long long t[R4D_TOPK_PT2];
+#pragma unroll
+  for (int q = 0; q < R4D_TOPK_PT2; q++) t[q] = 0ull;
+
+  const float* const row = G + (size_t)m * W * run * 2;
+  for (int i = lane; i < W * R; i += R4D_TOPK_WAVE) {
+    const size_t at = ((size_t)(i / R) * run + (size_t)(i % R)) * 2;
+    int id;
+    __builtin_memcpy(&id, row + at, sizeof(int));
+    if (id < 0) continue;
+    tk_insert<R4D_TOPK_PT2>(t, tk_key_f32(row[at + 1], (unsigned)id));
+  }
+
+  for (int r = 0; r < R; r++) {
+    const unsigned long long w = tk_round<R4D_TOPK_PT2>(t);
+    if (lane == 0) {
+      OV[(size_t)m * ldv + r] = w ? tk_val(w) : -INFINITY;
+      OI[(size_t)m * ldi + r] = w ? tk_idx(w) : -1;
+    }
+  }
+}
+
 // ============================================================== logit_rerank
 //
 // The exact second half of a coarse top-R: the coarse head proposes R candidates per row, and this
@@ -405,6 +437,295 @@ static int logit_rerank_emit(long x, long idx_in, long head, long outi, long out
            (float*)outv, (float*)outp, R, K, voff, nv, w_ld)
   const int rc = i8 ? R4D_RERANK_EMIT(true) : R4D_RERANK_EMIT(false);
 #undef R4D_RERANK_EMIT
+  return rc;
+}
+
+// ============================================================== draft_select (MAINLOBE)
+//
+// A draft round's whole candidate step in one launch: the coarse plane's top-R (row_topk), each
+// candidate scored exactly against the trunk's head (logit_rerank), and the rank's greedy choice
+// (row_topk at kDraftTopR, reranked, re-sorted: its first entry) at the front of the run it writes.
+// It replaces the greedy chain (row_topk R=8 in two launches, logit_rerank R=8, an all_gather,
+// row_topk_merge) and the sampled drafts' wide chain (row_topk R=32, logit_rerank R=32) of
+// arch/common/rad_block_mtp_hc.h. Profiled at one user (2026-10-22 window), those cost 23 + 15 + 11
+// + 7 + 61 + 38 us a draft pass, three passes a step.
+//
+// What it writes is the old chains' answer to the bit:
+//
+//   * The candidates are the exact top-R of the coarse row by row_topk's key (the bf16's order,
+//     ties to the lower column), in that order. row_topk at R = 32 keeps a chunk's survivors in
+//     lanes of eight (PT1 = 8), so it is exact unless nine of a chunk's top 32 fall in one lane's
+//     64 columns; this is exact for any row.
+//   * A candidate's score is logit_rerank's sum: lane j accumulates columns j, j + 32, ... with
+//     fmaf(code * scale, x, acc) in that order, then r4d_wave_sum. Only how the bytes reach the
+//     lanes differs (staged through LDS from wide loads, all a row's loads in flight at once).
+//   * Entry 0 is the largest tk_key_f32(score, id) among the first G candidates: what the greedy
+//     chain's rerank sorted first on this rank. row_topk_merge at R = 1 over the ranks' first
+//     entries (its `run`) is then the greedy chain's column 0. The other R - 1 candidates follow in
+//     coarse order; draft_sample ranks by count, so their order does not reach a draft.
+//
+// One 1024-thread workgroup a row. The selection is two reads of the coarse row (248 KB at
+// Flash-Next's shard, in L2 behind the GEMM that wrote it) and no atomics in the hot pass:
+//
+//   1. each thread's largest key; L = the R-th largest of those 1024 (a bitonic sort in LDS). At
+//      least R columns reach L, so the top-R is among them;
+//   2. every key >= L is collected (an LDS counter) and the collected keys sorted.
+//
+// Step 2 collects about R keys on a real row. One holding more than kDselCap (many of the top
+// columns in few threads' slices) takes an exact bisection for the R-th key instead: up to 64 more
+// reads of the row, never seen on logits, and it changes nothing in the answer.
+#define R4D_DSEL_THREADS 1024
+#define R4D_DSEL_WAVES   (R4D_DSEL_THREADS / R4D_TOPK_WAVE)
+#define R4D_DSEL_CAP     1024      // keys step 2 may collect
+#define R4D_DSEL_MAXR    64        // candidates a row: draft_sample takes world_size * R <= 128
+#define R4D_DSEL_MAXK    8192      // n_embd, for the LDS copy of the row's hidden state
+#define R4D_DSEL_PF      10        // 256-byte steps of a head row loaded before any is used
+
+// Descending bitonic sort of `n` (a power of two <= R4D_DSEL_THREADS) keys in LDS by the whole
+// workgroup; topk_kernel's network.
+__device__ __forceinline__ void dsel_sort(unsigned long long* s, unsigned n) {
+  const unsigned t = threadIdx.x;
+  for (unsigned sz = 2; sz <= n; sz <<= 1) {
+    for (unsigned st = sz >> 1; st > 0; st >>= 1) {
+      if (t < n) {
+        const unsigned partner = t ^ st;
+        if (partner > t) {
+          const bool up = (t & sz) == 0;                // `up` here means DESCENDING
+          const unsigned long long a = s[t], b = s[partner];
+          if (up ? (a < b) : (a > b)) { s[t] = b; s[partner] = a; }
+        }
+      }
+      __syncthreads();
+    }
+  }
+}
+
+// How many of the row's keys are >= T: the bisection's probe, an integer sum in any order.
+__device__ unsigned dsel_count_ge(const unsigned short* __restrict__ row, int N,
+                                  unsigned long long T, unsigned* s_n) {
+  if (threadIdx.x == 0) *s_n = 0;
+  __syncthreads();
+  unsigned c = 0;
+  for (int v = (int)threadIdx.x; v < (N >> 3); v += R4D_DSEL_THREADS) {
+    const u4v_tk p = *(r4d_tk_gv4)(row + (size_t)v * 8);
+#pragma unroll
+    for (int e = 0; e < 4; e++) {
+      c += tk_key((unsigned short)(p[e] & 0xFFFFu), (unsigned)(v * 8 + 2 * e)) >= T;
+      c += tk_key((unsigned short)(p[e] >> 16), (unsigned)(v * 8 + 2 * e + 1)) >= T;
+    }
+  }
+  if (c) atomicAdd(s_n, c);
+  __syncthreads();
+  const unsigned n = *s_n;
+  __syncthreads();
+  return n;
+}
+
+template <bool I8>
+__global__ __launch_bounds__(R4D_DSEL_THREADS) void r4d_draft_select_kernel(
+    const unsigned short* __restrict__ Y, const unsigned short* __restrict__ X,
+    const unsigned char* __restrict__ W, float* __restrict__ OP,
+    int N, int R, int G, int K, long voff, long nv, long w_ld) {
+  // s_a holds the threads' maxima, then a 256-byte staging slot a wave for the head rows.
+  __shared__ unsigned long long s_a[R4D_DSEL_THREADS];
+  __shared__ unsigned long long s_c[R4D_DSEL_CAP];
+  __shared__ unsigned short     s_x[R4D_DSEL_MAXK];
+  __shared__ float              s_sc[R4D_DSEL_MAXR];
+  __shared__ int                s_id[R4D_DSEL_MAXR];
+  __shared__ unsigned           s_n;
+
+  const int m    = blockIdx.x;
+  const int t    = (int)threadIdx.x;
+  const int lane = t & (R4D_TOPK_WAVE - 1);
+  const int wv   = t / R4D_TOPK_WAVE;
+  const unsigned short* const row = Y + (size_t)m * N;
+  const int nvec = N >> 3;
+
+  // ---- 1. the largest key of each thread's columns (eight bf16 a 16-byte load), then L
+  unsigned long long best = 0ull;
+  {
+    int v = t;
+    for (; v + 3 * R4D_DSEL_THREADS < nvec; v += 4 * R4D_DSEL_THREADS) {
+      u4v_tk p[4];
+#pragma unroll
+      for (int u = 0; u < 4; u++)
+        p[u] = *(r4d_tk_gv4)(row + (size_t)(v + u * R4D_DSEL_THREADS) * 8);
+#pragma unroll
+      for (int u = 0; u < 4; u++) {
+        const unsigned base = (unsigned)((v + u * R4D_DSEL_THREADS) * 8);
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+          const unsigned long long k0 = tk_key((unsigned short)(p[u][e] & 0xFFFFu), base + 2 * e);
+          const unsigned long long k1 = tk_key((unsigned short)(p[u][e] >> 16), base + 2 * e + 1);
+          best = k0 > best ? k0 : best;
+          best = k1 > best ? k1 : best;
+        }
+      }
+    }
+    for (; v < nvec; v += R4D_DSEL_THREADS) {
+      const u4v_tk p = *(r4d_tk_gv4)(row + (size_t)v * 8);
+      const unsigned base = (unsigned)(v * 8);
+#pragma unroll
+      for (int e = 0; e < 4; e++) {
+        const unsigned long long k0 = tk_key((unsigned short)(p[e] & 0xFFFFu), base + 2 * e);
+        const unsigned long long k1 = tk_key((unsigned short)(p[e] >> 16), base + 2 * e + 1);
+        best = k0 > best ? k0 : best;
+        best = k1 > best ? k1 : best;
+      }
+    }
+  }
+  s_a[t] = best;
+  if (t == 0) s_n = 0;
+  __syncthreads();
+  dsel_sort(s_a, R4D_DSEL_THREADS);
+  // A thread with no columns holds 0, which no real key is (its low word is ~column), so with
+  // fewer than R columns L is 0 and step 2 takes them all.
+  const unsigned long long L = s_a[R - 1];
+  const unsigned long long top = s_a[0];
+
+  // ---- 2. every key >= L
+  for (int v = t; v < nvec; v += R4D_DSEL_THREADS) {
+    const u4v_tk p = *(r4d_tk_gv4)(row + (size_t)v * 8);
+    const unsigned base = (unsigned)(v * 8);
+#pragma unroll
+    for (int e = 0; e < 4; e++) {
+      const unsigned long long k0 = tk_key((unsigned short)(p[e] & 0xFFFFu), base + 2 * e);
+      const unsigned long long k1 = tk_key((unsigned short)(p[e] >> 16), base + 2 * e + 1);
+      if (k0 >= L) { const unsigned s = atomicAdd(&s_n, 1u); if (s < R4D_DSEL_CAP) s_c[s] = k0; }
+      if (k1 >= L) { const unsigned s = atomicAdd(&s_n, 1u); if (s < R4D_DSEL_CAP) s_c[s] = k1; }
+    }
+  }
+  __syncthreads();
+  unsigned C = s_n;
+  __syncthreads();
+  if (C > R4D_DSEL_CAP) {
+    // The exact R-th key by bisection over [L, top]: count(>= L) >= R holds throughout, and keys
+    // are distinct, so the answer is a key with exactly R at or above it.
+    unsigned long long lo = L, hi = top;
+    while (lo < hi) {
+      const unsigned long long mid = lo + ((hi - lo) >> 1) + ((hi - lo) & 1ull);
+      if (dsel_count_ge(row, N, mid, &s_n) >= (unsigned)R) lo = mid;
+      else hi = mid - 1;
+    }
+    if (t == 0) s_n = 0;
+    __syncthreads();
+    for (int v = t; v < nvec; v += R4D_DSEL_THREADS) {
+      const u4v_tk p = *(r4d_tk_gv4)(row + (size_t)v * 8);
+      const unsigned base = (unsigned)(v * 8);
+#pragma unroll
+      for (int e = 0; e < 4; e++) {
+        const unsigned long long k0 = tk_key((unsigned short)(p[e] & 0xFFFFu), base + 2 * e);
+        const unsigned long long k1 = tk_key((unsigned short)(p[e] >> 16), base + 2 * e + 1);
+        if (k0 >= lo) { const unsigned s = atomicAdd(&s_n, 1u); if (s < R4D_DSEL_CAP) s_c[s] = k0; }
+        if (k1 >= lo) { const unsigned s = atomicAdd(&s_n, 1u); if (s < R4D_DSEL_CAP) s_c[s] = k1; }
+      }
+    }
+    __syncthreads();
+    C = s_n < (unsigned)R ? s_n : (unsigned)R;
+    __syncthreads();
+  }
+  unsigned P = 1;
+  while (P < C) P <<= 1;
+  for (unsigned i = C + (unsigned)t; i < P; i += R4D_DSEL_THREADS) s_c[i] = 0ull;
+  __syncthreads();
+  dsel_sort(s_c, P);
+  const int RE = (int)C < R ? (int)C : R;      // candidates the row has
+
+  // ---- 3. each candidate scored as logit_rerank scores it, one a wave a round. The row's x in
+  // LDS once; a head row's bytes loaded 8 a lane a 256-byte step, R4D_DSEL_PF steps at once, and
+  // handed to the lanes that use them through the wave's 256-byte slot of s_a.
+  for (int k = t; k < K; k += R4D_DSEL_THREADS) s_x[k] = X[(size_t)m * K + k];
+  __syncthreads();
+  unsigned char* const slot = (unsigned char*)s_a + (size_t)wv * 256;
+  const int steps = (K + 255) / 256;
+  for (int r0 = 0; r0 < RE; r0 += R4D_DSEL_WAVES) {
+    const int  c   = r0 + wv;
+    const bool has = c < RE;
+    const unsigned long long key = has ? s_c[c] : 0ull;
+    const long loc = has ? (long)tk_idx(key) : -1;
+    const bool own = has && loc >= 0 && loc < nv;
+    const unsigned char* const wr = W + (size_t)(own ? loc : 0) * w_ld;
+    const unsigned short* const sr = (const unsigned short*)(wr + K);
+    // The row's K/128 scales, one a lane (two registers up to K 8192), read by readlane.
+    const int nsc = K / 128;
+    const int sc0 = own && lane < nsc ? (int)sr[lane] : 0;
+    const int sc1 = own && lane + 32 < nsc ? (int)sr[lane + 32] : 0;
+    float acc = 0.0f;
+    for (int s0 = 0; s0 < steps; s0 += R4D_DSEL_PF) {
+      unsigned long long pre[R4D_DSEL_PF];
+#pragma unroll
+      for (int q = 0; q < R4D_DSEL_PF; q++) {
+        const long off = (long)(s0 + q) * 256 + 8 * lane;
+        pre[q] = own && s0 + q < steps && off < K ? *(const unsigned long long*)(wr + off) : 0ull;
+      }
+#pragma unroll
+      for (int q = 0; q < R4D_DSEL_PF; q++) {
+        // Uniform across the workgroup, so every wave meets the same barriers.
+        if (s0 + q >= steps) break;
+        ((unsigned long long*)slot)[lane] = pre[q];
+        lds_barrier();
+        if (own) {
+          const int  j  = s0 + q;
+          const float s_lo = r4d_fp8::bscale((uint32_t)__builtin_amdgcn_readlane(
+              (2 * j) < 32 ? sc0 : sc1, (2 * j) & 31));
+          const float s_hi = r4d_fp8::bscale((uint32_t)__builtin_amdgcn_readlane(
+              (2 * j + 1) < 32 ? sc0 : sc1, (2 * j + 1) & 31));
+#pragma unroll
+          for (int u = 0; u < 8; u++) {
+            const long k = (long)j * 256 + lane + 32 * u;
+            if (k >= K) break;
+            const unsigned char b = slot[lane + 32 * u];
+            const float cv = I8 ? (float)(int8_t)b : r4d_fp8::e4m3((uint32_t)b);
+            acc = fmaf(cv * (u < 4 ? s_lo : s_hi), bf16_to_f32(s_x[k]), acc);
+          }
+        }
+        lds_barrier();
+      }
+    }
+    if (own) acc = r4d_wave_sum(acc);
+    if (has && lane == 0) {
+      s_sc[c] = own ? acc : -INFINITY;
+      s_id[c] = own ? (int)(loc + voff) : -1;
+    }
+  }
+  __syncthreads();
+  if (wv != 0) return;
+
+  // ---- 4. the rank's greedy choice first, then the others in coarse order
+  const int g = G < RE ? G : RE;
+  unsigned long long gk = 0ull;
+  if (lane < g && s_id[lane] >= 0) gk = tk_key_f32(s_sc[lane], (unsigned)s_id[lane]);
+  gk = tk_xor_max<16>(gk);
+  gk = tk_xor_max<8>(gk);
+  gk = tk_xor_max<4>(gk);
+  gk = tk_xor_max<2>(gk);
+  gk = tk_xor_max<1>(gk);
+  int gc = -1;
+  for (int c = 0; c < g; c++)
+    if (gk && s_id[c] >= 0 && tk_key_f32(s_sc[c], (unsigned)s_id[c]) == gk) { gc = c; break; }
+  float* const out = OP + (size_t)m * R * 2;
+  for (int c = lane; c < R; c += R4D_TOPK_WAVE) {
+    int e = c;                                       // where candidate c goes
+    if (gc >= 0) e = c == gc ? 0 : (c < gc ? c + 1 : c);
+    const int   id = c < RE ? s_id[c] : -1;
+    const float v  = c < RE ? s_sc[c] : -INFINITY;
+    __builtin_memcpy(out + (size_t)e * 2, &id, sizeof id);
+    out[(size_t)e * 2 + 1] = v;
+  }
+}
+
+static int draft_select_emit(long y, long x, long head, long outp, int M, int N, int R, int G,
+                             long K, long voff, long nv, RadStream stream, bool i8) {
+  const long w_ld = r4d_fp8::lm_row_bytes(K);
+  if (M < 1 || N < 8 || N % 8 || R < 1 || R > R4D_DSEL_MAXR || G < 1 || G > R || K < 128 ||
+      K % 128 || K > R4D_DSEL_MAXK || nv < 1)
+    return R4D_NO(RAD_E_SHAPE);
+#define R4D_DSEL_EMIT(I8)                                                                       \
+  R4D_EMIT(stream, r4d_draft_select_kernel<I8>, dim3(M), dim3(R4D_DSEL_THREADS), 0,             \
+           (const unsigned short*)y, (const unsigned short*)x, (const unsigned char*)head,       \
+           (float*)outp, N, R, G, (int)K, voff, nv, w_ld)
+  const int rc = i8 ? R4D_DSEL_EMIT(true) : R4D_DSEL_EMIT(false);
+#undef R4D_DSEL_EMIT
   return rc;
 }
 
@@ -515,6 +836,21 @@ extern "C" int r4d_rad_rowtopk_merge(const RadArgs* a, RadStream s) {
     const long long W = r4d_geti_or(a, "world_size", 0);
     if (M < 1 || R < 1 || W < 1) return R4D_NO(RAD_E_SHAPE);
     if (R > 32) return R4D_NO(RAD_E_SHAPE);
+
+    /* MAINLOBE `run`: each rank's run holds `run` >= R pairs and the merge reads its first R; the
+     * outputs are R entries a row at their own row pitch (their last extent). */
+    const long long run = r4d_geti_or(a, "run", 0);
+    if (run > 0) {
+        if (run < R) return R4D_NO(RAD_E_SHAPE);
+        if (r4d_numel(g) < M * W * run * 2) return R4D_NO(RAD_E_SHAPE);
+        const long long ldi = idx->rank >= 2 ? idx->shape[idx->rank - 1] : R;
+        const long long ldv = val->rank >= 2 ? val->shape[val->rank - 1] : R;
+        if (ldi < R || ldv < R || r4d_numel(idx) < M * ldi || r4d_numel(val) < M * ldv)
+            return R4D_NO(RAD_E_SHAPE);
+        return R4D_EMIT(s, r4d_rowtopk_merge_run_kernel, dim3((unsigned)M),
+                        dim3(R4D_TOPK_WAVE), 0, (const float*)g->data, (float*)val->data,
+                        (int*)idx->data, (int)R, (int)W, (int)run, (long)ldv, (long)ldi);
+    }
     if (r4d_numel(g) < M * W * R * 2) return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(idx) < M * R || r4d_numel(val) < M * R) return R4D_NO(RAD_E_SHAPE);
 
@@ -569,5 +905,47 @@ extern "C" int r4d_rad_logit_rerank(const RadArgs* a, RadStream stream) {
 }
 extern "C" int r4d_rad_logit_rerank_i8(const RadArgs* a, RadStream stream) {
     return rad_logit_rerank(a, stream, true);
+}
+
+/* ------------------------------------------------------------------ draft_select (MAINLOBE)
+ *
+ * `x` [M, n_embd] bf16; the head as logit_rerank reads it, operand 1 as there and in
+ * logits_gemm (the layout hooks name operand 1); `y` [M, N] bf16, this rank's columns of the coarse
+ * plane, rows 16-byte aligned; `pairs` [M, R, 2] f32. `M` and `N` come from `y`: `M` is a band
+ * ceiling, as everywhere here. */
+static int rad_draft_select(const RadArgs* a, RadStream stream, bool i8) {
+    const RadTensor* x  = r4d_opt(a, 0);
+    const RadTensor* w  = r4d_opt(a, 1);
+    const RadTensor* y  = r4d_opt(a, 2);
+    const RadTensor* pr = r4d_opt(a, 3);
+    if (!y || !x || !w || !pr) return R4D_NO(RAD_E_INVAL);
+    if (y->dtype != RAD_BF16 || x->dtype != RAD_BF16 || pr->dtype != RAD_F32)
+        return R4D_NO(RAD_E_DTYPE);
+    /* The head at either spelling, as logit_rerank takes it (see there). */
+    if (w->dtype != (i8 ? RAD_I8 : RAD_F8E4M3) && w->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (y->rank != 2 || !r4d_contig(y) || !r4d_contig(x) || !r4d_contig(w) || !r4d_contig(pr))
+        return R4D_NO(RAD_E_STRIDE);
+    if ((uintptr_t)y->data % 16) return R4D_NO(RAD_E_STRIDE);
+
+    const long long M    = y->shape[0];
+    const long long N    = y->shape[1];
+    const long long K    = r4d_geti_or(a, "n_embd", 0);
+    const long long NV   = r4d_geti_or(a, "n_vocab", 0);
+    const long long R    = r4d_geti_or(a, "R", 0);
+    const long long G    = r4d_geti_or(a, "G", 0);
+    const long long voff = r4d_geti_or(a, "vocab_off", 0);
+    if (M < 1 || N < 8 || N % 8 || r4d_geti_or(a, "N", N) != N) return R4D_NO(RAD_E_SHAPE);
+    if (R < 1 || R > R4D_DSEL_MAXR || G < 1 || G > R) return R4D_NO(RAD_E_SHAPE);
+    if (K < 128 || K % 128 || K > R4D_DSEL_MAXK || NV < 1 || voff < 0) return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(x) < M * K || r4d_numel(pr) < M * R * 2) return R4D_NO(RAD_E_SHAPE);
+
+    return draft_select_emit(r4d_addr(y), r4d_addr(x), r4d_addr(w), r4d_addr(pr), (int)M, (int)N,
+                             (int)R, (int)G, (long)K, (long)voff, (long)NV, stream, i8);
+}
+extern "C" int r4d_rad_draft_select(const RadArgs* a, RadStream stream) {
+    return rad_draft_select(a, stream, false);
+}
+extern "C" int r4d_rad_draft_select_i8(const RadArgs* a, RadStream stream) {
+    return rad_draft_select(a, stream, true);
 }
 

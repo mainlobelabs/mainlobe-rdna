@@ -1707,9 +1707,10 @@ The VAEs' convolutions are `conv3d_ndhwc` with `tpad` and the audio VAE's `conv2
 | `moe_gather_inv` | `M`(range) `n` `top_k` `dtype` `act`:str/opt | `y_expert`, `expert_w`, `inverse`, `shared`?, `shared_gate`? → `y` |
 | `moe_gather` | `M`(range) `n` `top_k` `dtype` `act`:str/opt | `y_expert`, `expert_w`, `sorted_tok`, `shared`?, `shared_gate`? → `y` |
 | `row_topk` | `M`(range) `N` `R` `vocab_off`/opt `dtype` | `x` → `idx`, `val`, `pairs`? |
-| `row_topk_merge` | `M` `R` `world_size` `dtype` | `gathered` → `idx`, `val` |
+| `row_topk_merge` | `M` `R` `world_size` `dtype` `run`/opt | `gathered` → `idx`, `val` |
 | `pair_argmax` | `M`(range) `n` `dtype` | `pairs` → `idx`, `val`? |
 | `logit_rerank` | `M`(range) `R` `n_vocab` `n_embd` `vocab_off`/opt `dtype` | `x`, `head`w, `idx_in` → `idx`, `val`, `pairs`? |
+| `draft_select` | `M`(range) `N` `R` `G` `n_vocab` `n_embd` `vocab_off`/opt `dtype` | `x`, `head`w, `y` → `pairs` |
 
 **`row_topk` and `row_topk_merge`** are a pair for a vocab-sharded head, whose logits cover only its
 own slice. `vocab_off` shifts the reported columns into global ids, and `pairs` writes the same R
@@ -1737,6 +1738,18 @@ target verifies every proposal. `idx_in` carries global ids as `row_topk` report
 `vocab_off` is this rank's first column, so under vocab-parallel drafting each rank rescores the
 candidates it owns and the existing `all_gather` + `row_topk_merge` finds the global winner. Ties
 break on the lower id, as in the other two.
+
+**`draft_select`** (MAINLOBE, `RADIANCE_DRAFT_SELECT=1`) is `row_topk` and `logit_rerank` in one op
+for a draft round. `y` is the coarse head's `[M, N]` plane on this rank; the op takes its top R by
+`row_topk`'s rule, scores each exactly against `head` as `logit_rerank` does, and writes R pairs:
+first the best of the first G candidates by `logit_rerank`'s order (score, then the lower id), then
+the other R - 1 in the coarse order. That first pair is what `row_topk` at G and `logit_rerank` put
+first, so after an `all_gather` with `row = R*2`, `row_topk_merge` at R = 1 with `run` R is the
+greedy chain's proposal, and the gathered plane is the sampled drafts' candidate set (whose
+`draft_sample` ranks by count, so their order does not matter). A row with fewer than R columns pads
+with id -1 and -inf. With `run`, `row_topk_merge` reads the first R pairs of each rank's run of
+`run` and writes its R outputs a row at each output's own row pitch, so R = 1 lands in a wider
+proposal plane's first column.
 
 **`router_topk_scatter`** (device-only) is `router_topk` and `moe_scatter` in one launch. At a
 decode shape each is a single 256-thread workgroup ranking about a kilobyte, so each costs the

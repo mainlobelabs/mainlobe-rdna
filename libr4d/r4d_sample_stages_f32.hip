@@ -35,6 +35,7 @@
 #include "r4d.h"
 #include "r4d_args.h"
 #include "r4d_common.h"
+#include "r4d_launch.h"   // R4D_DYN_LDS: tests/r4d_emu runs this unit (MAINLOBE)
 
 #include <cfloat>
 
@@ -270,7 +271,7 @@ __global__ __launch_bounds__(kThreads) void dry_kernel(
     float* __restrict__ lg, const SP* __restrict__ sp, const int32_t* __restrict__ hist,
     const uint8_t* __restrict__ brk, uint32_t n_vocab, uint32_t lg_ld, uint32_t hmax,
     int32_t voff) {
-    extern __shared__ uint16_t len[];
+    R4D_DYN_LDS(uint16_t, len);
     const uint32_t m = blockIdx.x;
     const SP p = sp[m];
     // Every test below reads only the row's params, so the whole block leaves together.
@@ -466,7 +467,7 @@ __global__ __launch_bounds__(kTopkThreads) void topk_kernel(
     int32_t* __restrict__ ci, float* __restrict__ cv, uint32_t* __restrict__ pr,
     uint32_t n_vocab, uint32_t n_cand, uint32_t lg_ld, uint32_t ci_ld, uint32_t cv_ld,
     uint32_t pr_ld, int32_t vocab_off, uint32_t pad) {
-    extern __shared__ unsigned long long shared_cand[];
+    R4D_DYN_LDS(unsigned long long, shared_cand);
     __shared__ uint32_t hist[258];
     __shared__ uint32_t scan[256], wt[256 / kWave];
     __shared__ uint32_t fill;
@@ -625,6 +626,232 @@ __global__ __launch_bounds__(kTopkThreads) void topk_kernel(
         if (op) {
             // 0xffffffff is the hole: the merge reads the id as signed and drops a negative one,
             // the convention ci carries as -1.
+            op[2 * r]     = live ? (uint32_t)((int32_t)loc + vocab_off) : 0xffffffffu;
+            op[2 * r + 1] = __builtin_bit_cast(uint32_t, val);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------- sample_topk, `sel` 1
+// MAINLOBE: the same answer as topk_kernel, found threshold first. The radix select reads the row
+// four or five times and its first pass counts every logit into a 256-bin LDS histogram whose few
+// hot bins serialise the atomics. For a row with 2 <= k <= kFastK this reads it twice:
+//
+//   1. each thread's largest packed word (the k = 1 scan above); L = the k-th largest of the 1024
+//      (a bitonic sort in LDS). At least k logits reach L, so the top k are among them;
+//   2. every word >= L is collected (one LDS counter, about k of them on real logits), sorted, and
+//      the first k are the set.
+//
+// The packed (key, ~id) word orders the row exactly as the radix select's cut and the sort do, so
+// the k words and their order are the same; the store below is topk_kernel's. A row whose step 2
+// collects more than kFastCap words (hundreds of equal logits at the top) takes the radix select
+// itself. Greedy and k = 1 rows run topk_kernel's own paths.
+constexpr uint32_t kFastK   = 256;
+constexpr uint32_t kFastCap = 1024;
+
+__global__ __launch_bounds__(kTopkThreads) void topk_fast_kernel(
+    const float* __restrict__ lg, const SP* __restrict__ sp,
+    int32_t* __restrict__ ci, float* __restrict__ cv, uint32_t* __restrict__ pr,
+    uint32_t n_vocab, uint32_t n_cand, uint32_t lg_ld, uint32_t ci_ld, uint32_t cv_ld,
+    uint32_t pr_ld, int32_t vocab_off, uint32_t pad) {
+    R4D_DYN_LDS(unsigned long long, shared_cand);
+    __shared__ unsigned long long s_max[kTopkThreads];
+    __shared__ uint32_t hist[258];
+    __shared__ uint32_t scan[256], wt[256 / kWave];
+    __shared__ uint32_t fill;
+    __shared__ unsigned long long lds[kTopkWaves];
+
+    const uint32_t m = blockIdx.x;
+    const float* __restrict__ row = lg + (size_t)m * lg_ld;
+    int32_t* __restrict__ oi = ci + (size_t)m * ci_ld;
+    float*   __restrict__ ov = cv + (size_t)m * cv_ld;
+
+    if (sp[m].flags & SP_GREEDY) {
+        uint32_t* __restrict__ gp = pr ? pr + (size_t)m * pr_ld : nullptr;
+        for (uint32_t r = threadIdx.x; r < n_cand; r += kTopkThreads) {
+            oi[r] = -1;
+            ov[r] = -INFINITY;
+            if (gp) {
+                gp[2 * r]     = 0xffffffffu;
+                gp[2 * r + 1] = __builtin_bit_cast(uint32_t, -INFINITY);
+            }
+        }
+        return;
+    }
+
+    uint32_t k = (uint32_t)(sp[m].top_k > 0 ? sp[m].top_k : (int32_t)n_cand);
+    if (k > n_cand) k = n_cand;
+    if (k > n_vocab) k = n_vocab;
+
+    // Each thread's largest packed word, as topk_kernel's k = 1 scan finds it.
+    const bool v4 = ((uintptr_t)row & 15u) == 0 && (n_vocab & 3u) == 0;
+    unsigned long long best = 0;
+    if (v4) {
+        const float4* __restrict__ r4 = (const float4*)row;
+        const uint32_t n4 = n_vocab >> 2;
+        for (uint32_t j = threadIdx.x; j < n4; j += kTopkThreads) {
+            const float4 f = r4[j];
+            const uint32_t i0 = j << 2;
+            const float fs[4] = { f.x, f.y, f.z, f.w };
+#pragma unroll
+            for (uint32_t c = 0; c < 4; ++c) {
+                const unsigned long long e = ((unsigned long long)fkey(fs[c]) << 32) |
+                                             (unsigned long long)(~(i0 + c));
+                if (e > best) best = e;
+            }
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < n_vocab; i += kTopkThreads) {
+            const unsigned long long e =
+                ((unsigned long long)fkey(row[i]) << 32) | (unsigned long long)(~i);
+            if (e > best) best = e;
+        }
+    }
+
+    uint32_t got;
+    if (k == 1) {
+        best = wave_max_u64(best);
+        const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+        if (lane == 0) lds[wave] = best;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            for (uint32_t w = 1; w < kTopkWaves; ++w) if (lds[w] > lds[0]) lds[0] = lds[w];
+            shared_cand[0] = lds[0];
+        }
+        __syncthreads();
+        got = 1;
+    } else {
+        bool done = false;
+        if (k <= kFastK) {
+            s_max[threadIdx.x] = best;
+            if (threadIdx.x == 0) fill = 0;
+            __syncthreads();
+            for (uint32_t sz = 2; sz <= kTopkThreads; sz <<= 1) {
+                for (uint32_t st = sz >> 1; st > 0; st >>= 1) {
+                    const uint32_t t = threadIdx.x, partner = t ^ st;
+                    if (partner > t) {
+                        const bool up = (t & sz) == 0;             // `up` here means DESCENDING
+                        const unsigned long long a = s_max[t], b = s_max[partner];
+                        if (up ? (a < b) : (a > b)) { s_max[t] = b; s_max[partner] = a; }
+                    }
+                    __syncthreads();
+                }
+            }
+            // A thread with no logits holds 0, below every real word, so a row of fewer than
+            // 1024 / 4 vectors takes all of them.
+            const unsigned long long L = s_max[k - 1];
+            auto take = [&](float f, uint32_t i) {
+                const unsigned long long e = ((unsigned long long)fkey(f) << 32) |
+                                             (unsigned long long)(~i);
+                if (e < L) return;
+                const uint32_t slot = atomicAdd(&fill, 1u);
+                if (slot < kFastCap) shared_cand[slot] = e;
+            };
+            if (v4) {
+                const float4* __restrict__ r4 = (const float4*)row;
+                for (uint32_t j = threadIdx.x; j < (n_vocab >> 2); j += kTopkThreads) {
+                    const float4 f = r4[j];
+                    take(f.x, 4 * j);
+                    take(f.y, 4 * j + 1);
+                    take(f.z, 4 * j + 2);
+                    take(f.w, 4 * j + 3);
+                }
+            } else {
+                for (uint32_t i = threadIdx.x; i < n_vocab; i += kTopkThreads) take(row[i], i);
+            }
+            __syncthreads();
+            const uint32_t C = fill;
+            __syncthreads();
+            if (C <= kFastCap) {
+                uint32_t sn = 1;
+                while (sn < C) sn <<= 1;
+                for (uint32_t i = C + threadIdx.x; i < sn; i += kTopkThreads) shared_cand[i] = 0;
+                __syncthreads();
+                for (uint32_t sz = 2; sz <= sn; sz <<= 1) {
+                    for (uint32_t st = sz >> 1; st > 0; st >>= 1) {
+                        for (uint32_t t = threadIdx.x; t < sn; t += kTopkThreads) {
+                            const uint32_t partner = t ^ st;
+                            if (partner <= t) continue;
+                            const bool up = (t & sz) == 0;
+                            const unsigned long long a = shared_cand[t], b = shared_cand[partner];
+                            if (up ? (a < b) : (a > b)) {
+                                shared_cand[t] = b;
+                                shared_cand[partner] = a;
+                            }
+                        }
+                        __syncthreads();
+                    }
+                }
+                got = C < k ? C : k;
+                done = true;
+            }
+        }
+        if (!done) {
+            // topk_kernel's radix select, collect and sort, unchanged.
+            uint32_t n_eq = 0, dummy = 0, n_tie = 0;
+            const uint32_t T =
+                radix_select<true>(row, n_vocab, 0, k, hist, scan, wt, &n_eq, &n_tie);
+            const uint32_t idx_cut = (n_tie == n_eq)
+                                         ? 0xffffffffu
+                                         : radix_select<false>(row, n_vocab, T, n_eq, hist, scan,
+                                                               wt, &dummy, &n_tie);
+            if (threadIdx.x == 0) fill = 0;
+            __syncthreads();
+            auto collect = [&](float f, uint32_t i) {
+                const uint32_t key = fkey(f);
+                const bool take = key > T || (key == T && i <= idx_cut);
+                if (!take) return;
+                const uint32_t slot = atomicAdd(&fill, 1u);
+                if (slot < kMaxCand)
+                    shared_cand[slot] = ((unsigned long long)key << 32) | (unsigned long long)(~i);
+            };
+            if (v4) {
+                const float4* __restrict__ r4 = (const float4*)row;
+                for (uint32_t j = threadIdx.x; j < (n_vocab >> 2); j += kTopkThreads) {
+                    const float4 f = r4[j];
+                    collect(f.x, 4 * j);
+                    collect(f.y, 4 * j + 1);
+                    collect(f.z, 4 * j + 2);
+                    collect(f.w, 4 * j + 3);
+                }
+            } else {
+                for (uint32_t i = threadIdx.x; i < n_vocab; i += kTopkThreads) collect(row[i], i);
+            }
+            __syncthreads();
+            got = fill < kMaxCand ? fill : kMaxCand;
+            uint32_t sn = 1;
+            while (sn < got) sn <<= 1;
+            for (uint32_t i = got + threadIdx.x; i < sn; i += kTopkThreads) shared_cand[i] = 0;
+            __syncthreads();
+            for (uint32_t sz = 2; sz <= sn; sz <<= 1) {
+                for (uint32_t st = sz >> 1; st > 0; st >>= 1) {
+                    for (uint32_t t = threadIdx.x; t < sn; t += kTopkThreads) {
+                        const uint32_t partner = t ^ st;
+                        if (partner <= t) continue;
+                        const bool up = (t & sz) == 0;
+                        const unsigned long long a = shared_cand[t], b = shared_cand[partner];
+                        if (up ? (a < b) : (a > b)) {
+                            shared_cand[t] = b;
+                            shared_cand[partner] = a;
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+    (void)pad;
+
+    // topk_kernel's store.
+    uint32_t* __restrict__ op = pr ? pr + (size_t)m * pr_ld : nullptr;
+    for (uint32_t r = threadIdx.x; r < n_cand; r += kTopkThreads) {
+        const bool live = r < got && r < k;
+        const unsigned long long e = live ? shared_cand[r] : 0ull;
+        const uint32_t loc = (uint32_t)(~(uint32_t)(e & 0xffffffffull));
+        const float    val = live ? row[loc] : -INFINITY;
+        oi[r] = live ? (int32_t)loc : -1;
+        ov[r] = val;
+        if (op) {
             op[2 * r]     = live ? (uint32_t)((int32_t)loc + vocab_off) : 0xffffffffu;
             op[2 * r + 1] = __builtin_bit_cast(uint32_t, val);
         }
@@ -960,7 +1187,7 @@ __global__ __launch_bounds__(kTopkThreads) void merge_topk_kernel(
     const uint32_t* __restrict__ gt, const SP* __restrict__ sp,
     int32_t* __restrict__ ci, float* __restrict__ cv,
     uint32_t n_in, uint32_t n_cand, uint32_t gt_ld, uint32_t ci_ld, uint32_t cv_ld, uint32_t pad) {
-    extern __shared__ unsigned long long shared_cand[];
+    R4D_DYN_LDS(unsigned long long, shared_cand);
     const uint32_t m = blockIdx.x;
     const uint32_t* __restrict__ g = gt + (size_t)m * gt_ld;
     int32_t* __restrict__ oi = ci + (size_t)m * ci_ld;
@@ -1128,7 +1355,7 @@ static int r4d_sample_logprobs_f32(long lg, long params, long stats, int M, int 
 static int r4d_sample_topk_f32(long lg, long params, long cand_idx, long cand_val, long pairs,
                                    int M, int n_vocab, int n_cand,
                                    int lg_ld, int ci_ld, int cv_ld, int pr_ld, int vocab_off,
-                                   long stream) {
+                                   int sel, long stream) {
     if (!lg || !params || !cand_idx || !cand_val) return R4D_NO(RAD_E_INVAL);
     if (M <= 0 || n_vocab <= 0 || n_cand <= 0) return R4D_NO(RAD_E_SHAPE);
     if ((uint32_t)n_cand > kMaxCand) return R4D_NO(RAD_E_SHAPE);
@@ -1137,6 +1364,17 @@ static int r4d_sample_topk_f32(long lg, long params, long cand_idx, long cand_va
     if (!cv_ld) cv_ld = n_cand;
     if (!pr_ld) pr_ld = 2 * n_cand;
     const uint32_t pad = host_pow2((uint32_t)n_cand);
+    if (sel == 1) {
+        /* MAINLOBE: the threshold-first form, whose step 2 collects up to kFastCap words. */
+        const uint32_t words = pad > kFastCap ? pad : kFastCap;
+        hipLaunchKernelGGL(topk_fast_kernel, dim3((uint32_t)M), dim3(kTopkThreads),
+                           words * sizeof(unsigned long long), (hipStream_t)stream,
+                           (const float*)lg, (const SP*)params, (int32_t*)cand_idx,
+                           (float*)cand_val, (uint32_t*)pairs,
+                           (uint32_t)n_vocab, (uint32_t)n_cand, (uint32_t)lg_ld, (uint32_t)ci_ld,
+                           (uint32_t)cv_ld, (uint32_t)pr_ld, (int32_t)vocab_off, pad);
+        return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+    }
     hipLaunchKernelGGL(topk_kernel, dim3((uint32_t)M), dim3(kTopkThreads),
                        pad * sizeof(unsigned long long), (hipStream_t)stream,
                        (const float*)lg, (const SP*)params, (int32_t*)cand_idx, (float*)cand_val,
@@ -1385,11 +1623,14 @@ extern "C" int r4d_rad_sample_topk(const RadArgs* a, RadStream s) {
         if (Mp < M) return R4D_NO(RAD_E_SHAPE);
     }
     const long long voff = r4d_pgeti_or(a->p, a->n_p, "vocab_off", 0);
+    /* The row's tunable `sel` (r4d_rows.cpp tSampleTopk), appended by the core: 1 is the
+     * threshold-first form (MAINLOBE, RADIANCE_TUNE=sample_topk:sel=1), the same output. */
+    const long long sel = r4d_geti_or(a, "sel", 0);
 
     return r4d_sample_topk_f32(r4d_addr(lg), r4d_addr(pr), r4d_addr(ci), r4d_addr(cv),
                                pp ? r4d_addr(pp) : 0,
                                (int)M, (int)nv, (int)n_cand, (int)ld, (int)ci_ld, (int)cv_ld,
-                               (int)pr_ld, (int)voff, (long)(uintptr_t)s);
+                               (int)pr_ld, (int)voff, (int)sel, (long)(uintptr_t)s);
 }
 
 /* ------------------------------------------------------------------ the narrowing stages */

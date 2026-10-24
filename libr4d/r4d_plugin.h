@@ -424,6 +424,9 @@ int64_t r4d_rad_rowtopk_scratch(const RadArgs*);
 int r4d_rad_rowtopk_merge   (const RadArgs*, RadStream);
 int r4d_rad_logit_rerank    (const RadArgs*, RadStream);
 int r4d_rad_logit_rerank_i8 (const RadArgs*, RadStream);
+/* MAINLOBE: row_topk and logit_rerank in one launch for a draft round (draft_select). */
+int r4d_rad_draft_select    (const RadArgs*, RadStream);
+int r4d_rad_draft_select_i8 (const RadArgs*, RadStream);
 
 /* -- the routed mixture of experts (r4d_moe.hip) --
  *

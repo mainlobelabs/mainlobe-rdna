@@ -775,29 +775,37 @@ int ref_row_topk_merge(const RadArgs* a, RadStream) {
     const int64_t R = p_int(a, "R", 1);
     const int64_t W = p_int(a, "world_size", 1);
     if (R <= 0 || W <= 0) return RAD_E_SHAPE;
+    /* MAINLOBE `run`: rank r's run is [r*run, (r+1)*run) and only its first R pairs are read; the
+     * outputs are R entries a row at their own row pitch (their last extent). */
+    const int64_t run = p_int(a, "run", 0);
+    if (run > 0 && run < R) return RAD_E_SHAPE;
+    const int64_t span = run > 0 ? run : R;
     /* Rows come from the operand; `M` is a band ceiling (see band_rows). */
-    const int64_t M = numel(g) / (W * R * 2);
+    const int64_t M = numel(g) / (W * span * 2);
     if (M <= 0) return RAD_E_SHAPE;
-    if (g->dtype != RAD_F32 || numel(g) < M * W * R * 2) return RAD_E_SHAPE;
-    if (numel(idx) < M * R || numel(val) < M * R) return RAD_E_SHAPE;
+    if (g->dtype != RAD_F32 || numel(g) < M * W * span * 2) return RAD_E_SHAPE;
+    const int64_t li = run > 0 && idx->rank >= 2 ? idx->shape[idx->rank - 1] : R;
+    const int64_t lv = run > 0 && val->rank >= 2 ? val->shape[val->rank - 1] : R;
+    if (li < R || lv < R || numel(idx) < M * li || numel(val) < M * lv) return RAD_E_SHAPE;
 
     REF_PAR_FOR(M * W * R * R)
     for (int64_t m = 0; m < M; ++m) {
-        const float* const row = (const float*)g->data + m * W * R * 2;
+        const float* const row = (const float*)g->data + m * W * span * 2;
+        auto at = [&](int64_t c) { return (c / R) * span + c % R; };
         auto id = [&](int64_t c) {
             int32_t v;
-            std::memcpy(&v, row + c * 2, sizeof v);
+            std::memcpy(&v, row + at(c) * 2, sizeof v);
             return v;
         };
-        auto value = [&](int64_t c) { return row[c * 2 + 1]; };
+        auto value = [&](int64_t c) { return row[at(c) * 2 + 1]; };
         /* Selection sort over W*R entries (32 at world 2, R 16). */
         std::vector<unsigned char> used((size_t)(W * R), 0);
         for (int64_t r = 0; r < R; ++r) {
             const int64_t best = next_best(W * R, id, value, used);
             if (best >= 0) used[(size_t)best] = 1;
-            st_int(idx->dtype, idx->data, rowoff(idx, m, R) + r * laststride(idx),
+            st_int(idx->dtype, idx->data, rowoff(idx, m, li) + r * laststride(idx),
                    best >= 0 ? (int64_t)id(best) : -1);
-            stt(val, rowoff(val, m, R) + r * laststride(val), best >= 0 ? value(best) : -INFINITY);
+            stt(val, rowoff(val, m, lv) + r * laststride(val), best >= 0 ? value(best) : -INFINITY);
         }
     }
     return RAD_OK;
@@ -912,6 +920,77 @@ int ref_logit_rerank(const RadArgs* a, RadStream) {
                 std::memcpy(p, &oid, sizeof oid);
                 p[1] = ov;
             }
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ draft_select (MAINLOBE) */
+/* A draft round's candidates in one op: row_topk's top-R of the coarse plane `y`, each candidate
+ * rescored exactly against `head` as logit_rerank rescores it, written as (id, score) pairs with
+ * the best of the first G first (logit_rerank's order: score, then the lower id) and the other
+ * R - 1 after it in the coarse order. That first pair is what row_topk at G and logit_rerank put
+ * first, so row_topk_merge at R = 1 over the ranks' first pairs is the greedy draft.
+ *
+ * Operands as logit_rerank's, head second: x [M, n_embd], head, y [M, N] → pairs [M, R, 2]. A row
+ * with fewer than R columns pads with id -1 and -inf. */
+int ref_draft_select(const RadArgs* a, RadStream) {
+    if (!have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *w = &a->t[1], *y = &a->t[2], *pairs = &a->t[3];
+    const int64_t N    = p_int(a, "N", y->rank >= 2 ? y->shape[y->rank - 1] : 0);
+    const int64_t R    = p_int(a, "R", 1);
+    const int64_t G    = p_int(a, "G", 1);
+    const int64_t K    = p_int(a, "n_embd", 0);
+    const int64_t NV   = p_int(a, "n_vocab", 0);
+    const int64_t voff = p_int(a, "vocab_off", 0);
+    if (N <= 0 || R <= 0 || G <= 0 || G > R || K <= 0 || NV <= 0) return RAD_E_SHAPE;
+    /* Rows come from the operand; `M` is a band ceiling. */
+    const int64_t M = numel(y) / N;
+    if (M <= 0 || numel(x) < M * K) return RAD_E_SHAPE;
+    if (pairs->dtype != RAD_F32 || numel(pairs) < M * R * 2) return RAD_E_SHAPE;
+    ScaledRows sr;
+    const bool joined = is_joined(w);
+    if (joined) RAD_REF_TRY(scaled_rows(w, NV, K, &sr));
+    else if (numel(w) < NV * K) return RAD_E_SHAPE;
+    const int64_t ws = laststride(w);
+
+    REF_PAR_FOR(M * (N * R + R * K))
+    for (int64_t m = 0; m < M; ++m) {
+        /* The coarse top-R, as row_topk takes it. */
+        std::vector<int32_t> id((size_t)R, -1);
+        std::vector<float>   sc((size_t)R, -INFINITY);
+        int64_t n_c = 0;
+        {
+            const int64_t yb = rowoff(y, m, N), ys = laststride(y);
+            float pv = INFINITY;
+            int64_t pi = -1;
+            for (; n_c < R; ++n_c) {
+                if (!topk_next(y, yb, ys, N, &pv, &pi)) break;
+                const int64_t local = pi;
+                if (local >= NV) { id[(size_t)n_c] = -1; continue; }   /* not this rank's row */
+                double acc = 0.0;                   /* summed in double, in k order */
+                const int64_t wb = joined ? 0 : rowoff(w, local, K);
+                for (int64_t k = 0; k < K; ++k)
+                    acc += (double)ldt(x, rowoff(x, m, K) + k * laststride(x)) *
+                           (double)(joined ? sr.at(local, k) : ldt(w, wb + k * ws));
+                id[(size_t)n_c] = (int32_t)(local + voff);
+                sc[(size_t)n_c] = (float)acc;
+            }
+        }
+        /* The best of the first G, then the rest in coarse order. */
+        int64_t gc = -1;
+        for (int64_t c = 0; c < std::min(G, n_c); ++c) {
+            if (id[(size_t)c] < 0) continue;
+            if (gc < 0 || sc[(size_t)c] > sc[(size_t)gc] ||
+                (sc[(size_t)c] == sc[(size_t)gc] && id[(size_t)c] < id[(size_t)gc]))
+                gc = c;
+        }
+        float* const out = (float*)pairs->data + m * R * 2;
+        for (int64_t c = 0; c < R; ++c) {
+            const int64_t e = gc < 0 ? c : (c == gc ? 0 : (c < gc ? c + 1 : c));
+            const int32_t oid = c < n_c ? id[(size_t)c] : -1;
+            std::memcpy(out + e * 2, &oid, sizeof oid);
+            out[e * 2 + 1] = c < n_c ? sc[(size_t)c] : -INFINITY;
         }
     }
     return RAD_OK;

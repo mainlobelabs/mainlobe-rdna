@@ -566,6 +566,9 @@ std::vector<Case> build_cases() {
         add("row_topk",    { HI("M", 5), HI("N", 97), HI("R", 4), HI("vocab_off", 0),
                              HS("dtype", dt) });
         add("row_topk_merge", { HI("M", 5), HI("R", 4), HI("world_size", 2), HS("dtype", dt) });
+        /* MAINLOBE: the first pair of each rank's run of eight, the draft head's greedy merge. */
+        add("row_topk_merge", { HI("M", 5), HI("R", 1), HI("world_size", 2), HI("run", 8),
+                                HS("dtype", dt) });
         add("pair_argmax", { HI("M", 5), HI("n", 8), HS("dtype", dt) });
         /* "sorted", not "slot": libref refuses other spellings with RAD_E_UNSUPPORTED. */
         for (const char* order : { "token", "sorted" }) {
@@ -609,6 +612,16 @@ std::vector<Case> build_cases() {
                               HI("vocab_off", 0), HS("dtype", dt) });
     add("logit_rerank", { HI("M", 3), HI("R", 16), HI("n_vocab", 64), HI("n_embd", 128),
                           HI("vocab_off", 100), HS("dtype", "f32") });
+    /* MAINLOBE draft_select: the coarse plane's top-R rescored, a shard and a whole vocabulary, and
+     * a row narrower than R. */
+    for (const char* dt : { "f32", "bf16" })
+        add("draft_select", { HI("M", 5), HI("N", 300), HI("R", 16), HI("G", 8),
+                              HI("n_vocab", 300), HI("n_embd", 259), HI("vocab_off", 0),
+                              HS("dtype", dt) });
+    add("draft_select", { HI("M", 3), HI("N", 64), HI("R", 32), HI("G", 8), HI("n_vocab", 64),
+                          HI("n_embd", 128), HI("vocab_off", 100), HS("dtype", "f32") });
+    add("draft_select", { HI("M", 2), HI("N", 6), HI("R", 8), HI("G", 4), HI("n_vocab", 6),
+                          HI("n_embd", 64), HI("vocab_off", 0), HS("dtype", "f32") });
 
     /* Gated delta net. head_k = head_v = 32 and chunk 8 keep the states small enough to inspect
      * while running every loop the 128/128 shape does.
