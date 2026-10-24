@@ -1019,6 +1019,8 @@ static const RadParamSpec pRowTopkMerge[] = {
     { "R",          RAD_P_INT, RAD_REQUIRED },
     { "world_size", RAD_P_INT, RAD_REQUIRED },
     { "dtype",      RAD_P_STR, RAD_REQUIRED },
+    /* MAINLOBE: each rank's run is `run` pairs and the merge reads its first R. */
+    { "run",        RAD_P_INT, RAD_OPTIONAL },
 };
 static const RadParamSpec pLogitRerank[] = {
     { "M",         RAD_P_INT, RAD_REQUIRED },
@@ -1035,6 +1037,25 @@ static const RadOperandSpec oLogitRerank[] = {
     { "idx",    RAD_OPD_OUT,    0 },
     { "val",    RAD_OPD_OUT,    0 },
     { "pairs",  RAD_OPD_OUT,    1 },
+};
+/* MAINLOBE draft_select (r4d_rowtopk_bf16.hip): row_topk's top-R of the coarse plane `y` and
+ * logit_rerank's exact scores in one launch, the rank's greedy choice (the best of the first G) at
+ * the front of `pairs`. The head is operand 1, as in logit_rerank, so its layout hooks serve. */
+static const RadParamSpec pDraftSelect[] = {
+    { "M",         RAD_P_INT, RAD_REQUIRED },
+    { "N",         RAD_P_INT, RAD_REQUIRED },
+    { "R",         RAD_P_INT, RAD_REQUIRED },
+    { "G",         RAD_P_INT, RAD_REQUIRED },
+    { "n_vocab",   RAD_P_INT, RAD_REQUIRED },
+    { "n_embd",    RAD_P_INT, RAD_REQUIRED },
+    { "vocab_off", RAD_P_INT, RAD_OPTIONAL },
+    { "dtype",     RAD_P_STR, RAD_REQUIRED },
+};
+static const RadOperandSpec oDraftSelect[] = {
+    { "x",     RAD_OPD_IN,     0 },
+    { "head",  RAD_OPD_WEIGHT, 0 },
+    { "y",     RAD_OPD_IN,     0 },
+    { "pairs", RAD_OPD_OUT,    0 },
 };
 
 static const RadOperandSpec oRowTopkMerge[] = {
@@ -3124,7 +3145,15 @@ static const RadOpSchema kSchemas[] = {
            "descending (idx, val) form the single-rank top-R produces. `gathered` is "
            "[M, world_size * R, 2] pairs with rank r's at [r*R, (r+1)*R); id -1 is a pad and is "
            "dropped, and ties break on the LOWER id so the merged answer equals a top-R over the "
-           "unsharded plane."),
+           "unsharded plane. With `run` (MAINLOBE), rank r's run is [r*run, (r+1)*run) and only its "
+           "first R pairs are read, and the R outputs a row go at each output's own row pitch."),
+    SCHEMA("draft_select", pDraftSelect, oDraftSelect,
+           "a draft round's candidates in one op (MAINLOBE): the R largest columns of the coarse "
+           "plane `y` by row_topk's rule, each scored EXACTLY against `head` as logit_rerank scores "
+           "it, written as (int32 global id, f32 score) pairs. Pair 0 is the best of the first G "
+           "candidates by logit_rerank's order (score, then the LOWER id): what row_topk at G and "
+           "logit_rerank put first. The other R - 1 follow in the coarse order. `vocab_off` is this "
+           "rank's first column; a row with fewer than R columns pads with id -1 and -inf."),
     SCHEMA("logit_rerank", pLogitRerank, oLogitRerank,
            "R candidate ids a row rescored EXACTLY against the full-precision head and re-sorted "
            "on those values -- the second half of a coarse top-R. `idx_in` carries global ids as "
@@ -4293,6 +4322,12 @@ static const RadConstraint cLogitRerank[] = {
     C_GE("M", 1), C_GE("R", 1), C_LE("R", 32), C_GE("n_vocab", 1), C_GE("n_embd", 1),
     C_IN("dtype", "bf16"),
 };
+/* MAINLOBE draft_select: R <= 64 (draft_sample takes world_size * R <= 128 pairs), n_embd up to the
+ * LDS copy of the row's x, the coarse plane in whole 16-byte loads. G <= R is the shim's. */
+static const RadConstraint cDraftSelect[] = {
+    C_GE("M", 1), C_DIV("N", 8), C_GE("R", 1), C_LE("R", 64), C_GE("G", 1), C_GE("n_vocab", 1),
+    C_DIV("n_embd", 128), C_LE("n_embd", 8192), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cGemmNt[] = {
     C_LE("M", 16), C_DIV("K", 256), C_IN("dtype", "bf16"),
 };
@@ -4928,6 +4963,15 @@ static const RadConstraint cLogitsGemmFp8[] = { C_DIV("n_embd", 128), C_IN("dtyp
 
 /* No tunable axes. */
 #define NOTUNE nullptr, 0, nullptr
+
+/* MAINLOBE: `sel` 1 finds a row's top-k threshold first (r4d_sample_stages_f32.hip,
+ * topk_fast_kernel): two reads of the row instead of the radix select's four or five, for rows with
+ * 2 <= k <= 256. Every byte written is the radix select's, so no value changes the result. */
+static const int64_t kSampleTopkSel[] = { 0, 1 };
+static const RadTunable tSampleTopk[] = {
+  { "sel", kSampleTopkSel, NELEM(kSampleTopkSel), 0,
+    "1 = threshold-first selection (two reads of the row); 0 = the radix select" },
+};
 
 /* The prefetch's workgroups. It runs beside a collective or a latency-bound kernel and should fill
  * that window's memory bandwidth without taking the compute units the other lane needs. */
@@ -5684,7 +5728,7 @@ static const RadKernelInfo kKernels[] = {
   "it -- then one sort of the survivors. Exact and deterministic, without sorting the vocabulary",
   "f32 logits, i32 candidate ids, f32 candidate LOGITS (not probabilities)",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cSampleVoc), NOTUNE,
+  ROW(cSampleVoc), ROW(tSampleTopk), nullptr,
   nullptr, nullptr, r4d_rad_sample_topk, nullptr, nullptr, nullptr,
   r4d_shape_sample_topk },
 
@@ -7438,12 +7482,37 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
 { "rowtopk_merge", "row_topk_merge", "select",
   "the global top-R of world_size all-gathered per-rank candidate sets",
   "any M, R <= 32; `gathered` is [M, world_size * R, 2] f32 pairs, an int32 id in the first slot; "
-  "one wave a row, one launch, no scratch",
+  "one wave a row, one launch, no scratch. With `run`, the first R of each rank's run, the outputs "
+  "at their own row pitch",
   "f32 pairs in, f32 values + i32 ids out, ties to the lower id",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cRowTopKMerge), NOTUNE,
   nullptr, nullptr, r4d_rad_rowtopk_merge, nullptr, nullptr, nullptr,
   r4d_shape_row_topk_merge },
+
+/* MAINLOBE: a draft round's row_topk and logit_rerank in one launch (RADIANCE_DRAFT_SELECT). Two
+ * rows for logit_rerank's two heads, with its layout hooks; no opd_shape, for its reason. */
+{ "draft_select", "draft_select", "select",
+  "a draft round's candidates: the coarse plane's top-R scored exactly, the greedy choice first",
+  "any M, N a multiple of 8, R <= 64, G <= R, n_embd <= 8192, the E4M3 lm_head plane "
+  "logits_gemm_fp8 stores; one 1024-thread block a row, one launch, no scratch",
+  "bf16 x and coarse plane, f32 (int32 id bits, f32 score) pairs out, ties to the lower id",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDraftSelect), NOTUNE,
+  nullptr, nullptr, r4d_rad_draft_select, nullptr,
+  r4d_rad_layout_fp8_logits, r4d_rad_relayout_fp8_logits,
+  nullptr, r4d_rad_unrelayout_fp8_logits },
+
+{ "draft_select_i8", "draft_select", "select",
+  "draft_select over an INT8 head: the candidates scored against logits_gemm_i8's rows",
+  "draft_select's: any M, N a multiple of 8, R <= 64, G <= R, n_embd <= 8192, the i8 lm_head plane "
+  "logits_gemm_i8 stores",
+  "bf16 x and coarse plane, f32 (int32 id bits, f32 score) pairs out, ties to the lower id",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDraftSelect), NOTUNE,
+  nullptr, nullptr, r4d_rad_draft_select_i8, nullptr,
+  r4d_rad_layout_i8_logits, r4d_rad_relayout_i8_logits,
+  nullptr, r4d_rad_unrelayout_i8_logits },
 
 /* ------------------------------------------------- quantisation, norms and the fusions ------ */
 

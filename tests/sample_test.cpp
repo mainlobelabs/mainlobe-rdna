@@ -1697,6 +1697,67 @@ TEST(a_greedy_row_keeps_its_argmax_beside_a_sampled_row) {
 /* top_k = 0 means the whole candidate width, not no candidates. The candidate planes are
  * transient, so a step that skipped top-k would hand the pick whatever they last held. Two steps
  * with different winners: each must sample from its own logits. */
+/* MAINLOBE RADIANCE_VERIFY_FAST (read at declare, mainlobe/DRAFT.md): run() issues no sample_temp
+ * on a step whose rows are all at temperature 0 or 1, the rows the kernel leaves alone, and issues
+ * it as soon as a row is scaled. The tokens are the chain's without the switch, step for step, over
+ * greedy, temperature-1, scaled and temperature-last rows. */
+TEST(verify_fast_skips_only_a_temperature_launch_that_changes_nothing) {
+    const int64_t V = 16;
+    auto first_temp = [](const Program& p) -> const OpInfo* {
+        for (const OpInfo& o : p.ops) if (o.op == "sample_temp") return &o;
+        return nullptr;
+    };
+    const char* old = std::getenv("RADIANCE_VERIFY_FAST");
+    const std::string keep = old ? old : "";
+    unsetenv("RADIANCE_VERIFY_FAST");
+    HostChain plain(V, 3, 0, nullptr, 8);
+    setenv("RADIANCE_VERIFY_FAST", "1", 1);
+    HostChain fast(V, 3, 0, nullptr, 8);
+    if (old) setenv("RADIANCE_VERIFY_FAST", keep.c_str(), 1);
+    else     unsetenv("RADIANCE_VERIFY_FAST");
+    NEED_CHAIN(plain)
+    NEED_CHAIN(fast)
+    REQUIRE(first_temp(fast.prog) != nullptr);
+
+    /* Steps of three rows: (temperatures, temp_last), the first two with nothing to scale. */
+    struct Row { float temp; bool late; };
+    const std::vector<std::vector<Row>> steps = {
+        { { 1.0f, false }, { 1.0f, false }, { 0.0f, false } },
+        { { 1.0f, false }, { 0.0f, false }, { 1.0f, true } },
+        { { 1.0f, false }, { 0.7f, false }, { 0.0f, false } },
+        { { 1.3f, true },  { 1.0f, false }, { 1.0f, false } },
+    };
+    uint64_t id = 500;
+    for (size_t k = 0; k < steps.size(); ++k) {
+        std::vector<Request> rp, rf;
+        for (const Row& r : steps[k]) {
+            SamplingParams sp;
+            sp.temp = r.temp;
+            sp.top_k = 6;
+            sp.top_p = 0.9f;
+            sp.temp_last = r.late;
+            sp.seed = 0x5eed0000ull + id;
+            rp.push_back(make_req(id, { 1, 2 }, sp));
+            rf.push_back(make_req(id, { 1, 2 }, sp));
+            ++id;
+        }
+        std::vector<float> lg((size_t)(3 * V));
+        for (size_t i = 0; i < lg.size(); ++i)
+            lg[i] = (float)((i * 37 + k * 11) % 23) * 0.25f - 2.0f;
+        std::vector<int32_t> tp, tf;
+        CHECK_OK(plain.step({ &rp[0], &rp[1], &rp[2] }, lg, &tp));
+        CHECK_OK(fast.step({ &rf[0], &rf[1], &rf[2] }, lg, &tf));
+        CHECK(tp == tf);
+        /* Issued once a step scales a row (step 2 on), never before. */
+        CHECK_EQ(first_temp(fast.prog)->issued, k >= 2);
+        CHECK(first_temp(plain.prog)->issued);
+        for (int j = 0; j < 3; ++j) {
+            plain.s.end_request(rp[(size_t)j].id);
+            fast.s.end_request(rf[(size_t)j].id);
+        }
+    }
+}
+
 TEST(a_top_k_of_zero_samples_this_steps_candidates) {
     HostChain ch(4, 1, 0);
     NEED_CHAIN(ch)

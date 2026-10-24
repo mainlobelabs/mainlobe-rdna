@@ -134,6 +134,8 @@ inline T atomicAdd(T* p, T v) { const T o = *p; *p = o + v; return o; }
 template <class T>
 inline T atomicMin(T* p, T v) { const T o = *p; if (v < o) *p = v; return o; }
 template <class T>
+inline T atomicOr(T* p, T v) { const T o = *p; *p = o | v; return o; }
+template <class T>
 inline T atomicMax(T* p, T v) { const T o = *p; if (v > o) *p = v; return o; }
 template <class T>
 inline T atomicCAS(T* p, T expect, T v) { const T o = *p; if (o == expect) *p = v; return o; }

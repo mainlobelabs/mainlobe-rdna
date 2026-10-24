@@ -531,7 +531,7 @@ static const RadParamSpec pRowTopk[] = { P_INT("M"), P_INT("N"), P_INT("R"), P_I
 static const RadOperandSpec oRowTopk[] = { OPD("x"), OUT("idx"), OUT("val"), OUT_O("pairs") };
 
 static const RadParamSpec pRowTopkMerge[] = { P_INT("M"), P_INT("R"), P_INT("world_size"),
-                                              P_STR("dtype") };
+                                              P_STR("dtype"), P_INTO("run") };
 static const RadOperandSpec oRowTopkMerge[] = { OPD("gathered"), OUT("idx"), OUT("val") };
 static const RadParamSpec pPairArgmax[] = { P_INT("M"), P_INT("n"), P_STR("dtype") };
 static const RadOperandSpec oPairArgmax[] = { OPD("pairs"), OUT("idx"), OUT_O("val") };
@@ -540,6 +540,12 @@ static const RadParamSpec pLogitRerank[] = { P_INT("M"), P_INT("R"), P_INT("n_vo
                                             P_INT("n_embd"), P_INTO("vocab_off"), P_STR("dtype") };
 static const RadOperandSpec oLogitRerank[] = { OPD("x"), WGT("head"), OPD("idx_in"),
                                               OUT("idx"), OUT("val"), OUT_O("pairs") };
+/* MAINLOBE draft_select: logit_rerank's operands with the coarse plane in place of its candidate
+ * ids, the head second as there. Must match libr4d's schema. */
+static const RadParamSpec pDraftSelect[] = { P_INT("M"), P_INT("N"), P_INT("R"), P_INT("G"),
+                                            P_INT("n_vocab"), P_INT("n_embd"), P_INTO("vocab_off"),
+                                            P_STR("dtype") };
+static const RadOperandSpec oDraftSelect[] = { OPD("x"), WGT("head"), OPD("y"), OUT("pairs") };
 
 /* ---- gated delta net ----------------------------------------------------------------------
  *
@@ -1414,13 +1420,22 @@ static const RadOpSchema kSchemas[] = {
   "The R largest of world_size all-gathered per-rank candidate sets, in the same descending "
   "(idx, val) form the single-rank top-R produces. `gathered` is [M, world_size * R, 2] pairs, "
   "rank r's at [r*R, (r+1)*R); id -1 is a pad and is dropped. Ties break on the LOWER id, which is "
-  "what makes the merged answer agree with a top-R over the unsharded plane." },
+  "what makes the merged answer agree with a top-R over the unsharded plane. With `run` "
+  "(MAINLOBE), rank r's run is [r*run, (r+1)*run) and only its first R pairs are read, and the R "
+  "outputs a row go at each output's own row pitch." },
 { "pair_argmax", ARR(pPairArgmax), ARR(oPairArgmax),
   "idx[m] = the id of the largest value among pairs[m, 0..n), each pair an int32 id in the first "
   "f32 slot and its value in the second (row_topk's `pairs`, all-gathered): ties to the lower "
   "id, a negative id skipped, -1 and -inf where nothing is valid. row_topk_merge at R = 1, "
   "written one element a row at the output's own pitch." },
 
+{ "draft_select", ARR(pDraftSelect), ARR(oDraftSelect),
+  "A draft round's candidates in one op (MAINLOBE): the R largest columns of the coarse plane `y` "
+  "by row_topk's rule, each scored EXACTLY against `head` as logit_rerank scores it, written as "
+  "(int32 global id, f32 score) pairs. Pair 0 is the best of the first G candidates by "
+  "logit_rerank's order (score, then the LOWER id): what row_topk at G and logit_rerank put first. "
+  "The other R - 1 follow in the coarse order. `vocab_off` is this rank's first column; a row with "
+  "fewer than R columns pads with id -1 and -inf." },
 { "logit_rerank", ARR(pLogitRerank), ARR(oLogitRerank),
   "Rescore R candidate ids a row EXACTLY against the full-precision head and re-sort on those "
   "values: the second half of a coarse top-R. `idx_in` carries GLOBAL ids as row_topk reports "
@@ -2195,6 +2210,11 @@ ROWL("ref_logit_rerank", "logit_rerank", "moe",
      "R candidates a row rescored exactly against the full-precision head",
      DT_FLOAT ", or a head of E4M3 / int8 codes with a scale plane, joined",
      ref_check_dtypes, ref_logit_rerank, ref::ref_layout_head),
+/* MAINLOBE: row_topk and logit_rerank for a draft round, the greedy choice first. */
+ROWL("ref_draft_select", "draft_select", "moe",
+     "a draft round's coarse top-R rescored exactly against the head, the greedy choice first",
+     DT_FLOAT ", or a head of E4M3 / int8 codes with a scale plane, joined",
+     ref_check_dtypes, ref_draft_select, ref::ref_layout_head),
 
 SIMPLE("ref_gdn_conv_prep", "gdn_conv_prep", "gdn",
        "gdn prefill preamble: conv, split, l2 norm, gate cumsum, beta", DT_FLOAT,

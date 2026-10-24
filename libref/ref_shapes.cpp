@@ -1829,12 +1829,14 @@ int ref_row_topk_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
 int ref_row_topk_merge_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), R = gi(p, n_p, "R", 0);
     const int64_t W = gi(p, n_p, "world_size", 1);
-    if (M <= 0 || R <= 0 || W <= 0) return RAD_E_UNSUPPORTED;
+    /* MAINLOBE `run`: each rank's run is `run` pairs, of which the merge reads R. */
+    const int64_t run = gi(p, n_p, "run", 0);
+    if (M <= 0 || R <= 0 || W <= 0 || (run > 0 && run < R)) return RAD_E_UNSUPPORTED;
     Opd o;
     /* A fillable packed pair plane (unlike sample_merge_topk's): as f32 normals the value lanes are
      * proper floats, and the id lanes are float bit patterns read as int32, negative ones dropped as
      * pads and positive ones legal ids that are only compared and copied. No ties occur. */
-    o.t((uint32_t)RAD_F32, { M, W * R, 2 });         /* gathered */
+    o.t((uint32_t)RAD_F32, { M, W * (run > 0 ? run : R), 2 });   /* gathered */
     o.t((uint32_t)RAD_I32, { M, R });                /* idx */
     o.t((uint32_t)RAD_F32, { M, R });                /* val */
     return o.finish("row_topk_merge", operand, out);
@@ -1880,6 +1882,24 @@ int ref_logit_rerank_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* 
     /* f32 [M, R, 2], as row_topk's. */
     o.t((uint32_t)RAD_F32, { M, R, 2 });             /* pairs  */
     return o.finish("logit_rerank", operand, out);
+}
+
+/* MAINLOBE draft_select: logit_rerank's head, described in f32 for its reason, and the coarse plane
+ * in the activation dtype. Distinct columns make distinct ids, as there. */
+int ref_draft_select_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0);
+    const int64_t R  = gi(p, n_p, "R", 0), G = gi(p, n_p, "G", 0);
+    const int64_t nv = gi(p, n_p, "n_vocab", 0), ne = gi(p, n_p, "n_embd", 0);
+    const int64_t vo = gi(p, n_p, "vocab_off", 0);
+    if (M <= 0 || N <= 0 || R <= 0 || G <= 0 || G > R || nv <= 0 || ne <= 0 || vo < 0)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, ne });                               /* x      */
+    o.t((uint32_t)RAD_F32, { nv, ne });              /* head   */
+    o.t(D, { M, N });                                /* y      */
+    o.t((uint32_t)RAD_F32, { M, R, 2 });             /* pairs  */
+    return o.finish("draft_select", operand, out);
 }
 /* ================================================================== the fp8 fusions
  *

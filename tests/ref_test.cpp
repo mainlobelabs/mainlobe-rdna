@@ -955,8 +955,9 @@ TEST(op_vocabulary) {
         "sample_penalties", "sample_dry", "sample_temp", "sample_topk", "sample_topp",
         "sample_minp", "sample_typical", "sample_xtc", "sample_mask", "sample_pick",
         "sample_argmax", "sample_merge_topk", "sample_logprobs",
-        /* MAINLOBE sampled drafts (ref_spec.cpp). */
-        "draft_sample", "sample_pick_spec",
+        /* MAINLOBE sampled drafts (ref_spec.cpp), and a draft round's candidates in one op
+         * (ref_moe.cpp, draft_select). */
+        "draft_sample", "sample_pick_spec", "draft_select",
         /* The image generator's (arch/qwenimage21): a DiT's modulation and gates, the per-lane
          * sampler state, the VAE's convolutions and shortcuts, attention over a cached prefix. */
         "ln_mod", "gate_add", "timestep_embed", "gather_rows2", "lane_gather", "lane_store",
@@ -8079,6 +8080,8 @@ std::vector<Geo> geometries() {
         G("pair_argmax", "M", 3, a.i("M", R).i("n", 4).s("dtype", "f32")),
         G("logit_rerank", "M", 3, a.i("M", R).i("R", 4).i("n_vocab", 20).i("n_embd", 8)
                                   .s("dtype", "f32")),
+        G("draft_select", "M", 3, a.i("M", R).i("N", 20).i("R", 4).i("G", 2).i("n_vocab", 20)
+                                  .i("n_embd", 8).s("dtype", "f32")),
         G("gdn_conv_prep", "M", 6, a.i("M", R).i("head_k", 8).i("head_v", 8).i("chunk", 4)
                                    .i("conv_width", 4).i("n_head_k", 1).i("n_head_v", 2)
                                    .i("n_seq", 2)),

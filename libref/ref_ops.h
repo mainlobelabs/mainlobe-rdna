@@ -259,6 +259,7 @@ int ref_row_topk           (const RadArgs*, RadStream);
 int ref_row_topk_merge     (const RadArgs*, RadStream);
 int ref_pair_argmax        (const RadArgs*, RadStream);
 int ref_logit_rerank       (const RadArgs*, RadStream);
+int ref_draft_select       (const RadArgs*, RadStream);   /* MAINLOBE */
 
 /* ---- gated delta net */
 int ref_gdn_conv_prep      (const RadArgs*, RadStream);
@@ -491,6 +492,7 @@ REF_SHAPE_FN(ref_row_topk);
 REF_SHAPE_FN(ref_row_topk_merge);
 REF_SHAPE_FN(ref_pair_argmax);
 REF_SHAPE_FN(ref_logit_rerank);
+REF_SHAPE_FN(ref_draft_select);
 
 REF_SHAPE_FN(ref_gdn_conv_prep);
 REF_SHAPE_FN(ref_gdn_conv_update);

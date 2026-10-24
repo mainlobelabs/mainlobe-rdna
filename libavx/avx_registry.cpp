@@ -428,7 +428,7 @@ static const RadParamSpec pRowTopk[]   = { P_INT("M"), P_INT("N"), P_INT("R"), P
 static const RadOperandSpec oRowTopk[] = { OPD("x"), OUT("idx"), OUT("val"), OUT_O("pairs") };
 
 static const RadParamSpec pRowTopkMerge[]   = { P_INT("M"), P_INT("R"), P_INT("world_size"),
-                                                P_STR("dtype") };
+                                                P_STR("dtype"), P_INTO("run") };
 static const RadOperandSpec oRowTopkMerge[] = { OPD("gathered"), OUT("idx"), OUT("val") };
 static const RadParamSpec pPairArgmax[]     = { P_INT("M"), P_INT("n"), P_STR("dtype") };
 static const RadOperandSpec oPairArgmax[]   = { OPD("pairs"), OUT("idx"), OUT_O("val") };
@@ -441,6 +441,11 @@ static const RadParamSpec pLogitRerank[] = { P_INT("M"), P_INT("R"), P_INT("n_vo
                                              P_STR("dtype") };
 static const RadOperandSpec oLogitRerank[] = { OPD("x"), WGT("head"), OPD("idx_in"),
                                                OUT("idx"), OUT("val"), OUT_O("pairs") };
+/* MAINLOBE draft_select, as libref's. */
+static const RadParamSpec pDraftSelect[] = { P_INT("M"), P_INT("N"), P_INT("R"), P_INT("G"),
+                                             P_INT("n_vocab"), P_INT("n_embd"), P_INTO("vocab_off"),
+                                             P_STR("dtype") };
+static const RadOperandSpec oDraftSelect[] = { OPD("x"), WGT("head"), OPD("y"), OUT("pairs") };
 
 /* ---- gated delta net ---------------------------------------------------------------------- */
 static const RadParamSpec pConvPrep[] = { P_INT("M"), P_INT("head_k"), P_INT("head_v"),
@@ -1017,6 +1022,8 @@ static const RadOpSchema kSchemas[] = {
   "the global top-1 of a row of gathered (id, value) pairs, one id a row." },
 { "logit_rerank", ARR(pLogitRerank), ARR(oLogitRerank),
   "R candidates a row rescored exactly against the full-precision head." },
+{ "draft_select", ARR(pDraftSelect), ARR(oDraftSelect),
+  "a draft round's coarse top-R rescored exactly against the head, the greedy choice first." },
 { "gdn_conv_prep", ARR(pConvPrep), ARR(oConvPrep),
   "gdn prefill preamble: conv, split, l2 norm, gate cumsum, beta." },
 { "gdn_conv_update", ARR(pConvUpdate), ARR(oConvUpdate),
@@ -1578,6 +1585,10 @@ SIMPLE("avx_pair_argmax", "pair_argmax", "moe",
 ROWL("avx_logit_rerank", "logit_rerank", "moe",
      "R candidates a row rescored exactly against the full-precision head",
      DT_FLOAT ", or a head of E4M3 / int8 codes with a scale plane, joined", L(logit_rerank),
+     avx_layout_head),
+ROWL("avx_draft_select", "draft_select", "moe",
+     "a draft round's coarse top-R rescored exactly against the head, the greedy choice first",
+     DT_FLOAT ", or a head of E4M3 / int8 codes with a scale plane, joined", L(draft_select),
      avx_layout_head),
 
 SIMPLE("avx_gdn_conv_prep", "gdn_conv_prep", "gdn",
