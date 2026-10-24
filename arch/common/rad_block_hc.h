@@ -376,7 +376,8 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
 inline int HyperConn::declare_proj(RadBuilder* b, const LinearFP8& lin, const ActFP8& a,
                                    int64_t rows, const char* sum) {
     if (!op_ar_write || g.world != 2 || rows < 1) return RAD_OK;
-    if (!lin.i8 || !lin.w || !lin.ws || !a.q8 || !a.s8) return RAD_OK;
+    /* The fused tile is the int8 one; a 6-bit weight (i6a8) keeps the pair. */
+    if (!lin.i8 || lin.i6 || !lin.w || !lin.ws || !a.q8 || !a.s8) return RAD_OK;
     /* The kernel's tile: N in 256s, K in 256-byte steps, never split; N is the stream width. */
     if (lin.N != g.n_embd || lin.N % 256 || lin.K % 256) return RAD_OK;
     if (rows > 64) rows = 64;

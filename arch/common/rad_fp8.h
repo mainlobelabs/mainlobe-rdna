@@ -694,6 +694,11 @@ struct LinearFP8 {
     bool       i8 = false;
     /* The int8 weight is the Hadamard-rotated form (gemm_nt_q dtype i8a8h). */
     bool       i8h = false;
+    /* MAINLOBE W6A8: the weight is 6-bit, i6 codes with a bf16 scale per row per 128 of K
+     * (libquant `codes=i6 group=128 scale=bf16`), read by `gemm_nt_q` at dtype i6a8 against the
+     * same int8 activation pair, so `i8` is set too and everything about the input is the int8
+     * weight's. A quarter fewer weight bytes than i8; libr4d unpacks to int8 in registers. */
+    bool       i6 = false;
     rad_op     op_q = 0;
     /* OCP-MXFP4 weight read by `gemm_nt_q` at dtype mxfp4a8 against the usual E4M3 activation pair:
      * e2m1 codes with one E8M0 exponent per 32 of K (libquant `codes=fp4_e2m1 group=32
@@ -731,8 +736,9 @@ struct LinearFP8 {
     rad_buf    rot_q = 0, rot_s = 0;
     rad_op     op_rot = 0;
     int64_t    rot_parts = 1, rot_stages = 0;
-    /* probe() found an int8 weight; lets a model learn its trunk's format from one linear before
-     * declaring activation buffers (ActFP8::declare_qs's `i8`). */
+    /* probe() found a weight read against the int8 activation pair (i8, i8h or i6); lets a model
+     * learn its trunk's format from one linear before declaring activation buffers
+     * (ActFP8::declare_qs's `i8`). */
     bool       probed_i8 = false;
     /* Whether this linear reads the input's bf16 plane, known from probe() before the producer is
      * declared. A producer writes the bf16 plane only when asked, so the block must ask for it when
@@ -861,6 +867,16 @@ inline bool linear_is_w8h(const RadEncoding& e) {
            sc->block[0] == 1 && sc->block[1] == RAD_FP8_BLOCK;
 }
 
+/* MAINLOBE: the 6-bit weight LinearFP8 serves at i6a8 (W6A8): i6 codes with a bf16 scale per
+ * [1 x 128], no transform or other plane (libr4d's i6 block layout hook, r4d_i6_frag.h). The
+ * activation is the int8 weight's. */
+inline bool linear_is_w6(const RadEncoding& e) {
+    if (!rad_enc_is(&e, "affine") || e.n_planes != 2 || e.transform[0]) return false;
+    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
+    return e.plane[0].dtype == RAD_I6 && e.plane[0].block[1] == 1 && sc && sc->dtype == RAD_BF16 &&
+           sc->block[0] == 1 && sc->block[1] == RAD_FP8_BLOCK;
+}
+
 /* The OCP-MXFP4 weight LinearFP8 serves at mxfp4a8: e2m1 codes and an E8M0 exponent per [1 x 32],
  * no transform (libr4d's MXFP4 layout hook). */
 enum { RAD_MX_GROUP = 32 };
@@ -922,7 +938,7 @@ inline int LinearFP8::probe(RadBuilder* b, Names& nm, const Geom& g, const char*
     const bool known = weight_enc(b, wn, &enc);
     const bool plain = known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
                        enc.plane[0].dtype == RAD_BF16;
-    probed_i8 = known && (linear_is_w8(enc) || linear_is_w8h(enc));
+    probed_i8 = known && (linear_is_w8(enc) || linear_is_w8h(enc) || linear_is_w6(enc));
     /* A rotated weight rotates and quantises the bf16 plane itself; a 4-bit one casts or
      * quantises it. */
     const bool rotated = known && (linear_is_paro_mxfp4(enc) || linear_is_paro_w5(enc));
@@ -1083,33 +1099,38 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
      * set reads_x). The model must have declared the pair (ActFP8::declare_qs's `i8`).
      *
      * A rotated weight (i8a8h) takes had_quant_act_i8g instead, so it always quantises its own
-     * input: a producer's codes are unrotated. */
+     * input: a producer's codes are unrotated.
+     *
+     * MAINLOBE: a 6-bit weight (i6, W6A8) takes this branch whole -- the same activation pair, op_q
+     * and scale plane -- with i6 codes and gemm_nt_q at dtype i6a8. */
     const bool rot8 = known && linear_is_w8h(enc);
-    i8 = known && (linear_is_w8(enc) || rot8);
+    i6 = known && linear_is_w6(enc);
+    i8 = known && (linear_is_w8(enc) || rot8 || i6);
     i8h = i8 && rot8;
     if (i8) {
+        const char* what = i6 ? "a 6-bit" : "an int8";
         if (rot8 && a.q8_fed) {
             fprintf(stderr, "radiance: '%s' is a rotated int8 weight and its input is fed codes "
                             "its producer wrote unrotated\n", wn);
             return RAD_E_DTYPE;
         }
         if (!a.x || !a.q8 || !a.s8) {
-            fprintf(stderr, "radiance: '%s' is an int8 weight and its input lacks the bf16 plane "
+            fprintf(stderr, "radiance: '%s' is %s weight and its input lacks the bf16 plane "
                             "or the int8 code pair (the model declared its input before learning "
-                            "the trunk is int8)\n", wn);
+                            "the trunk is int8)\n", wn, what);
             return RAD_E_DTYPE;
         }
         if (N % 16 || K % RAD_FP8_BLOCK) {
-            fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; an int8 weight takes rows in "
+            fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; %s weight takes rows in "
                             "16s and K in whole %d-column scale groups\n",
-                    base, (long long)N, (long long)K, RAD_FP8_BLOCK);
+                    base, (long long)N, (long long)K, what, RAD_FP8_BLOCK);
             return RAD_E_INVAL;
         }
         RowParts rp;
         RAD_ARCH_TRY(rp.set(row_parts, 1, 1, base, "rows"));
         const char* sn = nm.f("%s.scale", base);
-        w  = decl_view(b, wn, nullptr, "codes", RAD_I8, { N, K }, access, shard, grp,
-                       rp.w, rp.n);
+        w  = decl_view(b, wn, nullptr, "codes", i6 ? RAD_I6 : RAD_I8, { N, K }, access, shard,
+                       grp, rp.w, rp.n);
         ws = decl_view(b, sn, wn, "scale", RAD_BF16, { N, K / RAD_FP8_BLOCK }, access,
                        shard, grp, rp.w, rp.n);
         if (!w || !ws) return RAD_E_INVAL;
@@ -1135,7 +1156,7 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
         op = rw(b, RAD_OP(b, "gemm_nt_q",
                    RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
                               RAD_INT("group", RAD_FP8_BLOCK),
-                              RAD_STR("dtype", rot8 ? "i8a8h" : "i8a8")),
+                              RAD_STR("dtype", i6 ? "i6a8" : rot8 ? "i8a8h" : "i8a8")),
                    RAD_WEIGHTS(w, ws)),
                { a.q8, a.s8 }, { y });
         return (op_q || a.q8_fed) && op ? RAD_OK : RAD_E_INVAL;
@@ -1364,9 +1385,10 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
             rad_enc_format(&enc, en, sizeof en);
             fprintf(stderr, "radiance: '%s' is %s, which this model's linears do not read; they "
                             "read bf16, fp8_e4m3*bf16[128x128] or *f32[128x128], i8*bf16[1x128], "
-                            "fp4_e2m1*e8m0[1x32], u4*f16[1x128]-u4[1x128] (or a u8 zero) and the "
-                            "ParoQuant forms. A recipe rule stores the weight in one of them "
-                            "(docs/TOOLS.md, the import rule for a shipped int4 grid)\n", wn, en);
+                            "i6*bf16[1x128], fp4_e2m1*e8m0[1x32], u4*f16[1x128]-u4[1x128] (or a u8 "
+                            "zero) and the ParoQuant forms. A recipe rule stores the weight in one "
+                            "of them (docs/TOOLS.md, the import rule for a shipped int4 grid)\n",
+                    wn, en);
             return RAD_E_DTYPE;
         }
     }

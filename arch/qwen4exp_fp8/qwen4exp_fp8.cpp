@@ -1202,8 +1202,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "steps of up to %lld rows%s\n",
                 ctx->fused_hc_ar == 2 ? "f32" : "bf16", n_fused, (long long)g.n_layer,
                 (long long)fuse_rows,
-                n_fused ? "" : " (none: two ranks, an int8 trunk and a library serving "
-                               "ar_gemm_hc_write are needed)");
+                n_fused ? "" : " (none: two ranks, int8 out projections -- not six-bit -- and a "
+                               "library serving ar_gemm_hc_write are needed)");
 
     /* Each routed layer predicts the next one's experts at its router input (MoeFP8::xp_next). */
     for (size_t l = 0; l + 1 < m.layers.size(); ++l) m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;

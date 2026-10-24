@@ -8097,6 +8097,73 @@ TEST(flashnext_fused_hc_ar_takes_the_out_projection_on_exact_wire_steps) {
     CHECK_EQ(issues_of(b, *v[0], "ar_hc_write").size(), (size_t)meta.n_layers);
 }
 
+/* MAINLOBE W6A8 (mainlobe/INT6.md): a container whose delta-net input and output projections and
+ * QSA q|gate and output projections are i6 (`i6*bf16[1x128]`) serves each at gemm_nt_q dtype
+ * i6a8 over a codes view of dtype i6 and the same int8 activation pair as the int8 trunk, keeps
+ * the QSA k/v projections and the shared expert at i8a8, and leaves the MTP layer's attention
+ * int8 where the recipe names it so. An i6 out projection never takes the fused all-reduce (its
+ * tile is int8-only), and every step lints clean at one and two ranks. */
+TEST(flashnext_int6_trunk_reads_its_six_bit_projections_at_i6a8) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    const RadEncoding i6 = rad_enc_affine(RAD_I6, RAD_BF16, 1, 128);
+    const std::string mtp = "blk." + std::to_string(meta.n_layers) + ".";
+    const char* six[] = { "attn_qg.weight", "attn_output.weight", "ssm_inz.weight", "ssm_out.weight" };
+    auto encs = [&](RadBuilder& b) {
+        b.encs = { { "draft_head", u2_head() } };
+        /* The first entry a name contains decides, as a recipe's first matching rule does. */
+        for (const char* t : six) b.encs.push_back({ mtp + t, i8 });
+        for (const char* t : six) b.encs.push_back({ t, i6 });
+        for (const char* t : { "attn_k.weight", "attn_v.weight", "ffn_gate_up_shexp.weight",
+                               "ffn_down_shexp.weight" })
+            b.encs.push_back({ t, i8 });
+    };
+    for (int fused : { 0, 1 })
+        for (int world : { 1, 2 })
+            for (int rank = 0; rank < world; ++rank) {
+                RadBuilder b;
+                encs(b);
+                RadBuildCtx ctx = q4_ctx(rank, world);
+                ctx.fused_hc_ar = fused;
+                REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+                REQUIRE(qwen4exp_fp8::g_model[rank].trunk_i8);
+                int at6 = 0, at8 = 0, wrong = 0, mtp8 = 0;
+                for (const RecOp& o : b.ops) {
+                    if (o.op != "gemm_nt_q" || o.w.empty() || !o.w[0]) continue;
+                    const RecWeight& w = b.weights[o.w[0] - 1];
+                    const std::string dt = pstr(&o, "dtype");
+                    bool is6 = false;
+                    for (const char* t : six) is6 = is6 || w.name.find(t) != std::string::npos;
+                    const bool in_mtp = w.name.rfind(mtp, 0) == 0;
+                    if (is6 && !in_mtp) {
+                        ++at6;
+                        wrong += dt != "i6a8" || w.d.dtype != (uint32_t)RAD_I6;
+                    } else if (dt == "i8a8") {
+                        ++at8;
+                        mtp8 += in_mtp && is6;
+                        wrong += w.d.dtype != (uint32_t)RAD_I8;
+                    } else if (dt == "i6a8") {
+                        ++wrong;
+                    }
+                }
+                CHECK_EQ(wrong, 0);
+                /* Two full-attention layers of two and six delta-net layers of two. */
+                CHECK_EQ(at6, 2 * 2 + 6 * 2);
+                /* k and v in the two QSA layers and the MTP layer, the shared expert's two in every
+                 * layer and the MTP's, and the MTP layer's own q|gate and output. */
+                CHECK_EQ(at8, 3 * 2 + 9 * 2 + 2);
+                CHECK_EQ(mtp8, 2);
+                CHECK_EQ(count_op(b, "ar_gemm_hc_write"), 0);
+                /* A decode step, and a verify of four sequences with the head's passes. */
+                for (int seqs : { 1, 4 }) {
+                    const auto k = kit(b, std::vector<int>((size_t)seqs, seqs == 1 ? 1 : 4), {});
+                    const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, rank, world);
+                    CHECK_PASSES(b, v);
+                }
+            }
+}
+
 /* Sparse attention issues one row per query, chunked by the split-KV scratch it declared, never
  * by `max_seqs`: with four sequences allowed, a 1024-token chunk after a long history is one
  * launch of the gated form, or four of 256 rows where only the plain form resolves. Rows of four
