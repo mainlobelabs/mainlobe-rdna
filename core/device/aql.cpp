@@ -2710,7 +2710,8 @@ int a_tl_open(int ord, int64_t cap) {
     }
     for (int64_t i = 0; i < cap; ++i) {
         hsa_signal_t h{};
-        if (hsa_amd_signal_create(1, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, &h) != HSA_STATUS_SUCCESS) {
+        if (hsa_amd_signal_create(1, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, &h) !=
+            HSA_STATUS_SUCCESS) {
             for (int64_t j = 0; j < i; ++j) {
                 hsa_signal_destroy(hsa_signal_t{c->sig[j]});
                 c->sig[j] = 0;
@@ -2782,7 +2783,8 @@ int a_tl_collect(int ord, int timeout_ms, int64_t* ts_freq) {
             if (r.st.load(std::memory_order_acquire) != tl::stNoted) continue;
             hsa_amd_profiling_dispatch_time_t t{};
             if (!timed_by_signal(r) || hsa_signal_load_scacquire(hsa_signal_t{r.sig}) != 0 ||
-                hsa_amd_profiling_get_dispatch_time(agent, hsa_signal_t{r.sig}, &t) != HSA_STATUS_SUCCESS ||
+                hsa_amd_profiling_get_dispatch_time(agent, hsa_signal_t{r.sig}, &t) !=
+                    HSA_STATUS_SUCCESS ||
                 !t.start || t.end < t.start) {
                 r.st.store(tl::stUntimed, std::memory_order_release);
                 continue;

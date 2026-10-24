@@ -15,6 +15,7 @@
 #include "build/rad_build.h"
 #include "device/device.h"
 #include "device/directio.h"
+#include "device/timeline.h"
 #include "format/radfile.h"
 #include "format/rope_override.h"
 #include "format/share.h"
@@ -3196,6 +3197,10 @@ int Engine::start() {
         r->device = devs[i];
         ranks_.push_back(std::move(r));
     }
+    /* MAINLOBE kernel timeline (RADIANCE_TIMELINE): refused here, before anything loads, where the
+     * backend times no packets or the value is malformed; opened before the contexts, so their
+     * lanes are named and every recorded pass carries its ops. Nothing happens unless it is set. */
+    RAD_TRY(timeline_open());
 
     /* Peer access, measured before selection. Kernels that touch another card's memory constrain
      * device.p2p (rad_types.h); if any pair of the ranks' cards cannot reach each other, they are
@@ -3284,9 +3289,6 @@ int Engine::start() {
     RAD_TRY(plan());
     RAD_TRY(load_weights());
     RAD_TRY(configure_kv());
-    /* MAINLOBE kernel timeline (RADIANCE_TIMELINE): before the contexts, so their lanes are named
-     * and every recorded pass carries its ops. Nothing happens unless the variable is set. */
-    RAD_TRY(timeline_open());
 
     for (auto& r : ranks_) {
         LogRank lr(r->index);
@@ -3308,6 +3310,9 @@ int Engine::start() {
          * compute stream (Mover::record_gate), which exists only after Ctx::init. Bound even for a
          * static plan, which may still stage file-tier weights on demand. */
         RAD_TRY(r->mover.bind_compute_stream(r->ctx.stream()));
+        /* MAINLOBE kernel timeline: the files name the mover's queue. */
+        if (tl::on())
+            if (RadStream ms = r->mover.transfer_stream()) (void)tl_name_stream(ms, -1, "mover");
 
         /* The prefill stager, where the budget made room. Only a step larger than every smaller
          * arena level finds the region unlent, so that is the smallest pass it arms for. */

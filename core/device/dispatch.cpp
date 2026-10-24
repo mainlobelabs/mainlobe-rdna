@@ -494,7 +494,9 @@ int     tape_set_overlap(RadTape t, int i, bool on) {
 }
 bool    dev_integrated(int device) { return dev()->integrated && dev()->integrated(device) > 0; }
 /* MAINLOBE kernel timeline (timeline.h). */
-bool    tl_supported() { return dev()->tl_open && dev()->tl_name && dev()->tl_collect && dev()->tl_close; }
+bool    tl_supported() {
+    return dev()->tl_open && dev()->tl_name && dev()->tl_collect && dev()->tl_close;
+}
 int     tl_open_card(int device, int64_t cap) {
     return tl_supported() ? dev()->tl_open(device, cap) : RAD_E_UNSUPPORTED;
 }

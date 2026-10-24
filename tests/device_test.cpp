@@ -1321,7 +1321,8 @@ std::vector<const tl::Rec*> tl_queue(const tl::Card& c, const char* role) {
     std::vector<const tl::Rec*> v;
     for (int64_t i = 0; i < std::min(c.cap, c.n.load()); ++i)
         if (c.rec[i].q == id) v.push_back(&c.rec[i]);
-    std::sort(v.begin(), v.end(), [](const tl::Rec* a, const tl::Rec* b) { return a->idx < b->idx; });
+    std::sort(v.begin(), v.end(),
+              [](const tl::Rec* a, const tl::Rec* b) { return a->idx < b->idx; });
     return v;
 }
 
@@ -1385,7 +1386,9 @@ TEST(the_timeline_times_a_chain_of_kernels_in_order_on_one_card) {
         if (r->pk == tl::kKernel) {
             ++kernels;
             const auto k = c->kname.find(r->kobj);
-            CHECK(k != c->kname.end() && (k->second.rfind("aql_copy", 0) == 0 || k->second.rfind("aql_fill", 0) == 0));
+            CHECK(k != c->kname.end());
+            if (k != c->kname.end())
+                CHECK(k->second.rfind("aql_copy", 0) == 0 || k->second.rfind("aql_fill", 0) == 0);
         }
     }
     CHECK_EQ(kernels, kCopies + 1);
@@ -1407,8 +1410,8 @@ TEST(the_timeline_times_a_chain_of_kernels_in_order_on_one_card) {
     const tl::Rec* last = qa[kCopies];            /* the last copy on lane0 */
     CHECK(qb[0]->e + 500 >= qa[kCopies + 1]->e);  /* the wait ends once the record has */
     CHECK(qb[1]->b + 500 >= last->e);             /* the joined copy starts after lane0's last */
-    std::fprintf(stderr, "    timeline: %zu + %zu packets on two queues; an 8 MiB copy %.1f us, a dependent gap "
-                         "%.2f us (median), the smallest begin-after-end %.2f us\n",
+    std::fprintf(stderr, "    timeline: %zu + %zu packets on two queues; an 8 MiB copy %.1f us, a "
+                         "dependent gap %.2f us (median), the smallest begin-after-end %.2f us\n",
                  qa.size(), qb.size(), median(dur) / 1e3, median(gap) / 1e3, worst / 1e3);
     tl_drop();
 }
@@ -1464,9 +1467,9 @@ TEST(a_timeline_signal_costs_little_per_dependent_launch) {
             }
             us[on] = std::min(us[on], per);
         }
-    std::fprintf(stderr, "    timeline: %d dependent 16-byte fills, %.2f us a launch without timeline signals, "
-                         "%.2f with (%+.2f); with them a fill's packet spans %.2f us and %.2f us pass "
-                         "before the next begins (medians)\n",
+    std::fprintf(stderr, "    timeline: %d dependent 16-byte fills, %.2f us a launch without timeline "
+                         "signals, %.2f with (%+.2f); with them a fill's packet spans %.2f us and "
+                         "%.2f us pass before the next begins (medians)\n",
                  kLaunches, us[0], us[1], us[1] - us[0], in_pkt, after);
     CHECK(us[1] - us[0] < 5.0);                   /* gross only: the number is the result */
 }
@@ -1486,7 +1489,8 @@ TEST(played_unordered_dispatches_still_overlap_with_timeline_signals) {
     REQUIRE(host && dev);
     std::memset(host, 3, (size_t)(kCopies * kBytes));
     REQUIRE_EQ(rad::tape_begin(), RAD_OK);
-    for (int i = 0; i < kCopies; ++i) CHECK_OK(rad_memcpy_async(dev.p + i * kBytes, host.p + i * kBytes, kBytes, st.s));
+    for (int i = 0; i < kCopies; ++i)
+        CHECK_OK(rad_memcpy_async(dev.p + i * kBytes, host.p + i * kBytes, kBytes, st.s));
     rad::RadTape t = rad::tape_end(true);
     REQUIRE(t != nullptr);
     REQUIRE_EQ(rad::tape_len(t), kCopies);
@@ -1514,7 +1518,8 @@ TEST(played_unordered_dispatches_still_overlap_with_timeline_signals) {
                         if (c->rec[i].pk == tl::kKernel) k.push_back(&c->rec[i]);
                     CHECK_EQ(k.size(), (size_t)kCopies);
                     for (const tl::Rec* r : k) CHECK(timed(r));
-                    for (size_t i = 0; i < k.size(); ++i) CHECK_EQ((int)k[i]->ordered, i == 0 || ov == 0 ? 1 : 0);
+                    for (size_t i = 0; i < k.size(); ++i)
+                        CHECK_EQ((int)k[i]->ordered, i == 0 || ov == 0 ? 1 : 0);
                     /* Copies running at once: how many begin before the first one ends. */
                     if (ov == 1 && k.size() == (size_t)kCopies) {
                         int n = 0;
@@ -1526,12 +1531,15 @@ TEST(played_unordered_dispatches_still_overlap_with_timeline_signals) {
             }
     }
     rad::tape_destroy(t);
-    std::fprintf(stderr, "    timeline: a played tape of %d one-workgroup 1 MiB link copies: ordered %.0f us, unordered "
-                         "%.0f us without timeline signals; with them %.0f and %.0f us, %d copies begun before "
-                         "the first ended\n",
+    std::fprintf(stderr, "    timeline: a played tape of %d one-workgroup 1 MiB link copies: ordered "
+                         "%.0f us, unordered %.0f us without timeline signals; with them %.0f and "
+                         "%.0f us, %d copies begun before the first ended\n",
                  kCopies, us[0][0], us[1][0], us[0][1], us[1][1], overlapping);
-    if (us[1][0] < 0.7 * us[0][0]) CHECK(us[1][1] < 0.7 * us[0][1]);   /* the overlap survives */
-    else std::fprintf(stderr, "    timeline: the copies did not overlap even without signals; nothing to compare\n");
+    if (us[1][0] < 0.7 * us[0][0])
+        CHECK(us[1][1] < 0.7 * us[0][1]);              /* the overlap survives */
+    else
+        std::fprintf(stderr, "    timeline: the copies did not overlap even without signals; "
+                             "nothing to compare\n");
 }
 
 /* A pitched copy is ordered behind the copies before it like any other, and either pitch shorter

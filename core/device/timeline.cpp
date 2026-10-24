@@ -69,10 +69,11 @@ Config parse(const char* spec, const char* dir, const char* cap) {
     const std::string s(spec);
     const size_t comma = s.find(',');
     long long n = 0, skip = 64;
-    if (!parse_count(s.substr(0, comma), &n) || n <= 0 || n > kMaxSteps ||
-        (comma != std::string::npos && (!parse_count(s.substr(comma + 1), &skip) || skip > INT32_MAX / 2))) {
-        c.why = fmt("RADIANCE_TIMELINE=%s is not N[,SKIP]: N steps to record (1 to %lld) after SKIP warm "
-                    "steps (default 64)", spec, kMaxSteps);
+    const bool skip_ok = comma == std::string::npos ||
+                         (parse_count(s.substr(comma + 1), &skip) && skip <= INT32_MAX / 2);
+    if (!parse_count(s.substr(0, comma), &n) || n <= 0 || n > kMaxSteps || !skip_ok) {
+        c.why = fmt("RADIANCE_TIMELINE=%s is not N[,SKIP]: N steps to record (1 to %lld) after SKIP "
+                    "warm steps (default 64)", spec, kMaxSteps);
         return c;
     }
     c.n = (int)n;
@@ -269,7 +270,8 @@ std::string file_path(const std::string& dir, const std::string& stamp, int rank
 }
 
 std::string line(const Rec& r, int rank, const Queue* q, const OpLabel* op, const std::string& kern) {
-    const bool blit = r.pk == kKernel && (kern.rfind("aql_copy", 0) == 0 || kern.rfind("aql_fill", 0) == 0);
+    const bool blit = r.pk == kKernel &&
+                      (kern.rfind("aql_copy", 0) == 0 || kern.rfind("aql_fill", 0) == 0);
     const char* pk = r.pk == kBarrier ? "barrier" : blit ? "blit" : "kernel";
     const char* what = what_name(r.what);
     const bool timed = r.st.load(std::memory_order_acquire) == stTimed;

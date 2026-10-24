@@ -1,11 +1,12 @@
 /* engine_timeline.cpp -- MAINLOBE: the kernel timeline's engine half (RADIANCE_TIMELINE;
  * core/device/timeline.h, mainlobe/TIMELINE.md).
  *
- * The capture is opened at bring-up, before the ranks' contexts, so their lanes are named and every
- * pass recorded into a tape carries its ops. The scheduler thread labels the packets it issues
- * between passes (Engine::step_loop). Once the window's last step has committed, the scheduler
- * thread collects every card's records and writes one JSONL file a rank; an engine stopped inside
- * the window writes what it has.
+ * The capture is opened at bring-up as soon as the ranks have their cards: a value the engine
+ * cannot serve is refused before anything loads, and the contexts come later, so their lanes are
+ * named and every pass recorded into a tape carries its ops. The scheduler thread labels the
+ * packets it issues between passes (Engine::step_loop). Once the window's last step has committed,
+ * the scheduler thread collects every card's records and writes one JSONL file a rank; an engine
+ * stopped inside the window writes what it has.
  */
 #include "engine_priv.h"
 #include "device/device.h"
@@ -50,14 +51,13 @@ int Engine::timeline_open() {
             return rc;
         }
     }
-    for (auto& r : ranks_)
-        if (RadStream s = r->mover.transfer_stream()) (void)tl_name_stream(s, -1, "mover");
     tl::arm();
     RAD_WARN("MAINLOBE timeline: on (RADIANCE_TIMELINE): steps %d..%d are recorded, after %d warm "
              "steps; every packet gets a completion signal while they run, which may change what is "
              "measured (mainlobe/TIMELINE.md). %lld packets a card at most; %lld signals made in "
              "%.2f s; files to %s",
-             c.skip, c.skip + c.n - 1, c.skip, (long long)c.cap, (long long)c.cap * (long long)cards.size(),
+             c.skip, c.skip + c.n - 1, c.skip, (long long)c.cap,
+             (long long)c.cap * (long long)cards.size(),
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
              c.dir.c_str());
     return RAD_OK;
@@ -105,8 +105,8 @@ void Engine::timeline_write(bool partial) {
             l.op = o.op;
             l.shape = o.base.str();
             l.index = o.index;
-            l.weight = !o.weights.empty() && o.weights[0] < P.weights.size() ? P.weights[o.weights[0]].name
-                                                                              : "-";
+            l.weight = !o.weights.empty() && o.weights[0] < P.weights.size()
+                           ? P.weights[o.weights[0]].name : "-";
         }
         const std::string path = tl::file_path(c.dir, stamp, r->index);
         std::string why;
