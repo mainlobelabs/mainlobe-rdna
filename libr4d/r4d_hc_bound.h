@@ -47,7 +47,7 @@
 namespace r4d_hcb {
 
 constexpr double kU   = 1.0 / 256.0;          // bf16: half an ulp, relative
-constexpr double kR3  = 0.57735026918962576;  // 1/sqrt(3): an even error's deviation per unit of its bound
+constexpr double kR3  = 0.57735026918962576;  // 1/sqrt(3): an even error's deviation per bound
 constexpr double kSum = 1.0 / 16384.0;        // f32 sums, relative to the summed magnitudes
 constexpr double kK   = 6.0;                  // standard deviations the bound allows
 constexpr double kSilu1 = 1.1, kSilu2 = 0.25; // |silu'| <= 1.0998, |silu''| / 2 <= 0.25
@@ -149,8 +149,8 @@ inline Read model(const uint16_t* h, long long hrow, const float* w, const uint8
                 const double g = 2.0 * sigm(z);
                 const double sd = std::sqrt(0.25 * sz * sz + (kU * kR3 * g) * (kU * kR3 * g));
                 const double om = 0.5 * oz * (1.0 + kU) + kU * 0.5 * kK * sz + 2.0 * kSig2 * ez * ez;
-                R.g[(size_t)(r * hc + c)] = { g, kK * sd + om + 1e-30,
-                                              0.5 * wz * (1.0 + kU) + kU * g + 2.0 * kSig2 * wz * wz + 1e-30 };
+                const double wg = 0.5 * wz * (1.0 + kU) + kU * g + 2.0 * kSig2 * wz * wz;
+                R.g[(size_t)(r * hc + c)] = { g, kK * sd + om + 1e-30, wg + 1e-30 };
             }
         // u = U d, then sigmoid(u) narrowed.
         for (long long j = 0; j < HN; ++j) {
@@ -159,7 +159,9 @@ inline Read model(const uint16_t* h, long long hrow, const float* w, const uint8
             for (long long k = 0; k < lr; ++k) {
                 const double uu = ur[k], p = uu * dv[(size_t)k];
                 u += p; v2 += uu * uu * dsd[(size_t)k] * dsd[(size_t)k]; t2 += p * p;
-                ua += std::fabs(p); om += std::fabs(uu) * dom[(size_t)k]; wc += std::fabs(uu) * dwc[(size_t)k];
+                ua += std::fabs(p);
+                om += std::fabs(uu) * dom[(size_t)k];
+                wc += std::fabs(uu) * dwc[(size_t)k];
             }
             const double su = std::sqrt(v2 + nU * kU * kU * kR3 * kR3 * t2);
             const double ou = om + kSum * ua, eu = kK * su + ou, wu = wc + (nU * kU + kSum) * ua;

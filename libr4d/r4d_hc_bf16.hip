@@ -4828,7 +4828,7 @@ static inline int hc_fast_launch(int rows, const HcFastArgs& fa, unsigned grid, 
     return rc;
 }
 
-/* ==================================================== hc_read, the norm off the critical path (MAINLOBE hcnorm)
+/* ==================================================== hc_read's norm off the critical path (MAINLOBE hcnorm)
  *
  * RADIANCE_HC_LATE_NORM=1 (hc_late_on, read once a process; r4d_hc_read_pin_late for tests) takes
  * the grouped norm out of the down product's way in a decode or verify read. Off unless set. It is
@@ -5280,7 +5280,8 @@ __device__ __forceinline__ void late_d_body(const HcOneTileArgs& a, float* __res
 #pragma unroll
                     for (int q = 1; q < kOnePreD; ++q)
                         if (s == q) { pvv = pv[q][v]; psv = ps[q][v]; }
-                    const int idx = tid + v * kThreads, tt = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
+                    const int idx = tid + v * kThreads, tt = idx / (kTKT / 8);
+                    const int k8 = (idx % (kTKT / 8)) * 8;
                     long col = c0 + tt; if (col >= ncol) col = ncol - 1;
                     *(uint4*)(sB + tt * kTAP + k8) =
                         col < lr ? e4m3x8_bf16_of<1>(make_uint2(pvv.x, pvv.y), psv) : pvv;
@@ -6064,8 +6065,9 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
                 oa.nb  = oa.nbx * (unsigned)nrg;
                 const long long dlds = HN * 2 > rg * lr * 4 ? HN * 2 : rg * lr * 4;
                 /* MAINLOBE hcnorm: role A with the norm off the critical path, same grid. */
-                const int orc = late_row ? hc_one_row_late_launch(P, i8, oa, oa.na + oa.nb, (size_t)dlds, s)
-                                         : hc_one_row_launch(P, i8, oa, oa.na + oa.nb, (size_t)dlds, s);
+                const unsigned og = oa.na + oa.nb;
+                const int orc = late_row ? hc_one_row_late_launch(P, i8, oa, og, (size_t)dlds, s)
+                                         : hc_one_row_launch(P, i8, oa, og, (size_t)dlds, s);
                 if (orc != RAD_OK) return R4D_NO(RAD_E_DEVICE);
                 return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
             }

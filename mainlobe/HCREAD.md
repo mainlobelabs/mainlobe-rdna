@@ -596,9 +596,10 @@ W and W_up exact from their codes and scales) and bounds every element v of d, t
 
 Evidence, `r4d_emu_hcread` (`check_late`; inputs with the streams' magnitudes 1/8, 2, 1/2, 8, row r
 x(1 + r/2), so the four scales differ 64-fold, and inject weights large enough that the gains span
-most of (0, 2)): 487 cases PASS (all of the test, 253 before). At every per-row count 1-7, the 8- and 32-row tiles, both
-connection kinds, the final mixer, hc 2, pitched rows, a wider band, a shape whose chunks cross a
-stream boundary (n 1024 hc 4, chunks of 192), Flash-Next's own (chunks of 448 cross three):
+most of (0, 2)): 487 cases PASS (the whole test; 253 before). At every per-row count 1-7, the 8- and
+32-row tiles, both connection kinds, the final mixer, hc 2, pitched rows, a wider band, a shape whose
+chunks cross a stream boundary (n 1024 hc 4, chunks of 192) and Flash-Next's own (chunks of 448 cross
+three):
 
 | | default | late |
 |---|---|---|
@@ -625,8 +626,8 @@ the default within the bound, the numbers printed under each line).
 
 ### 10.4 What it removes and what to expect (not measured)
 
-- **Per-row (kernel A, role A):** ~24 dependent load waits and two barriers become one batch of loads
-  and one barrier, and the first `mix_down` step is in flight during it. Loads land in order, so the
+- **Per-row (kernel A, role A):** ~24 dependent load waits and three barriers become one batch of
+  loads and one barrier, and the first `mix_down` steps are in flight during it. Loads land in order, so the
   prologue's first use still waits for that weight batch (one DRAM round trip that today follows the
   prologue); what goes is the prologue's own chain. §9.1 puts it at 6.7 µs of kernel A's 18.7 in
   isolation; kernel A is 12.5 µs at 4 rows in the engine. Conservatively **-2 to -4 µs a 4-row
@@ -654,7 +655,7 @@ the default within the bound, the numbers printed under each line).
 Build the images first (off-GPU): `mainlobe/build-image.sh -r mainlobe/hcnorm -T hcnorm` and
 `mainlobe/build-image.sh -r mainlobe/hcnorm -T hcnorm-build --target build`. Then, production stopped:
 
-    OUT=~/hcnorm-window mainlobe/gpu-tests.sh hcnorm   # all three below, end marker HCNORM-FINISHED (~2.5 h)
+    OUT=~/hcnorm-window mainlobe/gpu-tests.sh hcnorm   # all three below, end marker HCNORM-FINISHED (~2.5-3 h)
     mainlobe/gpu-tests.sh hn-selftest   # ~25 min: --case hc_read_e4m3 first (seconds; stops on any FAIL or
                                         # fault, a trap leaves a core in ~/hcnorm-cores), then --perfhc1 at
                                         # M 1 2 4 6 8 32 warm and --cold 256: every form, the late ones against

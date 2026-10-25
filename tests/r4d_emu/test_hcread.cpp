@@ -587,8 +587,8 @@ void check_late(const Case& c) {
     rc = run(c, in, 0, 0, late);
     ++cases;
     const char* want = tiled ? "hc_down_late_kernel" : "hc_read_a_late_kernel";
-    if (rc != RAD_OK || !has(kernels, want) || (tiled && !has(kernels, "hc_down_reduce_late_kernel"))
-        || has(kernels, "hc_norm_scale")) {
+    if (rc != RAD_OK || !has(kernels, want) || has(kernels, "hc_norm_scale") ||
+        (tiled && !has(kernels, "hc_down_reduce_late_kernel"))) {
         fail("the late split launches: rc " + std::to_string(rc) + ", ran " + kernels);
         r4d_hc_read_pin_late(-1);
         return;
@@ -604,8 +604,12 @@ void check_late(const Case& c) {
         ++cases;
         std::string bad = rc == RAD_OK ? diff_all(late, o) : std::string(" (refused)");
         if (grids != 1 || !has(kernel, one)) bad += " (ran " + kernels + ")";
-        if (!bad.empty()) fail("the one launch, upw " + std::to_string(upw) + ", differs from the late split launches in" + bad);
-        else std::printf("ok   %s, late one launch upw %d: byte-identical to the late split launches\n", c.what, upw);
+        if (!bad.empty())
+            fail("the one launch, upw " + std::to_string(upw) +
+                 ", differs from the late split launches in" + bad);
+        else
+            std::printf("ok   %s, late one launch upw %d: byte-identical to the late split "
+                        "launches\n", c.what, upw);
     }
     {
         Outputs o;
@@ -613,7 +617,8 @@ void check_late(const Case& c) {
         rc = run(c, in, 0, 0, o);
         r4d_hc_read_pin_auto(nullptr);
         ++cases;
-        const char* aw = M <= 2 ? "hc_one_row_late_kernel<2" : M < 8 ? "hc_read_a_late_kernel" : "hc_one_tile_late_kernel";
+        const char* aw = M <= 2 ? "hc_one_row_late_kernel<2"
+                       : M < 8  ? "hc_read_a_late_kernel" : "hc_one_tile_late_kernel";
         std::string bad = rc == RAD_OK ? diff_all(late, o) : std::string(" (refused)");
         if (!has(kernels, aw)) bad += " (ran " + kernels + ")";
         if (!bad.empty()) fail("RADIANCE_HC_AUTO=1 differs from the late split launches in" + bad);
@@ -643,17 +648,19 @@ void check_late(const Case& c) {
         ++cases;
         const bool fast = grids == 1 && has(kernel, "hc_one_fast_kernel");
         std::string bad = rc == RAD_OK ? diff_all(ref, o) : std::string(" (refused)");
-        if (fast && !bad.empty()) fail("the fast form under the switch differs from the default in" + bad);
+        if (fast && !bad.empty())
+            fail("the fast form under the switch differs from the default in" + bad);
         else std::printf("ok   %s, the fast form under the switch: %s\n", c.what,
                          fast ? "the default's bytes" : "declined");
     }
     r4d_hc_read_pin_late(-1);
 
     /* Both against the f64 read, within the bound. */
-    const r4d_hcb::Read m = r4d_hcb::model(
-        in.h.data(), hp, in.w.data(), in.down.data(), r4d_hc8::row_bytes(HN, r4d_hc8::down_group(HN)),
-        in.up.data(), r4d_hc8::row_bytes(lr, r4d_hc8::up_group(lr)), c.inject ? in.injw.data() : nullptr,
-        M, n, hc, lr, 1e-6, 1.0, tiled);
+    const long long dld = r4d_hc8::row_bytes(HN, r4d_hc8::down_group(HN));
+    const long long uld = r4d_hc8::row_bytes(lr, r4d_hc8::up_group(lr));
+    const r4d_hcb::Read m = r4d_hcb::model(in.h.data(), hp, in.w.data(), in.down.data(), dld,
+                                           in.up.data(), uld, c.inject ? in.injw.data() : nullptr,
+                                           M, n, hc, lr, 1e-6, 1.0, tiled);
     ++cases;
     const r4d_hcb::Fit fd0 = r4d_hcb::fit(m.d, ref.d.data(), M, lr, lr);
     const r4d_hcb::Fit fd1 = r4d_hcb::fit(m.d, late.d.data(), M, lr, lr);
@@ -670,27 +677,32 @@ void check_late(const Case& c) {
         { "default gains", &fg0 }, { "late gains", &fg1 } };
     for (const auto& [nm, f] : fits) {
         if (f->over > 0 || !f->finite || f->max_w > 1.0)
-            bad += std::string(" ") + nm + ": " + std::to_string(f->over) + " of " + std::to_string(f->n)
-                   + " past the bound (largest " + std::to_string(f->max_b) + " of it)"
-                   + (f->finite ? "" : ", non-finite");
+            bad += std::string(" ") + nm + ": " + std::to_string(f->over) + " of " +
+                   std::to_string(f->n) + " past the bound (largest " + std::to_string(f->max_b) +
+                   " of it)" + (f->finite ? "" : ", non-finite");
     }
     /* The late form no worse than the default by relative L2 (the same model's errors). */
-    if (fd1.rel_l2 > 1.5 * fd0.rel_l2 + 1e-7) bad += " late d's relative L2 " + std::to_string(fd1.rel_l2) + " against " + std::to_string(fd0.rel_l2);
-    if (fx1.rel_l2 > 1.5 * fx0.rel_l2 + 1e-7) bad += " late x's relative L2 " + std::to_string(fx1.rel_l2) + " against " + std::to_string(fx0.rel_l2);
+    if (fd1.rel_l2 > 1.5 * fd0.rel_l2 + 1e-7)
+        bad += " late d's relative L2 " + std::to_string(fd1.rel_l2) + " against " +
+               std::to_string(fd0.rel_l2);
+    if (fx1.rel_l2 > 1.5 * fx0.rel_l2 + 1e-7)
+        bad += " late x's relative L2 " + std::to_string(fx1.rel_l2) + " against " +
+               std::to_string(fx0.rel_l2);
     const r4d_hcb::Diff dd = r4d_hcb::diff(m.d, ref.d.data(), late.d.data(), M, lr, lr);
     const r4d_hcb::Diff dx = r4d_hcb::diff(m.x, ref.x.data(), late.x.data(), M, n, xp);
     if (!bad.empty()) {
         fail("against the f64 read:" + bad);
     } else {
-        std::printf("ok   %s, within the bound of the f64 read (largest error / bound: d %.3f default "
-                    "%.3f late, x %.3f / %.3f, gains %.3f / %.3f; relative L2 d %.2e / %.2e, x %.2e / %.2e)\n",
+        std::printf("ok   %s, within the bound of the f64 read (largest error / bound: d %.3f "
+                    "default %.3f late, x %.3f / %.3f, gains %.3f / %.3f; relative L2 d %.2e / "
+                    "%.2e, x %.2e / %.2e)\n",
                     c.what, fd0.max_b, fd1.max_b, fx0.max_b, fx1.max_b, fg0.max_b, fg1.max_b,
                     fd0.rel_l2, fd1.rel_l2, fx0.rel_l2, fx1.rel_l2);
     }
-    std::printf("     late - default: d max |diff| %.3e (%.2e of |d*| + bound), rel L2 %.2e, %lld of %lld differ; "
-                "x max |diff| %.3e (%.2e), rel L2 %.2e, %lld of %lld differ\n",
-                dd.max_abs, dd.max_rel, dd.rel_l2, dd.differ, M * lr, dx.max_abs, dx.max_rel, dx.rel_l2,
-                dx.differ, M * n);
+    std::printf("     late - default: d max |diff| %.3e (%.2e of |d*| + bound), rel L2 %.2e, "
+                "%lld of %lld differ; x max |diff| %.3e (%.2e), rel L2 %.2e, %lld of %lld differ\n",
+                dd.max_abs, dd.max_rel, dd.rel_l2, dd.differ, M * lr, dx.max_abs, dx.max_rel,
+                dx.rel_l2, dx.differ, M * n);
 }
 
 /* A read the late forms do not take (n not whole 512-code steps a stream) keeps the default's
@@ -707,8 +719,12 @@ void check_late_declined(const Case& c) {
     ++cases;
     std::string bad = rc0 == RAD_OK && rc1 == RAD_OK ? diff_all(ref, o) : std::string(" (refused)");
     if (has(k1, "late")) bad += " (ran " + k1 + ")";
-    if (!bad.empty()) { ++fails; std::printf("FAIL %s, late norm declined: differs in%s\n", c.what, bad.c_str()); }
-    else std::printf("ok   %s, late norm declined: the default's kernels and bytes\n", c.what);
+    if (!bad.empty()) {
+        ++fails;
+        std::printf("FAIL %s, late norm declined: differs in%s\n", c.what, bad.c_str());
+    } else {
+        std::printf("ok   %s, late norm declined: the default's kernels and bytes\n", c.what);
+    }
 }
 
 }  // namespace
@@ -768,7 +784,8 @@ int main() {
     check_late({ "flash-next mixer, 1 row", 2560, 4, 320, 1, 0, 0, 0, 0, 0, 0, 0 });
     check_late({ "flash-next mixer, 32 rows", 2560, 4, 320, 32, 0, 0, 0, 0, 0, 0, 0 });
     check_late({ "n 512 hc 2 pitched, 3 rows", 512, 2, 320, 3, 1, 1, 0, 1, 8, 24, 0 });
-    check_late({ "n 1024 hc 4 pitched, 16 rows, chunks crossing", 1024, 4, 320, 16, 1, 1, 1, 0, 8, 24, 0 });
+    check_late({ "n 1024 hc 4 pitched, 16 rows, chunks crossing", 1024, 4, 320, 16, 1, 1, 1, 0, 8, 24,
+                 0 });
     check_late({ "n 1024 hc 4, 4 rows, band 64", 1024, 4, 320, 4, 1, 1, 1, 1, 0, 0, 64 });
     check_late_declined({ "n 640 hc 4, 4 rows", 640, 4, 320, 4, 1, 1, 0, 1, 0, 0, 0 });
     check_late_declined({ "n 640 hc 4, 16 rows", 640, 4, 320, 16, 1, 1, 0, 1, 0, 0, 0 });

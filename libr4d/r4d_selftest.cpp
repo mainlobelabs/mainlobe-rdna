@@ -15693,7 +15693,9 @@ static void hc_read_one(const Plugin& pl, int64_t M, bool inject, bool quant, bo
                 rc = run(1, upw, o);
                 if (rc != RAD_OK) { lbad = fmt(" (late launch 1 upw %d failed, rc %d)", upw, rc); break; }
                 const std::string t = same(late, o);
-                if (!t.empty()) lbad = fmt(" late launch 1 upw %d repeat %d differs from the late split in", upw, rep) + t;
+                if (!t.empty())
+                    lbad = fmt(" late launch 1 upw %d repeat %d differs from the late split in",
+                               upw, rep) + t;
             }
         if (lbad.empty() && pl.pin_hc_auto) {
             pl.pin_hc_auto("1");
@@ -15729,7 +15731,8 @@ static void hc_read_one(const Plugin& pl, int64_t M, bool inject, bool quant, bo
                                 (long long)f->over, (long long)f->n, f->max_b,
                                 f->finite ? "" : ", non-finite");
             if (fd1.rel_l2 > 1.5 * fd0.rel_l2 + 1e-7)
-                lbad += fmt(" late d's relative L2 %.3g against the default's %.3g", fd1.rel_l2, fd0.rel_l2);
+                lbad += fmt(" late d's relative L2 %.3g against the default's %.3g", fd1.rel_l2,
+                            fd0.rel_l2);
             const r4d_hcb::Diff dd = r4d_hcb::diff(m.d, u16(ref.d), u16(late.d), M, lr, lr);
             const r4d_hcb::Diff dx = r4d_hcb::diff(m.x, u16(ref.x), u16(late.x), M, n, xld);
             note = fmt("error / bound: d %.3f default %.3f late, x %.3f / %.3f, gains %.3f / %.3f; "
