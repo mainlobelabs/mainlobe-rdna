@@ -4195,8 +4195,8 @@ constexpr long kOneRowStaticLds = (long)(kWaves * kHcMax + kHcMax) * (long)sizeo
  *   U   hc_up_mix_kernel's body over P 64-row passes (default 2: 80 workgroups at n 2560, so SG,
  *       D and U, 121-127 workgroups, are resident together at eight waves a SIMD, four workgroups
  *       a WGP): the mix's `h` and norm weight loaded first, every pass's quarter of mix_up behind
- *       the weight gate (each D wave's first half landed, so mix_down streams first), then the
- *       wait for D.
+ *       the weight gate (every D wave's column landed, so mix_down streams first and D's products
+ *       run under mix_up's stream), then the wait for D.
  *
  * Bit-identical to the split launches (hc_read_a_kernel<true>, hc_up_mix_kernel<rows, true, I8>):
  *   - the scales: each stream's sum over a thread's elements t + 256 j ascending, wave_sum, the
@@ -4246,7 +4246,7 @@ struct HcFastArgs {
     unsigned int*         ctr;
     long  dld, uld, rows, n, lr, hrow, irow, xrow, qrow, srow, rqrow, rsrow;
     int   hc, P, i8;
-    int   gate;                /* U's weight gate: 0 none, 1 half of each D column landed */
+    int   gate;                /* U's weight gate: 0 none, 1 every D column landed */
     float eps, wadd;
     unsigned nsg, nd, nu;      /* workgroups of SG (one a row), D and U */
 };
@@ -4487,14 +4487,15 @@ __device__ __forceinline__ void fast_d_role(const HcFastArgs& a, unsigned d,
         }
     }
 
-    /* The weight gate: once its column's first half has landed, each wave counts itself on
-     * kOneDone2, which U waits for before it requests mix_up, so mix_down streams first. Loads
-     * land in order, so waiting for step kFastSteps / 2 - 1's scale is waiting for every load
-     * before it; the count depends on that scale so the compiler must wait for it (a NaN scale,
-     * which no stored row holds, would count 2 and only open the gate early). One step is named,
-     * not a choice of two: a select would wait for both. */
+    /* The weight gate: once its whole column has landed, each wave counts itself on kOneDone2,
+     * which U waits for before it requests mix_up. So mix_down streams alone first, and D's
+     * products (which start only when the column is in: N's loads come after it, and loads land
+     * in order) run under mix_up's stream instead of after it. Waiting for the last step's scale
+     * is waiting for every load before it; the count depends on that scale so the compiler must
+     * wait for it (a NaN scale, which no stored row holds, would count 2 and only open the gate
+     * early). One step is named, not a choice: a select would wait for every candidate. */
     if (a.gate != 0) {
-        const float gv = cs[kFastSteps / 2 - 1];
+        const float gv = cs[kFastSteps - 1];
         if (lane == 0)
             __hip_atomic_fetch_add(&a.ctr[kOneDone2], gv != gv ? 2u : 1u, __ATOMIC_RELAXED,
                                    __HIP_MEMORY_SCOPE_AGENT);

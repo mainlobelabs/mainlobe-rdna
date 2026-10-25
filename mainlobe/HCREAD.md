@@ -345,12 +345,21 @@ smaller tickets, so residency affects speed only; the same counter block and hea
 | D | 40: a wave owns one column of mix_down for **all rows** | loads its whole column at once (20 x 16 codes + 20 scales a lane, 100 VGPRs) before any wait, so all 3.38 MB of mix_down is in flight from the start and read once. After SG: N in 1024-element chunks per row, widened to f32 once a workgroup and lane-transposed in LDS (conflict-free 512-byte reads), prefetched up to 10 chunks ahead at 1 row; kernel A's chain per row (decode a step once, 16 fmaf per row, fmaf by the group scale), `wave_sum`, silu. Counts `kOneDone1` |
 | U | 80 (`upw` 2; 40 at `upw` 4) | `hc_up_mix_kernel`'s body over 2 passes of 64 rows for all rows; its mix inputs (h, norm weight) loaded at the start, mix_up behind the **weight gate**, then waits for D; d 8 bf16 a load, the mix scales right after the wait; the group finisher as role B's |
 
-- **Weight gate** (`ugate`, on by default): each D wave counts itself on `kOneDone2` once the
-  first half of its column has landed; U requests mix_up only after all of them. So mix_down is
-  in DRAM's queues first, D's chain is not stuck behind U's bytes, and mix_up still overlaps D's
-  second half and its products. Loads return in order, so "landed" is a wait for step 9's scale;
-  the count's value depends on that scale (a NaN scale, which no stored row holds, counts 2 and
-  only opens the gate early), so the compiler must wait for it.
+- **Weight gate** (`ugate`, on by default): each D wave counts itself on `kOneDone2` once its
+  whole column has landed; U requests mix_up only after all of them. A D wave's products can only
+  start when its column is in (N's loads come after the weights, and loads land in order), so
+  they are ~2.8 µs of VALU at 4 rows on the busiest WGP (2,061 VALU instructions a wave). Behind
+  the gate mix_down streams alone (~5.5 µs) and D's products run under mix_up's stream; without
+  it, if the two interleave, D's column lands with mix_up (~11 µs) and its products, then U's,
+  follow on the critical path. The gate costs a ~0.8 µs DRAM bubble (U's poll, then its first
+  bytes' latency). "Landed" is a wait for the last step's scale; the count's value depends on that
+  scale (a NaN scale, which no stored row holds, counts 2 and only opens the gate early), so the
+  compiler must wait for it.
+
+  | Model at 4 rows (kernel time) | gate | no gate |
+  |---|---|---|
+  | mix_up and mix_down interleave in DRAM | ~13.4 µs: D lands 5.5, products to 8.3 under U's 6.3-11.8 µs stream, U's products as its bytes land, finisher | ~17.8 µs: D lands ~11, products to ~13.8, U's to ~16.6, finisher |
+  | mix_down served first anyway | ~13.4 µs | ~12.6 µs (no bubble) |
 - **Residency:** 176-182 VGPRs (8 waves a SIMD, 4 workgroups a WGP), LDS 24.9 KB (28.9 KB at 7
   rows), so SG + D + U = rows + 120 <= 127 workgroups are resident together on the 32 WGPs. Nothing
   else runs beside hc_read in the engine (no other kernel or copy overlaps it in K-u1/K-u8).
@@ -383,8 +392,8 @@ Files:
 
 | | split today | fast form (estimate) |
 |---|---|---|
-| A 4-row read, kernel time | 25.5 µs (engine) | ~13 µs: ~11.5 µs of mixing-weight stream + ~1.5 µs tail (the last pass's products, the mix, the group finisher) |
-| `--perfhc1` at 4 rows | 33.0 µs | ~15 µs (~460 GB/s); 16-17 µs if mix_up and mix_down still interleave |
+| A 4-row read, kernel time | 25.5 µs (engine) | ~13.4 µs: ~11 µs of mixing-weight stream + a ~0.8 µs gate bubble + ~1.6 µs tail (the last U wave's products, the mix, the group finisher) |
+| `--perfhc1` at 4 rows | 33.0 µs | ~15 µs (~460 GB/s) |
 | `--perfhc1` at 1 row | 29.6 µs (27.6 one launch, upw 2) | ~14 µs |
 | 1 user, ms a step | 15.1 (hc_read 2.48 on the critical path) | **-1.0 to -1.5 ms (-7 to -10 %)**: -10 to -13 µs of kernel time on ~97 four-row reads, ~-9 µs on ~6 one-row reads, one dependent launch fewer a read (~0.7 µs in the engine, where the step's ~1,190 kernels leave ~0.8 ms of gaps) |
 | 8 users | 30.7 (hc_read ~3.6) | no read below 8 rows (verify 32, MTP passes 8); AUTO's tiles there gave -0.5 % in window A: **~-0.15 ms** |
@@ -457,13 +466,14 @@ The same by hand, as HCREAD §8's commands (DEV, GRP as there):
 
 ### 9.6 Risks
 
-- **Not measured.** The estimate rests on the DRAM stream staying full and on mix_down being served
-  first behind the gate. If the memory system interleaves them anyway, expect 16-17 µs a read; the
-  `ugate` axis (KF0) shows which order helps.
+- **Not measured.** The estimate rests on the DRAM stream staying full and on VALU estimates from
+  instruction counts. KF0 (no gate) against KF shows what the gate's ordering is worth; without it
+  the model gives 12.6 µs (mix_down first anyway) to 17.8 µs (interleaved).
 - **D waits for its whole column before its first chunk:** loads return in order and N is loaded
-  after the weights, so a wave's products start when its column has landed (~1.5 µs of products at
-  4 rows after that, ~4 µs at 7 rows). A loader wave (7 columns + 1 wave loading N) would overlap
-  them, at 46 D workgroups; not built.
+  after the weights, so a wave's products start when its column has landed (~2.8 µs of products at
+  4 rows on the busiest WGP, ~5 µs at 7 rows). The gate hides them under mix_up's stream; at 7 rows
+  they outlast it. A loader wave (7 columns + 1 wave loading N, 46 D workgroups) would overlap them
+  with the column's arrival; not built.
 - **Residency:** the overlap needs the ~124 workgroups resident together (4 a WGP). Another kernel
   beside the read (none in the engine today) would delay U's loads, not break anything.
 - **Code size:** 55-123 KB a row count (the existing one-launch kernels are 26-58 KB); a role's

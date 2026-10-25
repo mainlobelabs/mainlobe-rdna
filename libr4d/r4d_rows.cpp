@@ -4957,7 +4957,7 @@ static const RadTunable tMv[] = {
  * (0 = 4, the width that keeps both roles resident at one and four rows).
  * MAINLOBE hcfast: `launch` 2 is the fast per-row form, a read of 1-7 rows (r4d_hc_bf16.hip, "hc_read,
  * the fast per-row form"; wider reads keep the split launches); its `upw` is 2 or 4 (0 = 2), and
- * `ugate` 1 lets its up product request mix_up at once instead of behind half of mix_down (0, 2).
+ * `ugate` 1 lets its up product request mix_up at once instead of behind all of mix_down (0, 2).
  * RADIANCE_HC_AUTO picks `launch` and `upw` by row count instead. No axis changes the result: every
  * output byte equals the split launches'. */
 static const int64_t kHcLaunch[] = { 0, 1, 2 };
@@ -4971,7 +4971,7 @@ static const RadTunable tHcRead[] = {
     "one-launch up-product workgroup width in 64-row passes of mix_up. 0 = 4 (launch 1), "
     "2 (launch 2)" },
   { "ugate",  kHcUgate,  NELEM(kHcUgate),  0,
-    "fast form: 1 = mix_up requested at once; 0, 2 = behind half of mix_down" },
+    "fast form: 1 = mix_up requested at once; 0, 2 = behind all of mix_down" },
 };
 /* `upw` means nothing to the split launches and `ugate` only to the fast form, so the tuner skips
  * them elsewhere. */
