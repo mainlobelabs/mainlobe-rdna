@@ -366,6 +366,7 @@ trunk passes):
 | gfx1201 | 97 of 97 existing libr4d code objects byte-identical to hcnorm2-build's; moe_prot_one 148 VGPRs, no scratch; `r4d_isa_spin_moe_prot` (new): 2 spin loops, clean |
 | HIP tree | ops_doc (moe_prot_one documented), runtime_test, the r4d_isa and r4d_emu tests; `r4d_selftest` without a card 0 failures, 447 skipped |
 | `gpu-tests.sh moe3`, dry | docker and curl stubbed: every phase's shell path, the gates (144; 104 / 104), the arms' switches, the summary, moeblock.py on a copied timeline |
+| The image's test stage (capped builder, no load or tag) | at d28b4da 115 of 115 host suites |
 
 ### 9.5 The window (`mainlobe/gpu-tests.sh moe3`)
 
