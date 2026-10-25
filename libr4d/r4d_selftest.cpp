@@ -23744,6 +23744,7 @@ struct ArHc {
     void (*pin_here)(int) = nullptr;
     long (*count)(void) = nullptr;   /* the thread's one-read launches (r4d_ar_hc_write_1r_count) */
     long ones = 0;                   /* ... that this rank's launch took */
+    int wire = 0;                    /* the plain write's wire: 0 exact, 6 rotated (MAINLOBE ar2) */
 };
 
 static void ar_hc_worker(ArHc* t) {
@@ -23756,7 +23757,7 @@ static void ar_hc_worker(ArHc* t) {
     const bool gather = t->top_k > 0;
     const int64_t Tn = t->M * t->top_k;   /* Tn, not T: T() is this file's RadTensor helper below */
     std::vector<RadParam> ps = { PI("world_size", t->world), PI("M", t->M), PI("n", t->n),
-                                 PI("hc", t->hc), PS("dtype", "bf16"), PI("wire", 0) };
+                                 PI("hc", t->hc), PS("dtype", "bf16"), PI("wire", t->wire) };
     if (gather) ps.push_back(PI("top_k", t->top_k));
     if (t->act) ps.push_back(PS("act", t->act));
     t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
@@ -24057,6 +24058,78 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
                skew == 0, std::to_string(skew) + " elements differ between ranks");
         }
         if (row->fini) for (ArHc& x : t) if (x.inst) row->fini(x.inst);
+    }
+}
+
+/* MAINLOBE ar2: the rotated wire's write (ar_hc_write at `wire` 6, r4d_ar_hc_write_wht6) with
+ * RADIANCE_AR_ONEREAD's form against today's kernel. The wire is lossy, so the reference is today's
+ * kernel itself: both ranks on it first, then the one-read form on both ranks, then on one rank
+ * beside today's on the other, each way, from the same inputs; every byte of y and h on both ranks
+ * must equal the reference's, and each rank's launch count must name its kernel. Shapes: eight
+ * sequences' verify (32 rows, two chunks a wave), 16 and 4 rows, hc 2 at 1024 wide, and 3 rows of
+ * 256 (a chunk's second group-iteration past the message). */
+static void ar_hc_write_wire6_1r(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    if (devs.size() < 2) { skip(name, "needs 2 gfx1201 cards"); return; }
+    if (!pl.pin_ar1r_here || !pl.ar1r_count) { skip(name, "this plugin has no one-read pin"); return; }
+    struct Shape { int64_t M, n, hc; };
+    const Shape shapes[] = { { 32, 2560, 4 }, { 16, 2560, 4 }, { 4, 2560, 4 }, { 8, 1024, 2 }, { 3, 256, 2 } };
+    const std::string nm(name);
+    for (const Shape& sh : shapes) {
+        const std::string at = fmt(" wire 6 M=%lld n=%lld hc=%lld", (long long)sh.M, (long long)sh.n,
+                                   (long long)sh.hc);
+        std::vector<uint16_t> y_in[2], inj, h0;
+        for (int r = 0; r < 2; ++r) {
+            y_in[r].resize((size_t)(sh.M * sh.n));
+            for (int64_t i = 0; i < sh.M * sh.n; ++i) y_in[r][(size_t)i] = h_to_bf16(ar_pattern_value(r, i));
+        }
+        inj.resize((size_t)(sh.M * sh.hc));
+        for (int64_t i = 0; i < sh.M * sh.hc; ++i) inj[(size_t)i] = h_to_bf16(ar_pattern_value(3, i));
+        h0.resize((size_t)(sh.M * sh.hc * sh.n));
+        for (int64_t i = 0; i < sh.M * sh.hc * sh.n; ++i)
+            h0[(size_t)i] = h_to_bf16(((int64_t)((i * 2654435761ll) % 4001) - 2000) / 512.0f);
+        struct Mix { int pin[2]; const char* what; };
+        const Mix mixes[] = { { { 0, 0 }, "today's kernel on both ranks" },
+                              { { 1, 1 }, "both ranks one-read" },
+                              { { 1, 0 }, "rank 0 one-read beside rank 1 today's" },
+                              { { 0, 1 }, "rank 0 today's beside rank 1 one-read" } };
+        std::vector<uint16_t> yref[2], href[2];
+        for (const Mix& mx : mixes) {
+            std::vector<ArHc> t(2);
+            std::vector<std::thread> th;
+            for (int r = 0; r < 2; ++r) {
+                ArHc& x = t[(size_t)r];
+                x.row = row; x.rank = r; x.dev = devs[(size_t)r]; x.world = 2;
+                x.M = sh.M; x.n = sh.n; x.hc = sh.hc; x.wire = 6;
+                x.y_in = y_in[r]; x.inj = inj; x.h0 = h0;
+                x.pin_here = pl.pin_ar1r_here; x.count = pl.ar1r_count; x.pin1r = mx.pin[r];
+                th.emplace_back(ar_hc_worker, &x);
+            }
+            for (std::thread& x : th) x.join();
+            const std::string what = nm + at + ", " + mx.what;
+            const bool up = t[0].rc_init == RAD_OK && t[1].rc_init == RAD_OK;
+            const bool ran = up && t[0].rc_launch == RAD_OK && t[1].rc_launch == RAD_OK;
+            ok((what + ": init and launch").c_str(), ran,
+               fmt("init/launch rc %d/%d %d/%d", t[0].rc_init, t[0].rc_launch, t[1].rc_init, t[1].rc_launch));
+            if (row->fini) for (ArHc& x : t) if (x.inst) row->fini(x.inst);
+            if (!ran) break;
+            ok((what + ": each rank ran the kernel it was pinned to").c_str(),
+               t[0].ones == mx.pin[0] && t[1].ones == mx.pin[1],
+               fmt("one-read launches rank 0 %ld, rank 1 %ld", t[0].ones, t[1].ones));
+            if (mx.pin[0] == 0 && mx.pin[1] == 0) {
+                for (int r = 0; r < 2; ++r) { yref[r] = t[(size_t)r].y_out; href[r] = t[(size_t)r].h_out; }
+                ok((what + ": both ranks the same bytes").c_str(), yref[0] == yref[1] && href[0] == href[1]);
+                continue;
+            }
+            int64_t by = 0, bh = 0;
+            for (int r = 0; r < 2; ++r) {
+                for (size_t i = 0; i < yref[r].size(); ++i) by += t[(size_t)r].y_out[i] != yref[r][i];
+                for (size_t i = 0; i < href[r].size(); ++i) bh += t[(size_t)r].h_out[i] != href[r][i];
+            }
+            ok((what + ": y and h on both ranks byte-identical to today's kernel's").c_str(), by == 0 && bh == 0,
+               fmt("%lld y and %lld h elements differ", (long long)by, (long long)bh));
+        }
     }
 }
 
@@ -24506,7 +24579,20 @@ namespace ar1rp {
 constexpr int64_t kN = 2560, kHc = 4;
 constexpr int64_t kSmall = 256ll << 10;
 
-struct Opts { int iters = 2000; std::vector<int64_t> ms = { 1, 4, 8, 16, 25, 32 }; double delay_mb = 8.0; };
+/* `ms` on the exact wire, `ms6` on the rotated one (eight sequences' verify: 32 rows). */
+struct Opts {
+    int iters = 2000;
+    std::vector<int64_t> ms = { 1, 4, 8, 16, 25, 32 };
+    std::vector<int64_t> ms6 = { 32 };
+    double delay_mb = 8.0;
+};
+struct Cell { int wire; int64_t M; };
+std::vector<Cell> cells(const Opts& o) {
+    std::vector<Cell> c;
+    for (int64_t m : o.ms) c.push_back({ 0, m });
+    for (int64_t m : o.ms6) c.push_back({ 6, m });
+    return c;
+}
 
 /* What a rank measured for one (M, form). */
 struct Res {
@@ -24549,13 +24635,14 @@ uint16_t pattern(int rank, int64_t i, int salt) {
 }
 
 void worker(Rank* t) {
-    const size_t nm = t->o.ms.size();
+    const std::vector<Cell> cl = cells(t->o);
+    const size_t nm = cl.size();
     t->res.assign(nm, std::array<Res, 2>{});
     t->y_out.assign(nm, {});
     t->h_out.assign(nm, {});
     if (st_set_device(t->dev) != hipSuccess) t->rc_init = RAD_E_DEVICE;
     int64_t mmax = 0;
-    for (int64_t m : t->o.ms) mmax = std::max(mmax, m);
+    for (const Cell& c : cl) mmax = std::max(mmax, c.M);
     const int64_t dbytes = std::max<int64_t>(kSmall, (int64_t)(t->o.delay_mb * 1048576.0) & ~15ll);
     void *y = nullptr, *inj = nullptr, *h = nullptr, *small = nullptr, *pool = nullptr;
     if (t->rc_init == RAD_OK &&
@@ -24577,9 +24664,9 @@ void worker(Rank* t) {
     t->bar->wait();
 
     for (size_t mi = 0; mi < nm; ++mi) {
-        const int64_t M = t->o.ms[mi];
+        const int64_t M = cl[mi].M;
         std::vector<RadParam> ip = { PI("world_size", 2), PI("M", M), PI("n", kN), PI("hc", kHc),
-                                     PS("dtype", "bf16"), PI("wire", 0) };
+                                     PS("dtype", "bf16"), PI("wire", cl[mi].wire) };
         void* inst = nullptr;
         int rc = t->failed->load() ? RAD_E_STATE : t->ar->init(ip.data(), (int)ip.size(), t->rank, 2, &inst);
         if (rc != RAD_OK) t->failed->store(1);
@@ -24702,12 +24789,15 @@ static void ar1r_perf(const Plugin& pl, const ar1rp::Opts& o) {
         return;
     }
     const char* hwq = std::getenv("GPU_MAX_HW_QUEUES");
-    std::string ms;
+    const std::vector<Cell> cl = cells(o);
+    std::string ms, ms6;
     for (int64_t m : o.ms) ms += (ms.empty() ? "" : ",") + std::to_string(m);
-    std::printf("--perfar1r: ar_hc_write through pinned host memory (--p2p off) at n %lld hc %lld, M %s, "
-                "on devices %d and %d; %d iterations an arm of a 256 KiB read and the write; late1 "
-                "delays rank 1 by a %.1f MB read; GPU_MAX_HW_QUEUES=%s\n", (long long)kN,
-                (long long)kHc, ms.c_str(), devs[0], devs[1], o.iters, o.delay_mb, hwq ? hwq : "unset");
+    for (int64_t m : o.ms6) ms6 += (ms6.empty() ? "" : ",") + std::to_string(m);
+    std::printf("--perfar1r: ar_hc_write through pinned host memory (--p2p off) at n %lld hc %lld, M %s "
+                "on the exact wire and %s on the rotated one, on devices %d and %d; %d iterations an arm "
+                "of a 256 KiB read and the write; late1 delays rank 1 by a %.1f MB read; "
+                "GPU_MAX_HW_QUEUES=%s\n", (long long)kN, (long long)kHc, ms.c_str(),
+                ms6.empty() ? "none" : ms6.c_str(), devs[0], devs[1], o.iters, o.delay_mb, hwq ? hwq : "unset");
     std::atomic<int> failed{0};
     StBarrier bar(2);
     Rank rk[2];
@@ -24724,54 +24814,65 @@ static void ar1r_perf(const Plugin& pl, const ar1rp::Opts& o) {
            fmt("rc %d / %d", rk[0].rc_init, rk[1].rc_init));
         return;
     }
-    std::printf("\n  %4s %-9s %10s | %-29s | %-34s\n", "M", "form", "words/thr", "together: iter us   AR us r0/r1",
+    std::printf("\n  %4s %4s %-9s %10s | %-29s | %-34s\n", "wire", "M", "form", "per thr", "together: iter us   AR us r0/r1",
                 "late1: AR us r0 (waits) / r1 (late)");
     double gain_sum = 0.0;
     int gain_n = 0;
-    for (size_t mi = 0; mi < o.ms.size(); ++mi) {
-        const int64_t M = o.ms[mi];
+    for (size_t mi = 0; mi < cl.size(); ++mi) {
+        const int64_t M = cl[mi].M;
+        const int wire = cl[mi].wire;
         bool run = true;
         for (int r = 0; r < 2; ++r)
             for (int f = 0; f < 2; ++f) run = run && rk[r].res[mi][(size_t)f].rc == RAD_OK &&
                                               rk[r].res[mi][(size_t)f].iter_us >= 0.0;
-        if (!run) { std::printf("  %4lld not run (a launch failed)\n", (long long)M); continue; }
+        if (!run) { std::printf("  %4d %4lld not run (a launch failed)\n", wire, (long long)M); continue; }
         /* bytes: the forms agree on every rank, and the ranks with each other */
         bool same = true;
         for (int r = 0; r < 2; ++r)
             same = same && rk[r].y_out[mi][0] == rk[r].y_out[mi][1] && rk[r].h_out[mi][0] == rk[r].h_out[mi][1];
         same = same && rk[0].y_out[mi][1] == rk[1].y_out[mi][1] && rk[0].h_out[mi][1] == rk[1].h_out[mi][1];
-        ok(fmt("--perfar1r M=%lld: y and h byte-identical between the forms on both ranks, and between "
-               "the ranks", (long long)M).c_str(), same);
+        ok(fmt("--perfar1r wire %d M=%lld: y and h byte-identical between the forms on both ranks, and "
+               "between the ranks", wire, (long long)M).c_str(), same);
         /* the bytes run, then each arm's warm-up, timed and bracketed runs */
         const long want = (long)(1 + 2 * (std::max(50, o.iters / 10) + o.iters +
                                           std::min(512, std::max(64, o.iters / 4))));
         for (int r = 0; r < 2; ++r)
-            ok(fmt("--perfar1r M=%lld rank %d: the forms took their kernels", (long long)M, r).c_str(),
+            ok(fmt("--perfar1r wire %d M=%lld rank %d: the forms took their kernels", wire, (long long)M, r).c_str(),
                rk[r].res[mi][0].ones == 0 && rk[r].res[mi][1].ones == want,
                fmt("one-read launches %ld / %ld, want 0 / %ld", rk[r].res[mi][0].ones,
                    rk[r].res[mi][1].ones, want));
-        /* the engine's block rule (r4d_ar_entry.hip nb_for at the two-rank ceiling) and 1024 threads */
-        const int64_t n16 = M * kN / 8, nbk = std::min<int64_t>(std::max<int64_t>(n16 / 1400, 4), 24);
-        const int words = (int)(((n16 + nbk - 1) / nbk + 1023) / 1024);
+        /* the engine's block rules (r4d_ar_entry.hip nb_for: the exact wire at 24 blocks and 1024
+         * threads, words a thread; the rotated wire at 48 and 512, 512-element chunks a wave) */
+        const int64_t n16 = M * kN / 8;
+        int words = 0;
+        if (wire == 0) {
+            const int64_t nbk = std::min<int64_t>(std::max<int64_t>(n16 / 1400, 4), 24);
+            words = (int)(((n16 + nbk - 1) / nbk + 1023) / 1024);
+        } else {
+            const int64_t chunks = (M * kN / 64 + 7) / 8;
+            const int64_t nbk = std::min<int64_t>(std::min<int64_t>(std::max<int64_t>(n16 / 1400, 4), 48), chunks);
+            words = (int)((((chunks + nbk - 1) / nbk) + 15) / 16);
+        }
         for (int f = 0; f < 2; ++f) {
             const Res& a = rk[0].res[mi][(size_t)f];
             const Res& b = rk[1].res[mi][(size_t)f];
             const double it = std::max(a.iter_us, b.iter_us);
-            std::printf("  %4lld %-9s %10s | %8.2f      %6.2f /%6.2f | %8.2f (%6.2f) / %6.2f\n",
-                        (long long)M, f ? "one-read" : "two-read", f ? fmt("%d", words).c_str() : "-", it,
+            std::printf("  %4d %4lld %-9s %10s | %8.2f      %6.2f /%6.2f | %8.2f (%6.2f) / %6.2f\n",
+                        wire, (long long)M, f ? "one-read" : "two-read",
+                        f ? fmt(wire ? "%d chunks" : "%d words", words).c_str() : "-", it,
                         a.ar_us, b.ar_us, a.late_ar_us, a.late_ar_us - b.late_ar_us, b.late_ar_us);
         }
         const double d_it = std::max(rk[0].res[mi][1].iter_us, rk[1].res[mi][1].iter_us) -
                             std::max(rk[0].res[mi][0].iter_us, rk[1].res[mi][0].iter_us);
         const double d_late = rk[1].res[mi][1].late_ar_us - rk[1].res[mi][0].late_ar_us;
-        std::printf("  %4lld one-read - two-read: %+.2f us an iteration (%+.1f %%), the late rank's write "
-                    "%+.2f us\n", (long long)M, d_it,
+        std::printf("  %4d %4lld one-read - two-read: %+.2f us an iteration (%+.1f %%), the late rank's write "
+                    "%+.2f us\n", wire, (long long)M, d_it,
                     100.0 * d_it / std::max(rk[0].res[mi][0].iter_us, rk[1].res[mi][0].iter_us), d_late);
         gain_sum += d_it;
         ++gain_n;
     }
     if (gain_n)
-        std::printf("\n  RESULT ar1r %s: one-read - two-read %+.2f us an iteration on average over %d row counts\n",
+        std::printf("\n  RESULT ar1r %s: one-read - two-read %+.2f us an iteration on average over %d cells\n",
                     gain_sum < 0 ? "FASTER" : "NOT FASTER", gain_sum / gain_n, gain_n);
 }
 
@@ -28048,9 +28149,12 @@ static void device_phase(const Plugin& pl) {
             ar_hc_write_case(pl, devs, n.c_str(), std::strstr(base, "4rank") ? 4 : 2,
                              std::strstr(base, "gather") != nullptr);
             /* MAINLOBE ar2: the same row with RADIANCE_AR_ONEREAD's kernel on both ranks, then on
-             * one rank beside the two-read kernel on the other, each way. */
-            if (!std::strcmp(base, "ar_hc_write") && pl.pin_ar1r_here)
+             * one rank beside the two-read kernel on the other, each way; then the rotated wire's
+             * one-read form against today's kernel. */
+            if (!std::strcmp(base, "ar_hc_write") && pl.pin_ar1r_here) {
                 for (int mode : { 1, 2, 3 }) ar_hc_write_case(pl, devs, n.c_str(), 2, false, mode);
+                ar_hc_write_wire6_1r(pl, devs, n.c_str());
+            }
         }
     }
     /* The wide rows at every width are dispatched above and skip themselves, naming the width
@@ -28183,12 +28287,14 @@ static void usage(void) {
                 "             workgroups, on lane 0 ordered and beside (any-order), and with `extra`\n"
                 "             (2) waiting streams; iteration and bracketed per-op times. Skips on one\n"
                 "             card. Run with GPU_MAX_HW_QUEUES=8.\n"
-                "  --perfar1r [iters] [M,M,..] [MB]:  MAINLOBE ar2, two cards: RADIANCE_AR_ONEREAD's\n"
-                "             ar_hc_write_host against the two-read kernel at n 2560, hc 4 and each M\n"
-                "             (1,4,8,16,25,32): both forms' bytes from the same inputs, then the write\n"
-                "             behind a short kernel on both ranks at once (iteration and bracketed us)\n"
-                "             and with rank 1 late by an MB (8) read (the late rank's write: nothing\n"
-                "             to wait for). Skips on one card. Run with GPU_MAX_HW_QUEUES=8.\n"
+                "  --perfar1r [iters] [M,M,..] [MB] [M6,..]:  MAINLOBE ar2, two cards:\n"
+                "             RADIANCE_AR_ONEREAD's ar_hc_write_host against the two-read kernel at\n"
+                "             n 2560, hc 4 and each M (1,4,8,16,25,32) on the exact wire and each M6\n"
+                "             (32) on the rotated one (\"-\": none): both forms' bytes from the same\n"
+                "             inputs, then the write behind a short kernel on both ranks at once\n"
+                "             (iteration and bracketed us) and with rank 1 late by an MB (8) read (the\n"
+                "             late rank's write: nothing to wait for). Skips on one card. Run with\n"
+                "             GPU_MAX_HW_QUEUES=8.\n"
                 "  --perfhc M [iters]:  hc_read_e4m3 at Qwen3.8-Flash-Next's shape and M rows, every\n"
                 "             prefill-tile form (PF2 from M=512) compared byte for byte and timed\n"
                 "             as one op each;\n"
@@ -28338,6 +28444,7 @@ int main(int argc, char** argv) {
     bool ar1r_on = false;                       /* MAINLOBE ar2 --perfar1r */
     int ar1r_it = 2000;
     const char* ar1r_ms = nullptr;
+    const char* ar1r_ms6 = nullptr;
     double ar1r_mb = 8.0;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--real")) {
@@ -28481,6 +28588,7 @@ int main(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar1r_it = (int)std::strtol(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar1r_ms = argv[++i];
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar1r_mb = std::strtod(argv[++i], nullptr);
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar1r_ms6 = argv[++i];
         } else if (!std::strcmp(argv[i], "--perfmhcpre")) {
             /* mhc_pre and mhc_post at GLM's shape, 16-byte rows against pitched ones. */
             if (i + 1 >= argc) { usage(); return 2; }
@@ -28706,21 +28814,29 @@ int main(int argc, char** argv) {
 #ifdef RAD_HAVE_HIP
         ar1rp::Opts o;
         o.iters = ar1r_it > 0 ? ar1r_it : 2000;
-        if (ar1r_ms) {
-            o.ms.clear();
-            for (const char* p = ar1r_ms; *p;) {
+        /* "M,M,..." or "-" for none */
+        auto parse_ms = [](const char* v, std::vector<int64_t>* out) -> bool {
+            out->clear();
+            if (!std::strcmp(v, "-") || !std::strcmp(v, "none")) return true;
+            for (const char* p = v; *p;) {
                 char* e = nullptr;
                 const long long m = std::strtoll(p, &e, 10);
-                if (e == p || m < 1 || m > 64) { std::fprintf(stderr, "--perfar1r: M is 1..64\n"); return 2; }
-                o.ms.push_back(m);
+                if (e == p || m < 1 || m > 64 || (*e && *e != ',')) return false;
+                out->push_back(m);
                 p = *e == ',' ? e + 1 : e;
-                if (*e && *e != ',') { std::fprintf(stderr, "--perfar1r: M,M,...\n"); return 2; }
             }
+            return true;
+        };
+        if ((ar1r_ms && !parse_ms(ar1r_ms, &o.ms)) || (ar1r_ms6 && !parse_ms(ar1r_ms6, &o.ms6))) {
+            std::fprintf(stderr, "--perfar1r: M,M,... with M in 1..64, or none\n");
+            return 2;
         }
+        for (int64_t m : o.ms6)
+            if (m * 2560 % 64) { std::fprintf(stderr, "--perfar1r: the rotated wire takes whole groups\n"); return 2; }
         o.delay_mb = ar1r_mb > 0.0 && ar1r_mb <= 64.0 ? ar1r_mb : 8.0;
         ar1r_perf(pl, o);
 #else
-        (void)ar1r_it; (void)ar1r_ms; (void)ar1r_mb;
+        (void)ar1r_it; (void)ar1r_ms; (void)ar1r_ms6; (void)ar1r_mb;
         skip("--perfar1r", "built without HIP");
 #endif
         return g_fail ? 1 : 0;
