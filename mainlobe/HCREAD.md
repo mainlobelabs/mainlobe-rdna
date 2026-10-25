@@ -650,7 +650,7 @@ the default within the bound, the numbers printed under each line).
 | `libr4d/isa/spin.sh` (`r4d_isa_spin`) | PASS, VOPD on and off: 27 `hc_one_` kernels (10 new), 150 spin loops (36 new; 158 / 44 before R's two waits became one), none with a cache invalidate or clock read |
 | `r4d_selftest.cpp` with HIP (`-Wall -Wextra`) | compiles; its 10 warnings are the existing ones (missing-field initializers and an unused capture in other ops' checks) |
 | host build (gcc 15, HIP off), `ctest -LE 'gpu\|oot\|slow'` | 83 of 86, as the base (images, videos: no FFmpeg; ops_doc: mawk); arch_test PASS (pinned graph and step hashes) |
-| the image's test stage (`build-image.sh`'s command at da081b4 with `--target test`, no load or tag) | 112 of 112 (`ctest -LE 'gpu\|oot'` on the patched LLVM's build; arch_test, `r4d_emu_hcread` and `r4d_isa_spin` among them) |
+| the image's test stage (`build-image.sh`'s command with `--target test`, no load or tag) | 112 of 112 at da081b4 and again at 6c6be7e (`ctest -LE 'gpu\|oot'` on the patched LLVM's build; arch_test, `r4d_emu_hcread` and `r4d_isa_spin` among them) |
 
 ### 10.6 The GPU window (`mainlobe/gpu-tests.sh hcnorm`)
 
