@@ -60,7 +60,9 @@
  *
  * The layer reuses the trunk's working buffers (`attn_qg`, the expert planes, the narrow block
  * input), which are dead once the trunk step is committed; a second set would be 150 MiB. Only
- * the wide stream, the carry, the embedding and the logits path are its own.
+ * the wide stream, the carry, the embedding and the logits path are its own. MAINLOBE
+ * RADIANCE_MTP_TOPK (mtp_topk_switch): at a top-k below the trunk's, the routing planes (`ids`,
+ * `ew`, one row a token and top_k wide) are its own too, which the plugin declares.
  *
  * Invariant: declare this block after the trunk's last op. Declaration order is the buffer
  * planner's liveness (core/build/rad_bufplan.cpp); declared mid-trunk, the head would share bytes
@@ -100,6 +102,26 @@ inline int draft_select_switch() {
     if (!e || !*e || !std::strcmp(e, "0") || !std::strcmp(e, "off")) return 0;
     if (!std::strcmp(e, "1") || !std::strcmp(e, "on")) return 1;
     return -1;
+}
+
+/* MAINLOBE RADIANCE_MTP_TOPK: how many routed experts the head's feed-forward keeps for a row,
+ * read by the plugin at declare, which sets it as the head's MoeFP8::Config::top_k alone. Unset,
+ * empty, `0` or `off` is the checkpoint's (the trunk's); a number from 1 is that many, which the
+ * plugin takes only below the checkpoint's; -1 for anything else, which the plugin reports and
+ * treats as unset.
+ *
+ * The head only proposes. The verify is the trunk, which keeps the checkpoint's top-k and decides
+ * every emitted token: greedy output does not change, and sampled output keeps its distribution
+ * (the accept rule uses the q a draft was drawn from). Fewer experts trade acceptance for a shorter
+ * head pass. The router renormalises the kept weights to sum to one (Config::norm_topk), as it
+ * does over the checkpoint's ten. */
+inline int64_t mtp_topk_switch() {
+    const char* e = std::getenv("RADIANCE_MTP_TOPK");
+    if (!e || !*e || !std::strcmp(e, "0") || !std::strcmp(e, "off")) return 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(e, &end, 10);
+    if (end == e || *end || v < 1) return -1;
+    return (int64_t)v;
 }
 
 struct MtpHcBlock {

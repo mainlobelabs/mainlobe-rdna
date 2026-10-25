@@ -232,6 +232,11 @@ struct Model {
     /* MAINLOBE sampled drafts: the wide rerank chain (rad_block_mtp_hc.h, Wire::sidx). */
     rad_buf     b_mtp_sidx = 0, b_mtp_sval = 0, b_mtp_spair = 0, b_mtp_sgath = 0;
     int64_t     mtp_sr = 0;
+    /* MAINLOBE RADIANCE_MTP_TOPK (rad_block_mtp_hc.h, mtp_topk_switch): the head's routed top-k
+     * when it is below the checkpoint's, 0 otherwise, and the head's own routing planes
+     * [max_logit_rows, mtp_topk] then (declare). */
+    int64_t     mtp_topk = 0;
+    rad_buf     b_mtp_eids = 0, b_mtp_ew = 0;
 
     HcEnter   enter;
     HyperConn mixer;            /* the 97th connection: no write half */
@@ -1644,6 +1649,46 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ts.mlp.shared      = nm.ckpt("%s.layers.0.mlp.shared_expert", mpre);
             ts.mlp.shared_gate = nm.ckpt("%s.layers.0.mlp.shared_expert_gate.weight", mpre);
         }
+        /* MAINLOBE RADIANCE_MTP_TOPK (rad_block_mtp_hc.h: mtp_topk_switch): the head's routed
+         * top-k alone, below the checkpoint's. The trunk's blocks keep the checkpoint's, so the
+         * verify is unchanged; only the head's router, sort, experts and gathering write are
+         * declared at the lower top-k. The head then routes into planes of its own: a routing
+         * plane's row pitch is its declared width (the gathers read the weights' pitch from it,
+         * r4d_rows_pitch), and the trunk's are the checkpoint's top-k wide. They are
+         * max_logit_rows tall, the most rows the head's feed-forward runs (one a drafting
+         * sequence), and declared after every buffer the trunk touches. Unset, nothing here is
+         * declared and the graph is the switch-off one. */
+        {
+            const int64_t mtk = mtp_topk_switch();
+            const long long ne_all = (long long)(m.moecfg.n_expert_all > 0 ? m.moecfg.n_expert_all
+                                                                           : m.moecfg.n_expert);
+            if (mtk > 0 && mtk < m.moecfg.top_k) {
+                m.mtp_topk   = mtk;
+                m.b_mtp_eids = decl_b(b, nm.f("mtp_moe_ids"), RAD_I32, {g.max_logit_rows, mtk});
+                m.b_mtp_ew   = decl_b(b, nm.f("mtp_moe_ew"), g.act_dtype, {g.max_logit_rows, mtk});
+                if (!m.b_mtp_eids || !m.b_mtp_ew) return RAD_E_INVAL;
+                ts.mlp.cfg.top_k = mtk;
+                tw.mlp.ids = m.b_mtp_eids;
+                tw.mlp.ew  = m.b_mtp_ew;
+                rad_note(b, "RADIANCE_MTP_TOPK: the MTP head routes a row to %lld of %lld experts, "
+                            "the trunk to %lld", (long long)mtk, ne_all, (long long)m.moecfg.top_k);
+            }
+            if (g.rank == 0 && !ctx->shape_probe) {
+                if (mtk < 0 || mtk > m.moecfg.top_k)
+                    fprintf(stderr, "radiance: qwen4exp: RADIANCE_MTP_TOPK=%s is not a number of "
+                                    "experts from 1 to the checkpoint's %lld: the MTP head routes "
+                                    "as the trunk does\n", std::getenv("RADIANCE_MTP_TOPK"),
+                            (long long)m.moecfg.top_k);
+                else if (m.mtp_topk > 0)
+                    fprintf(stderr, "radiance: qwen4exp: RADIANCE_MTP_TOPK: the MTP head's draft "
+                                    "passes route a row to %lld of %lld experts; the trunk and the "
+                                    "verify keep %lld\n", (long long)m.mtp_topk, ne_all,
+                            (long long)m.moecfg.top_k);
+                else if (mtk > 0)
+                    fprintf(stderr, "radiance: qwen4exp: RADIANCE_MTP_TOPK=%lld is the checkpoint's "
+                                    "own top-k: nothing changes\n", (long long)mtk);
+            }
+        }
 
         /* Set before declare(), as for the trunk: `attn_paged` declares `sel` and `seqused` as
          * reads, which must precede the op. */
@@ -1681,6 +1726,34 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * head's first op, the table is live where the carry is. */
         if (m.op_rope_cs && rad_op_writes(b, m.mtp.op_gather, &m.b_rope_cs, 1) < 0)
             return RAD_E_INVAL;
+        /* MAINLOBE RADIANCE_MTP_TOPK: with routing planes of its own the head's feed-forward
+         * touches buffers no trunk op does, so two planned lives are set as they must be.
+         *   - The trunk's planes: their last declared users were the head's ops that read or
+         *     wrote them, which are declared reading them still, so their lives, and every trunk
+         *     buffer's place in the plan, are the switch-off graph's (arch_test holds the plan).
+         *   - `inj`: the head's mlp connection reads it in its write, which is issued after the
+         *     block and declared before it, so at one rank that write was its last declared
+         *     reader and a buffer of the block's alone (the head's planes) could take its bytes.
+         *     The carry, declared after the block, reads it too (at two ranks the gathering write
+         *     already does). */
+        if (m.mtp_topk > 0) {
+            const MoeFP8&    hm = m.mtp.mlp;
+            const HyperConn& hh = m.mtp.hc_mlp;
+            auto last = [](std::initializer_list<rad_op> v) {
+                rad_op h = 0;
+                for (const rad_op o : v) h = o > h ? o : h;
+                return h;
+            };
+            const rad_op ids_at = last({ hm.op_topk, hm.op_scatter, hm.op_topk_scatter,
+                                         hm.op_router_fused, hm.op_sigmoid_scatter });
+            const rad_op ew_at  = last({ hm.op_topk, hm.op_topk_scatter, hm.op_router_fused,
+                                         hm.op_sigmoid_scatter, hm.op_gather, hm.op_dec_down,
+                                         hh.op_ar_gather_write, hh.op_ar_gather_write6 });
+            if (!ids_at || !ew_at || rad_op_reads(b, ids_at, &m.b_eids, 1) < 0 ||
+                rad_op_reads(b, ew_at, &m.b_ew, 1) < 0 ||
+                rad_op_reads(b, m.mtp.op_carry, &m.b_inj, 1) < 0)
+                return RAD_E_INVAL;
+        }
         m.have_mtp = true;
 
         /* Serial drafter: `max_spec` dependent passes, each embedding the last one's proposal.

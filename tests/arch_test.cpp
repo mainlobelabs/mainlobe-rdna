@@ -14,6 +14,7 @@
 
 #include "rad_builder.h"
 #include "rad_device.h"
+#include "rad_format.h"   /* RAD_ALIGN_SUB, the buffer plan's alignment */
 #include "rad_runtime.h"
 
 #include <algorithm>
@@ -11041,4 +11042,601 @@ TEST(flashnext_a_spanned_prefill_runs_a_pass_at_a_time_with_its_all_reduces_besi
             CHECK_EQ(ar_overlap, ar - 1);
             CHECK(!c.joins.empty());
         }
+}
+
+/* ==================================================================== MAINLOBE RADIANCE_MTP_TOPK */
+namespace {
+
+/* Every buffer's arena offset, by name, as core/build/rad_bufplan.cpp's plan_buffers packs them:
+ * PERSIST and DERIVED at the bottom in declaration order; then the transients, largest first (ties
+ * by planned start, then declaration), each at the lowest 256-byte offset clear of every placed
+ * buffer whose planned life (liveness) overlaps its own; the host domain apart, from 0. */
+std::map<std::string, int64_t> plan_offsets(const RadBuilder& b) {
+    struct Item {
+        rad_buf h;
+        int64_t bytes;
+        int32_t lo, hi;
+        int64_t off;
+    };
+    const std::vector<Live> L = liveness(b);
+    const int64_t A = (int64_t)RAD_ALIGN_SUB;
+    auto up = [A](int64_t v) { return (v + A - 1) / A * A; };
+    std::map<std::string, int64_t> at;
+    std::vector<Item> tr, host;
+    int64_t fixed = 0;
+    for (rad_buf h = 1; h <= (rad_buf)b.bufs.size(); ++h) {
+        const RadBufDecl& d = b.bufs[h - 1].d;
+        int64_t n = 1;
+        for (uint32_t i = 0; i < d.rank; ++i) n *= d.shape[i];
+        const Item it{ h, up(rad_dtype_bytes(d.dtype, n)), L[h].lo, L[h].hi, -1 };
+        if (d.domain == RAD_DOMAIN_HOST) host.push_back(it);
+        else if (d.kind == RAD_BUF_TRANSIENT) tr.push_back(it);
+        else { at[b.bufs[h - 1].name] = fixed; fixed = up(fixed + it.bytes); }
+    }
+    auto pack = [&](std::vector<Item>& v, int64_t base) {
+        std::sort(v.begin(), v.end(), [](const Item& x, const Item& y) {
+            if (x.bytes != y.bytes) return x.bytes > y.bytes;
+            if (x.lo != y.lo) return x.lo < y.lo;
+            return x.h < y.h;
+        });
+        for (Item& it : v) {
+            std::vector<std::pair<int64_t, int64_t>> occ;
+            for (const Item& p : v)
+                if (p.off >= 0 && p.lo <= it.hi && it.lo <= p.hi)
+                    occ.emplace_back(p.off, p.off + p.bytes);
+            std::sort(occ.begin(), occ.end());
+            int64_t o = 0;
+            for (const auto& [s, e] : occ) {
+                if (s >= o + it.bytes) break;
+                o = std::max(o, up(e));
+            }
+            it.off = o;
+            at[b.bufs[it.h - 1].name] = base + o;
+        }
+    };
+    pack(tr, fixed);
+    pack(host, 0);
+    return at;
+}
+
+/* Two buffer declarations alike in every field (the derivation by its text). */
+bool same_decl(const RadBufDecl& x, const RadBufDecl& y) {
+    if (x.dtype != y.dtype || x.rank != y.rank || x.kind != y.kind || x.domain != y.domain ||
+        x.kv != y.kv || std::string(x.derive ? x.derive : "") != std::string(y.derive ? y.derive : ""))
+        return false;
+    for (uint32_t d = 0; d < x.rank; ++d)
+        if (x.shape[d] != y.shape[d]) return false;
+    return true;
+}
+
+std::string bname(const RadBuilder& b, rad_buf h) {
+    return h && h <= b.bufs.size() ? b.bufs[h - 1].name : std::string("?");
+}
+
+/* One launch as text, to compare two declares' steps: the op with its declared parameters, its
+ * row count and lane, and every operand by kind, buffer or weight name, offset, rows and columns
+ * (a raw operand by the buffer it points into, if any, and where; a kit's own array by dtype). */
+std::string launch_text(const RadBuilder& b, const RecIssue& r) {
+    const RecOp* o = b.op_of(r.op);
+    std::string s = o ? o->op : std::string("<null>");
+    if (o)
+        for (const RecParam& p : o->p)
+            s += " " + p.key + "=" + std::to_string(p.ival) + ":" + std::to_string(p.ihi) + ":" +
+                 std::to_string(p.dval) + p.sval;
+    s += " n" + std::to_string(r.n) + " lane" + std::to_string(r.lane);
+    for (const RadOperand& d : r.opd) {
+        std::string what;
+        if (d.kind == RAD_OPK_BUF) {
+            what = bname(b, d.handle);
+        } else if (d.kind == RAD_OPK_WEIGHT || d.kind == RAD_OPK_WTAB) {
+            what = d.handle && d.handle <= b.weights.size() ? b.weights[d.handle - 1].name : "?";
+        } else if (d.kind == RAD_OPK_RAW) {
+            const rad_buf h = fake_buf_of(d.raw, b.bufs.size());
+            what = h ? "raw " + bname(b, h) + "+" +
+                           std::to_string((uintptr_t)d.raw - (uintptr_t)rad_buf_ptr(nullptr, h))
+                     : "raw dtype " + std::to_string(d.dtype);
+        } else {
+            what = std::to_string(d.handle);
+        }
+        s += " [" + std::to_string(d.kind) + " " + what + " " + std::to_string(d.offset) + " " +
+             std::to_string(d.rows) + " " + std::to_string(d.cols) + "]";
+    }
+    return s;
+}
+
+std::vector<std::string> launch_texts(const RadBuilder& b, const RadCtx& c) {
+    std::vector<std::string> v;
+    for (const RecIssue& r : c.issues) v.push_back(launch_text(b, r));
+    return v;
+}
+
+/* The routing planes the trunk declares and the head's own under the switch. */
+const char* const kTrunkIds = "moe_ids";
+const char* const kTrunkEw  = "moe_ew";
+const char* const kHeadIds  = "mtp_moe_ids";
+const char* const kHeadEw   = "mtp_moe_ew";
+
+/* A head op of `on` against the same op of `off`: the same op and weights, a parameter list that
+ * differs at most in `top_k` (k0 to k) and a ranged `M`'s bound (`routed` set where it does), the
+ * trunk's routing planes swapped for the head's, and past `off`'s reads only the plugin's
+ * liveness reads (the trunk's planes and `inj`), counted in `extra`. */
+bool head_op_at(const RadBuilder& off, const RecOp& a, const RadBuilder& on, const RecOp& z,
+                int64_t k0, int64_t k, bool* routed, int* extra) {
+    *routed = false;
+    if (a.op != z.op || a.p.size() != z.p.size() || a.w.size() != z.w.size()) return false;
+    for (size_t i = 0; i < a.w.size(); ++i)
+        if (wname(off, a.w[i]) != wname(on, z.w[i])) return false;
+    for (size_t i = 0; i < a.p.size(); ++i) {
+        const RecParam& x = a.p[i];
+        const RecParam& y = z.p[i];
+        if (x.key != y.key || x.kind != y.kind) return false;
+        if (x.key == "top_k") {
+            if (x.ival != k0 || y.ival != k) return false;
+            *routed = true;
+            continue;
+        }
+        if (x.kind == RAD_P_RANGE && x.key == "M" && x.ival == y.ival) {
+            *routed = *routed || x.ihi != y.ihi;
+            continue;
+        }
+        if (x.ival != y.ival || x.ihi != y.ihi || x.dval != y.dval || x.sval != y.sval) return false;
+    }
+    auto same_plane = [&](rad_buf u, rad_buf v) {
+        const std::string p = bname(off, u), q = bname(on, v);
+        return (p == kTrunkIds && q == kHeadIds) || (p == kTrunkEw && q == kHeadEw) ||
+               (p == q && p != kTrunkIds && p != kTrunkEw);
+    };
+    if (a.writes.size() != z.writes.size() || z.reads.size() < a.reads.size()) return false;
+    for (size_t i = 0; i < a.writes.size(); ++i)
+        if (!same_plane(a.writes[i], z.writes[i])) return false;
+    for (size_t i = 0; i < a.reads.size(); ++i)
+        if (!same_plane(a.reads[i], z.reads[i])) return false;
+    for (size_t i = a.reads.size(); i < z.reads.size(); ++i) {
+        const std::string q = bname(on, z.reads[i]);
+        if (q != kTrunkIds && q != kTrunkEw && q != "hc_inj") return false;
+        ++*extra;
+    }
+    return true;
+}
+
+/* Two launches of one op, the second from the declare at top-k `k` (head_op_at): the same operand
+ * kinds, the head's routing planes for the trunk's, and each operand's rows (and the launch's)
+ * equal or k / k0 of the first's. */
+bool launch_at(const RadBuilder& off, const RecIssue& a, const RadBuilder& on, const RecIssue& z,
+               int64_t k0, int64_t k) {
+    auto rows_ok = [&](int64_t x, int64_t y) { return x == y || x * k == y * k0; };
+    if (!rows_ok(a.n, z.n) || a.lane != z.lane || a.opd.size() != z.opd.size()) return false;
+    for (size_t i = 0; i < a.opd.size(); ++i) {
+        const RadOperand& x = a.opd[i];
+        const RadOperand& y = z.opd[i];
+        if (x.kind != y.kind || x.cols != y.cols || !rows_ok(x.rows, y.rows)) return false;
+        if (x.kind != RAD_OPK_BUF) continue;
+        const std::string p = bname(off, x.handle), q = bname(on, y.handle);
+        const bool plane = (p == kTrunkIds && q == kHeadIds) || (p == kTrunkEw && q == kHeadEw);
+        if (!plane && p != q) return false;
+        if (x.offset != y.offset && !(x.offset * k == y.offset * k0)) return false;
+    }
+    return true;
+}
+
+/* The encodings of a served Flash-Next container (qwen4exp-w4nl64-i8-hc8m.recipe): codebook
+ * experts at an E4M3 scale a 64 of K, int8 trunk and shared linears, the QSA projection plain, and
+ * layer 1 keeping experts 3 and 10 plain; with `head_plain` the head's layer (8 here) keeps 5 and 12
+ * plain too (R0's keeps none). Without `codebook`, only the 2-bit draft head's: block fp8
+ * experts. */
+void mtp_topk_encs(RadBuilder& b, bool codebook, bool head_plain) {
+    b.encs = { { "draft_head", u2_head() } };
+    if (!codebook) return;
+    const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    RadEncoding cb;
+    rad_enc_clear(&cb);
+    rad_enc_copy_str(cb.scheme, "affine");
+    rad_enc_copy_str(cb.transform, "fwht128");
+    rad_enc_add_plane(&cb, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&cb, "scale", RAD_F8E4M3, 1, 64);
+    rad_enc_add_plane(&cb, "scale.1", RAD_F32, 0, 0);
+    rad_enc_add_table(&cb, "table", RAD_F32, 1, 16);
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    b.encs.push_back({ "qsa_qk", plain });
+    for (const char* n : { "blk.1.ffn_gate_up_exps.3.weight", "blk.1.ffn_down_exps.3.weight",
+                           "blk.1.ffn_gate_up_exps.10.weight", "blk.1.ffn_down_exps.10.weight" })
+        b.encs.push_back({ n, plain });
+    if (head_plain)
+        for (const char* n : { "blk.8.ffn_gate_up_exps.5.weight", "blk.8.ffn_down_exps.5.weight",
+                               "blk.8.ffn_gate_up_exps.12.weight", "blk.8.ffn_down_exps.12.weight" })
+            b.encs.push_back({ n, plain });
+    for (const char* t : { "attn_qg.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                           "ssm_inz.weight", "ssm_out.weight", "ffn_gate_up_shexp.weight",
+                           "ffn_down_shexp.weight" })
+        b.encs.push_back({ t, i8 });
+    b.encs.push_back({ "ffn_gate_up_exps", cb });
+    b.encs.push_back({ "ffn_down_exps", cb });
+}
+
+/* An engine step's passes for the switch test: a decode of four rows, a prompt chunk, and a verify
+ * of four sequences (16 rows) with the head's history pass and rounds 2 and 3. */
+struct MtpTopkSteps {
+    std::vector<std::unique_ptr<Kit>> k;
+    std::vector<std::unique_ptr<RadCtx>> dec, chunk, draft;
+};
+MtpTopkSteps mtp_topk_steps(RadBuilder& b, int rank, int world) {
+    MtpTopkSteps s;
+    s.k.push_back(kit(b, { 1, 1, 1, 1 }, {}));
+    s.k.push_back(kit(b, {}, { 64 }, 300));
+    s.k.push_back(kit(b, std::vector<int>(4, 4), {}));
+    s.k.push_back(history_pass(b, *s.k[2]));
+    s.k.push_back(round_pass(b, 4, 2));
+    s.k.push_back(round_pass(b, 4, 3));
+    s.dec   = run_passes(b, qwen4exp_fp8::step, { s.k[0].get() }, rank, world);
+    s.chunk = run_passes(b, qwen4exp_fp8::step, { s.k[1].get() }, rank, world);
+    s.draft = run_passes(b, qwen4exp_fp8::step,
+                         { s.k[2].get(), s.k[3].get(), s.k[4].get(), s.k[5].get() }, rank, world);
+    return s;
+}
+
+}  /* namespace */
+
+/* MAINLOBE RADIANCE_MTP_TOPK (rad_block_mtp_hc.h: mtp_topk_switch; qwen4exp_fp8.cpp declare).
+ * `6` declares the MTP head's routed feed-forward at top-6 alone, normalised: its router (the
+ * fused one and the separate top-k and sort it stands in for), both expert GEMMs and their
+ * quantiser, the protected experts' pair where the head keeps some, its gather and the reducing
+ * write that takes it, and under RADIANCE_MOE_FUSED its two launches, over routing planes of its
+ * own (six wide, max_logit_rows tall). Every trunk op is the switch-off one and still says top-10;
+ * every buffer a trunk op touches keeps its planned arena offset; decode, a prompt chunk and the
+ * verify launch exactly the switch-off kernels; the head's passes launch the switch-off ops in
+ * order, the routed ones at six slots a row on the head's planes and everything else as it was.
+ * Unset, empty, `0`, `off`, the checkpoint's `10`, above it, and not a number: the switch-off
+ * graph and launches. A sizing declare names the same buffers with only rows smaller. Every pass
+ * lints clean. At one and two ranks; block-fp8 experts, and the served codebook form with and
+ * without the fused pair and with plain experts in the head. */
+TEST(flashnext_mtp_topk_routes_only_the_heads_draft_passes_at_a_lower_top_k) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const int64_t k0 = 10, k = 6;
+    struct Form { bool codebook, fused, head_plain; };
+    for (const Form f : { Form{ false, false, false }, Form{ true, true, false },
+                          Form{ true, false, true }, Form{ true, true, true } })
+        for (int world : { 1, 2 })
+            for (int rank = 0; rank < world; ++rank) {
+                /* With plain experts in the head, at one rank, the switch-off graph lints dirty:
+                 * `inj`'s last declared reader is the head's connection write, declared before
+                 * the block, so the plain experts' planes may take its bytes (the plugin's note
+                 * under RADIANCE_MTP_TOPK). The served head keeps none, at two ranks. */
+                if (f.head_plain && world == 1) continue;
+                RadBuildCtx ctx = q4_ctx(rank, world);
+                ScopedEnv fused("RADIANCE_MOE_FUSED", f.fused ? "1" : nullptr);
+                RadBuilder off, on;
+                mtp_topk_encs(off, f.codebook, f.head_plain);
+                mtp_topk_encs(on, f.codebook, f.head_plain);
+                /* A step runs on the model its declare left (g_model), so each declare's steps
+                 * are run right after it. */
+                {
+                    ScopedEnv e("RADIANCE_MTP_TOPK", nullptr);
+                    REQUIRE_EQ(qwen4exp_fp8::declare(&off, &meta, &ctx), RAD_OK);
+                }
+                const rad_op h_off = qwen4exp_fp8::g_model[rank].mtp.op_gather;
+                CHECK_EQ(qwen4exp_fp8::g_model[rank].mtp_topk, (int64_t)0);
+                const MtpTopkSteps so = mtp_topk_steps(off, rank, world);
+                {
+                    ScopedEnv e("RADIANCE_MTP_TOPK", "6");
+                    REQUIRE_EQ(qwen4exp_fp8::declare(&on, &meta, &ctx), RAD_OK);
+                }
+                const MtpTopkSteps sz = mtp_topk_steps(on, rank, world);
+                const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+                REQUIRE(m.have_mtp);
+                CHECK_EQ(m.mtp_topk, k);
+                CHECK_EQ(m.moecfg.top_k, k0);
+                CHECK_EQ(m.mtp.mlp.c.top_k, k);
+                CHECK_EQ(m.mtp.mlp.c.norm_topk, 1);
+                for (const auto& l : m.layers) CHECK_EQ(l.mlp.c.top_k, k0);
+                CHECK_EQ(m.mtp.mlp.w.ids, m.b_mtp_eids);
+                CHECK_EQ(m.mtp.mlp.w.ew, m.b_mtp_ew);
+                CHECK_EQ(m.mtp.mlp.prot.empty(), !f.head_plain);
+                CHECK_EQ(m.mtp.mlp.dec_rows > 0, f.fused);
+                CHECK_EQ(m.mtp.hc_mlp.moe_fused_rows, m.mtp.mlp.dec_rows);
+                CHECK(noted(on, "RADIANCE_MTP_TOPK"));
+                /* The head's own planes, after every buffer the trunk declares. */
+                const RecBuf* ids = find_b(on, kHeadIds);
+                const RecBuf* ew  = find_b(on, kHeadEw);
+                REQUIRE(ids != nullptr && ew != nullptr);
+                CHECK_EQ(ids->d.rank, 2u);
+                CHECK_EQ(ids->d.shape[0], m.g.max_logit_rows);
+                CHECK_EQ(ids->d.shape[1], k);
+                CHECK_EQ(ids->d.dtype, (uint32_t)RAD_I32);
+                CHECK_EQ(ew->d.shape[0], m.g.max_logit_rows);
+                CHECK_EQ(ew->d.shape[1], k);
+                CHECK_EQ(ew->d.dtype, find_b(on, kTrunkEw)->d.dtype);
+                CHECK_EQ(ids->d.kind, (int)RAD_BUF_TRANSIENT);
+                CHECK_EQ(ew->d.kind, (int)RAD_BUF_TRANSIENT);
+                CHECK(find_b(off, kHeadIds) == nullptr && find_b(off, kHeadEw) == nullptr);
+                CHECK_EQ(on.bufs.size(), off.bufs.size() + 2);
+                const rad_op h0 = m.mtp.op_gather;
+                REQUIRE(h0 != 0);
+                CHECK_EQ(h0, h_off);
+                /* The buffers a trunk op touches. */
+                std::set<std::string> trunk;
+                for (size_t i = 0; i + 1 < (size_t)h0; ++i)
+                    for (const auto* v : { &off.ops[i].reads, &off.ops[i].writes })
+                        for (rad_buf x : *v) trunk.insert(bname(off, x));
+                REQUIRE(trunk.size() > 20);
+                CHECK(trunk.count(kTrunkIds) && trunk.count(kTrunkEw));
+                /* Every buffer as it was, but for the head's own planes of a row a routed slot
+                 * (its plain experts'), k / k0 as tall. */
+                for (const RecBuf& x : off.bufs) {
+                    const RecBuf* y = find_b(on, x.name);
+                    REQUIRE(y != nullptr);
+                    if (same_decl(x.d, y->d)) continue;
+                    CHECK(f.head_plain && !trunk.count(x.name));
+                    RadBufDecl s = x.d;
+                    s.shape[0] = x.d.shape[0] * k / k0;
+                    CHECK(same_decl(s, y->d));
+                }
+                /* The trunk's planes live where they did, and `inj` across the head's block. */
+                {
+                    const std::vector<Live> lo = liveness(off), lz = liveness(on);
+                    const rad_buf io = (rad_buf)(find_b(off, kTrunkIds) - off.bufs.data()) + 1;
+                    const rad_buf iz = (rad_buf)(find_b(on, kTrunkIds) - on.bufs.data()) + 1;
+                    const rad_buf eo = (rad_buf)(find_b(off, kTrunkEw) - off.bufs.data()) + 1;
+                    const rad_buf ez = (rad_buf)(find_b(on, kTrunkEw) - on.bufs.data()) + 1;
+                    CHECK(lz[iz].lo == lo[io].lo && lz[iz].hi == lo[io].hi);
+                    CHECK(lz[ez].lo == lo[eo].lo && lz[ez].hi == lo[eo].hi);
+                    CHECK(lz[m.b_inj].hi >= lz[m.b_mtp_eids].hi);
+                    CHECK(lz[m.b_inj].hi >= lz[m.b_mtp_ew].hi);
+                }
+
+                /* The graph: the trunk's ops exactly, then the head's, the routed ones at top-6. */
+                REQUIRE_EQ(on.ops.size(), off.ops.size());
+                int trunk_k = 0, head_k = 0, routed = 0, extra = 0;
+                for (size_t i = 0; i < on.ops.size(); ++i) {
+                    const RecOp& a = off.ops[i];
+                    const RecOp& z = on.ops[i];
+                    const bool head = (rad_op)(i + 1) >= h0;
+                    const long long tk = pint(&z, "top_k");
+                    if (tk >= 0) ++(head ? head_k : trunk_k);
+                    if (tk >= 0) CHECK_EQ(tk, head ? (long long)k : (long long)k0);
+                    bool same = a.op == z.op && a.w.size() == z.w.size() &&
+                                a.resolved == z.resolved && a.p.size() == z.p.size();
+                    for (size_t j = 0; same && j < a.p.size(); ++j)
+                        same = a.p[j].key == z.p[j].key && a.p[j].ival == z.p[j].ival &&
+                               a.p[j].ihi == z.p[j].ihi && a.p[j].dval == z.p[j].dval &&
+                               a.p[j].sval == z.p[j].sval;
+                    for (size_t j = 0; same && j < a.w.size(); ++j)
+                        same = wname(off, a.w[j]) == wname(on, z.w[j]);
+                    if (same && a.reads.size() == z.reads.size() &&
+                        a.writes.size() == z.writes.size()) {
+                        for (size_t j = 0; same && j < a.reads.size(); ++j)
+                            same = bname(off, a.reads[j]) == bname(on, z.reads[j]);
+                        for (size_t j = 0; same && j < a.writes.size(); ++j)
+                            same = bname(off, a.writes[j]) == bname(on, z.writes[j]);
+                    } else {
+                        same = false;
+                    }
+                    if (!head) {
+                        if (!same)
+                            fprintf(stderr, "    trunk op %zu '%s' differs under the switch\n", i,
+                                    z.op.c_str());
+                        CHECK(same);
+                        for (const auto* v : { &z.reads, &z.writes })
+                            for (rad_buf x : *v)
+                                CHECK(bname(on, x) != kHeadIds && bname(on, x) != kHeadEw);
+                        continue;
+                    }
+                    if (same) continue;
+                    bool r = false;
+                    const bool ok = head_op_at(off, a, on, z, k0, k, &r, &extra);
+                    if (!ok)
+                        fprintf(stderr, "    head op %zu '%s' differs past its top-k\n", i,
+                                z.op.c_str());
+                    CHECK(ok);
+                    routed += r;
+                }
+                /* The trunk's two planes on their last head users, and `inj` on the carry. */
+                CHECK_EQ(extra, 3);
+                /* At least the router (fused, and the top-k and sort pair it stands in for), the
+                 * gate_up, the routed quantiser and the down, and the gather. */
+                CHECK(head_k >= 7);
+                CHECK(trunk_k >= 7 * (int)m.layers.size());
+                CHECK(routed >= head_k);
+                for (const char* op : { "router_gemm_topk_scatter", "router_topk_scatter" }) {
+                    const RecOp* r = nullptr;
+                    for (size_t i = (size_t)h0 - 1; i < on.ops.size(); ++i)
+                        if (on.ops[i].op == op) r = &on.ops[i];
+                    REQUIRE(r != nullptr);
+                    CHECK_EQ(pint(r, "top_k"), (long long)k);
+                    CHECK_EQ(pint(r, "norm"), 1LL);
+                    CHECK(std::find(r->writes.begin(), r->writes.end(), m.b_mtp_eids) !=
+                          r->writes.end());
+                    CHECK(std::find(r->writes.begin(), r->writes.end(), m.b_mtp_ew) !=
+                          r->writes.end());
+                }
+                if (world == 2) {
+                    const RecOp* g = on.op_of(m.mtp.hc_mlp.op_ar_gather_write);
+                    REQUIRE(g != nullptr);
+                    CHECK_EQ(pint(g, "top_k"), (long long)k);
+                    CHECK_EQ(m.mtp.hc_mlp.gsrc.ew, m.b_mtp_ew);
+                    CHECK_EQ(m.mtp.hc_mlp.gsrc.top_k, k);
+                }
+                if (f.fused) {
+                    CHECK_EQ(pint(on.op_of(m.mtp.mlp.op_dec_up), "top_k"), (long long)k);
+                    CHECK_EQ(pint(on.op_of(m.mtp.mlp.op_dec_down), "top_k"), (long long)k);
+                    CHECK_EQ(pint(on.op_of(m.layers[1].mlp.op_dec_down), "top_k"), (long long)k0);
+                }
+                if (f.head_plain) {
+                    CHECK_EQ(pint(on.op_of(m.mtp.mlp.op_pgu), "top_k"), (long long)k);
+                    CHECK_EQ(pint(on.op_of(m.mtp.mlp.op_pdn), "top_k"), (long long)k);
+                }
+
+                /* The plan: every buffer a trunk op touches is where it was. The head's own
+                 * buffers are not held to it where the head keeps plain experts: their gate_up
+                 * plane is a routed slot a row, so it shrinks with the top-k. */
+                if (!f.head_plain) {
+                    const auto po = plan_offsets(off), pz = plan_offsets(on);
+                    int moved = 0;
+                    for (const std::string& n : trunk) {
+                        REQUIRE(po.count(n) && pz.count(n));
+                        if (po.at(n) == pz.at(n)) continue;
+                        if (++moved <= 8)
+                            fprintf(stderr, "    '%s' planned at %lld, under the switch at %lld\n",
+                                    n.c_str(), (long long)po.at(n), (long long)pz.at(n));
+                    }
+                    CHECK_EQ(moved, 0);
+                }
+
+                /* The steps: decode, the prompt chunk and the verify launch exactly the switch-off
+                 * kernels; the head's passes the switch-off ops in order. */
+                CHECK_PASSES(off, so.dec);
+                CHECK_PASSES(off, so.chunk);
+                CHECK_PASSES(off, so.draft);
+                CHECK_PASSES(on, sz.dec);
+                CHECK_PASSES(on, sz.chunk);
+                CHECK_PASSES(on, sz.draft);
+                CHECK(launch_texts(on, *sz.dec[0]) == launch_texts(off, *so.dec[0]));
+                CHECK(launch_texts(on, *sz.chunk[0]) == launch_texts(off, *so.chunk[0]));
+                CHECK(launch_texts(on, *sz.draft[0]) == launch_texts(off, *so.draft[0]));
+                for (size_t p = 1; p < sz.draft.size(); ++p) {
+                    const RadCtx& a = *so.draft[p];
+                    const RadCtx& z = *sz.draft[p];
+                    CHECK(issued_ops(on, z) == issued_ops(off, a));
+                    REQUIRE_EQ(z.issues.size(), a.issues.size());
+                    int routed_n = 0, planes = 0;
+                    for (size_t i = 0; i < z.issues.size(); ++i) {
+                        const RecIssue& x = a.issues[i];
+                        const RecIssue& y = z.issues[i];
+                        for (const RadOperand& d : y.opd)
+                            if (d.kind == RAD_OPK_BUF) {
+                                CHECK(bname(on, d.handle) != kTrunkIds &&
+                                      bname(on, d.handle) != kTrunkEw);
+                                if (d.handle == m.b_mtp_eids || d.handle == m.b_mtp_ew) {
+                                    ++planes;
+                                    CHECK_EQ(d.rows, (int64_t)4);
+                                }
+                            }
+                        const std::string tx = launch_text(off, x), ty = launch_text(on, y);
+                        if (tx == ty) continue;
+                        ++routed_n;
+                        if (!launch_at(off, x, on, y, k0, k))
+                            fprintf(stderr, "    pass %zu launch %zu:\n      off %s\n      on  %s\n",
+                                    p, i, tx.c_str(), ty.c_str());
+                        CHECK(launch_at(off, x, on, y, k0, k));
+                    }
+                    /* The router, the experts and the sum: at least three launches a pass. */
+                    CHECK(routed_n >= 3);
+                    CHECK(planes >= 2);
+                }
+
+                /* A sizing declare names the same buffers, the head's planes included, with only
+                 * rows smaller. */
+                {
+                    RadBuildCtx p = ctx;
+                    p.max_tok = 256;
+                    p.shape_probe = 1;
+                    RadBuilder small;
+                    mtp_topk_encs(small, f.codebook, f.head_plain);
+                    ScopedEnv e("RADIANCE_MTP_TOPK", "6");
+                    REQUIRE_EQ(qwen4exp_fp8::declare(&small, &meta, &p), RAD_OK);
+                    REQUIRE_EQ(small.bufs.size(), on.bufs.size());
+                    for (size_t i = 0; i < on.bufs.size(); ++i) {
+                        const RadBufDecl& x = on.bufs[i].d;
+                        const RadBufDecl& y = small.bufs[i].d;
+                        CHECK_EQ(small.bufs[i].name, on.bufs[i].name);
+                        CHECK_EQ(y.rank, x.rank);
+                        for (uint32_t d = 1; d < x.rank; ++d) CHECK_EQ(y.shape[d], x.shape[d]);
+                        CHECK(y.shape[0] <= x.shape[0]);
+                    }
+                }
+            }
+
+    /* At production's geometry and switches (512 experts, a 4096 budget under a 2048 span, eight
+     * sequences of three drafts, sampled drafts at a support of 64, RADIANCE_DRAFT_SELECT and
+     * RADIANCE_MOE_FUSED, two ranks): every buffer a trunk op touches keeps its planned offset, and
+     * the verify and the head's passes lint clean. */
+    {
+        MetaKV pm(qwen4exp_meta());
+        for (int rank = 0; rank < 2; ++rank) {
+            RadBuildCtx ctx = q4_ctx(rank, 2);
+            ctx.max_tok = 4096;
+            ctx.max_mixed_tok = 2048;
+            ctx.draft_support = 64;
+            ScopedEnv fz("RADIANCE_MOE_FUSED", "1");
+            ScopedEnv ds("RADIANCE_DRAFT_SELECT", "1");
+            RadBuilder off, on;
+            mtp_topk_encs(off, true, false);
+            mtp_topk_encs(on, true, false);
+            {
+                ScopedEnv e("RADIANCE_MTP_TOPK", nullptr);
+                REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&off, pm.meta(), &ctx); }),
+                           RAD_OK);
+            }
+            const rad_op h0 = qwen4exp_fp8::g_model[rank].mtp.op_gather;
+            {
+                ScopedEnv e("RADIANCE_MTP_TOPK", "6");
+                REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&on, pm.meta(), &ctx); }),
+                           RAD_OK);
+            }
+            const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+            REQUIRE(m.mtp.op_xsel != 0);
+            CHECK(m.span_on);
+            CHECK_EQ(m.mtp.mlp.c.n_expert, (int64_t)512);
+            CHECK_EQ(m.mtp.mlp.c.top_k, k);
+            CHECK_EQ(m.mtp.mlp.dec_rows, (int64_t)32);
+            CHECK_EQ(find_b(on, kHeadIds)->d.shape[0], (int64_t)32);
+            REQUIRE_EQ(m.mtp.op_gather, h0);
+            std::set<std::string> trunk;
+            for (size_t i = 0; i + 1 < (size_t)h0; ++i)
+                for (const auto* v : { &off.ops[i].reads, &off.ops[i].writes })
+                    for (rad_buf x : *v) trunk.insert(bname(off, x));
+            const auto po = plan_offsets(off), pz = plan_offsets(on);
+            int moved = 0;
+            for (const std::string& n : trunk) {
+                REQUIRE(po.count(n) && pz.count(n));
+                if (po.at(n) == pz.at(n)) continue;
+                if (++moved <= 8)
+                    fprintf(stderr, "    '%s' planned at %lld, under the switch at %lld\n",
+                            n.c_str(), (long long)po.at(n), (long long)pz.at(n));
+            }
+            CHECK(trunk.size() > 40);
+            CHECK_EQ(moved, 0);
+            const auto ver = kit(on, std::vector<int>(8, 4), {});
+            const auto his = history_pass(on, *ver);
+            const auto r2 = round_pass(on, 8, 2), r3 = round_pass(on, 8, 3);
+            const auto v = run_passes(on, qwen4exp_fp8::step,
+                                      { ver.get(), his.get(), r2.get(), r3.get() }, rank, 2);
+            CHECK_PASSES(on, v);
+            for (size_t p = 1; p < v.size(); ++p) {
+                const auto up = issues_of(on, *v[p], "moe_dec_up");
+                REQUIRE_EQ(up.size(), (size_t)1);
+                CHECK_EQ(pint(on.op_of(up[0]->op), "top_k"), (long long)k);
+            }
+        }
+    }
+
+    /* Off: unset, empty, `0`, `off`, the checkpoint's own top-k, above it, and not a number. */
+    for (int world : { 1, 2 }) {
+        RadBuildCtx ctx = q4_ctx(0, world);
+        RadBuilder off;
+        mtp_topk_encs(off, true, false);
+        {
+            ScopedEnv e("RADIANCE_MTP_TOPK", nullptr);
+            REQUIRE_EQ(qwen4exp_fp8::declare(&off, &meta, &ctx), RAD_OK);
+        }
+        const uint64_t g_off = graph_hash(off);
+        const MtpTopkSteps so = mtp_topk_steps(off, 0, world);
+        for (const char* v : { "", "0", "off", "10", "11", "six", "-2", "6x" }) {
+            RadBuilder b;
+            mtp_topk_encs(b, true, false);
+            {
+                ScopedEnv e("RADIANCE_MTP_TOPK", v);
+                REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }),
+                           RAD_OK);
+            }
+            CHECK_EQ(qwen4exp_fp8::g_model[0].mtp_topk, (int64_t)0);
+            CHECK_EQ(qwen4exp_fp8::g_model[0].mtp.mlp.c.top_k, k0);
+            CHECK_EQ(graph_hash(b), g_off);
+            CHECK(!noted(b, "RADIANCE_MTP_TOPK"));
+            const MtpTopkSteps s = mtp_topk_steps(b, 0, world);
+            for (size_t p = 0; p < s.draft.size(); ++p)
+                CHECK(launch_texts(b, *s.draft[p]) == launch_texts(off, *so.draft[p]));
+            CHECK(launch_texts(b, *s.dec[0]) == launch_texts(off, *so.dec[0]));
+        }
+    }
 }
