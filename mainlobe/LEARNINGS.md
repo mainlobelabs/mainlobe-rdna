@@ -244,6 +244,18 @@ Names used throughout:
   - The tiled i6a8 prefill GEMM is 18-19 % slower than int8 at M=2048.
   - Acceptance moves with the changed text, so judge it over many prompts after the KL gate.
 
+## Conversion speed (2026-10-25)
+
+- **The build image has no OpenBLAS (`LQ_OPENBLAS-NOTFOUND`).** So libquant's GPTQ factorises each trunk Hessian with
+  the single-threaded reference loops (`chol_*_loop`, `inv_from_chol_loop`, O(K³) in doubles).
+  - The INT6 GPTQ conversion ran ~7-10 min a weight on one core: ~10-15 h for 96 weights. OMP_NUM_THREADS did not
+    help, because the parallel sections are tiny.
+  - `radiance-mainlobe:kern4-convert` (`$ML_DATA/convimg/Dockerfile`) is kern4-build plus `libopenblas-dev`,
+    with libquant rebuilt (`RAD_LQ_LAPACK`). The same conversion took **7 min 23 s** on ~45 cores (`CPUS=60`).
+  - The per-weight GPTQ errors are identical, and quant_algo_test passes on the LAPACK path.
+- **Use the convert image for any GPTQ conversion.** To make it permanent, add OpenBLAS to the Dockerfile's build
+  stage, and the runtime library to the runtime stage if that stage ships libquant.
+
 ## Backlog
 
 - Draft-off v2: skip the history pass too, and measure acceptance after resume. v1 (`--draft-live-kv`, which keeps the history
