@@ -530,9 +530,17 @@ if(R4D_EMU_BUILT)
   # (about a minute alone): room past the default budget for a loaded builder.
   set_tests_properties(r4d_emu_moedec PROPERTIES TIMEOUT 600)
   # MAINLOBE: moe_dec_up and moe_dec_down at every row count of their band (1 to 32) at
-  # Flash-Next's 512 experts and top-10: about a minute and a half.
+  # Flash-Next's 512 experts and top-10, and the persistent forms: about two and a half minutes.
   add_test(NAME r4d_emu_moedec_sweep COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_moedec sweep)
   set_tests_properties(r4d_emu_moedec_sweep PROPERTIES LABELS "r4d_emu;slow" TIMEOUT 900)
+  # MAINLOBE moe2: the entries that run blocks on up to 16 OS threads at once (emu_resident) take
+  # the CPUs one at a time, so their jittered forms do not crowd each other out. r4d_emu_hcread
+  # took 113 and 119 s of its 120 s budget in two test stages of the capped builder without moe2
+  # (branch ar2, 2026-10-25) and timed out beside moe2's entries and a second build: room for a
+  # loaded builder, as r4d_emu_moedec's.
+  set_tests_properties(r4d_emu_hcread r4d_emu_moedec r4d_emu_moedec_sweep PROPERTIES
+                       RESOURCE_LOCK r4d_emu_resident_threads)
+  set_tests_properties(r4d_emu_hcread PROPERTIES TIMEOUT 300)
 endif()
 
 # What the emulator cannot show: the card's caches and clock. libr4d/isa/spin.sh reads the gfx1201
