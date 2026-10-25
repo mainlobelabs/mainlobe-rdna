@@ -121,6 +121,10 @@ set(R4D_UNITS
   "r4d_ar_gather_2rank|"
   "r4d_ar_gather_Nrank|"
   "r4d_ar_oneshot_2rank_exact|"
+  # MAINLOBE ar2: the two-rank ar_hc_write with one read of the peer's message
+  # (RADIANCE_AR_ONEREAD); r4d_ar_oneshot_2rank_exact's launcher takes it. A kernel and its launch,
+  # no instance state.
+  "r4d_ar_1r|"
   "r4d_ar_oneshot_2rank_wht6|"
   "r4d_ar_oneshot_Nrank_exact|"
   "r4d_ar_twoshot_Nrank_exact|"

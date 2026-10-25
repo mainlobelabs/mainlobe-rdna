@@ -300,6 +300,29 @@ int  r4d_ar_hc_write_wht6(long peer_scratch, long my_scratch, long peer_flags, l
                           long gate, long gate_ctr);
 int  r4d_ar_max_blocks(void);                                   // the two 2-rank kernels
 void r4d_ar_wht6_dims(int* group, int* bits, int* chunk_elems); // rotated-6-bit payload only
+// MAINLOBE ar2 (r4d_ar_1r.hip; mainlobe/WORKLOG.md, "mainlobe/ar2"): r4d_ar_hc_write's all-reduce
+// and write with one read of the peer's message, every load of a thread in flight at once and the
+// reduce and write from registers; the same protocol, words a block, push layout and check words
+// as the two-read kernel, and the same bytes in y and h. r4d_ar_hc_write takes it while
+// RADIANCE_AR_ONEREAD=1 (r4d_ar_oneread_on) for the shapes it serves. The launch takes
+// r4d_ar_hc_write's geometry as clamped there (`nb` blocks of `nt` threads, `n16` 16-byte words of
+// y, `nbw` the counters' capacity) and returns 0 when launched, 1 for a shape it does not serve (hc
+// other than 2 or 4, more than four words a thread, four in a block over 512: launch the two-read
+// kernel), a negative code on a bad geometry or a failed launch. r4d_ar_hc_write_1r_words is the
+// words a thread at that geometry. r4d_ar_pin_oneread is the tests' switch: 1 on, 0 off, -1 the
+// environment again; r4d_ar_pin_oneread_here the same for the calling thread alone (over the
+// process's), so two rank threads can run one kernel each; r4d_ar_hc_write_1r_count the calling
+// thread's launches of it.
+int  r4d_ar_hc_write_1r_launch(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
+                               long seq_ctrs, long slot_stride16, long y, long inj, long h,
+                               long n16, long n, long hc, long irow, long hrow, long stream,
+                               long nb, long nt, long drain, long acq, long nbw, long gate,
+                               long gate_ctr);
+int  r4d_ar_hc_write_1r_words(long n16, long nb, long nt);
+int  r4d_ar_oneread_on(void);
+void r4d_ar_pin_oneread(int on);
+void r4d_ar_pin_oneread_here(int on);
+long r4d_ar_hc_write_1r_count(void);
 
 // ---- all-gather: one-shot, push, exactly 2 ranks over P2P ----------------------------------
 // The push and per-block flag handshake of r4d_ar_oneshot_2rank_exact, with placement instead of
