@@ -386,8 +386,12 @@ Files:
 | A 4-row read, kernel time | 25.5 µs (engine) | ~13 µs: ~11.5 µs of mixing-weight stream + ~1.5 µs tail (the last pass's products, the mix, the group finisher) |
 | `--perfhc1` at 4 rows | 33.0 µs | ~15 µs (~460 GB/s); 16-17 µs if mix_up and mix_down still interleave |
 | `--perfhc1` at 1 row | 29.6 µs (27.6 one launch, upw 2) | ~14 µs |
-| 1 user, ms a step | 15.1 (hc_read 2.48 on the critical path) | **-1.2 to -1.5 ms (-8 to -10 %)**: ~-12.5 µs on ~97 four-row reads, ~-8 µs on ~6 one-row reads, one dependent launch fewer a read |
+| 1 user, ms a step | 15.1 (hc_read 2.48 on the critical path) | **-1.0 to -1.5 ms (-7 to -10 %)**: -10 to -13 µs of kernel time on ~97 four-row reads, ~-9 µs on ~6 one-row reads, one dependent launch fewer a read (~0.7 µs in the engine, where the step's ~1,190 kernels leave ~0.8 ms of gaps) |
 | 8 users | 30.7 (hc_read ~3.6) | no read below 8 rows (verify 32, MTP passes 8); AUTO's tiles there gave -0.5 % in window A: **~-0.15 ms** |
+
+The gain is kernel time, which should carry into the engine: window A's one-launch tiles saved 5-6 µs a
+read in `--perfhc1` but ~0.2 ms a step, because 3 of those µs a launch are `--perfhc1`'s dependent-launch
+floor (2.14 µs) against the engine's ~0.7 µs.
 | 4 users | 23.6 | the MTP rounds' 4-row reads take the fast form, the verify (16 rows) the tiles: small |
 
 ### 9.4 Exactness evidence (no GPU)
@@ -425,10 +429,11 @@ stopped:
                                         # leaves a core in ~/hcfast-cores), --perfhc1 at M 1 2 4 6 8 32 warm
                                         # and --cold 256 (the last line of each names the fastest form),
                                         # then the catalogue and ctest -L gpu
-    mainlobe/gpu-tests.sh hf-ab         # ~60 min: K KF KF2 K2 (production's flags, R0, production's switches;
-                                        # KF = K + RADIANCE_HC_AUTO=1), T=0 texts of three prompts sent alone,
-                                        # fixed-prompt T=0 cells code u1/u4/u8, story u1/u8 (512 tokens);
-                                        # optional arms P (production's kern4 image), KF0 (no gate), KF4 (upw 4)
+    mainlobe/gpu-tests.sh hf-ab         # ~60 min: K KF KF2 K2 (production's flags and R0; K = kern4's defaults
+                                        # on this image, KF = K + RADIANCE_HC_AUTO=1), T=0 texts of three prompts
+                                        # sent alone, fixed-prompt T=0 cells code u1/u4/u8, story u1/u8 (512
+                                        # tokens); optional arms P (production's kern4 image), KA / KAF
+                                        # (production's switches without / with AUTO), KF0 (no gate), KF4 (upw 4)
     mainlobe/gpu-tests.sh hf-tl         # ~25 min: RADIANCE_TIMELINE of K and KF at 1 and 8 users, critpath.py
 
 The same by hand, as HCREAD §8's commands (DEV, GRP as there):
@@ -445,8 +450,8 @@ The same by hand, as HCREAD §8's commands (DEV, GRP as there):
 2. `--perfhc1`: the fast form under the split launches at 1-7 rows; the expectation is ~15 µs at 4
    rows (>= 450 GB/s). Set the AUTO rule from the "fastest at M" lines if they disagree with the
    built-in one (a different `upw`, or the split launches at some M).
-3. hf-ab: T=0 texts K vs KF IDENTICAL (and P vs K with arm P); KF's ms/step below K's at 1 user by
-   ~1.2-1.5 ms (code-u1, story-u1), not above K's at 4 and 8 users (within 0.3 %). KF2 and K2 repeat
+3. hf-ab: T=0 texts K vs KF IDENTICAL (and P vs K, KA vs KAF with those arms); KF's ms/step below K's at 1 user by
+   ~1.0-1.5 ms (code-u1, story-u1), not above K's at 4 and 8 users (within 0.3 %). KF2 and K2 repeat
    them within 0.3 %.
 4. hf-tl: hc_read's attributed ms/step at 1 user falls from ~2.5 to ~1.3.
 
@@ -461,7 +466,7 @@ The same by hand, as HCREAD §8's commands (DEV, GRP as there):
   them, at 46 D workgroups; not built.
 - **Residency:** the overlap needs the ~124 workgroups resident together (4 a WGP). Another kernel
   beside the read (none in the engine today) would delay U's loads, not break anything.
-- **Code size:** 55-117 KB a row count (the existing one-launch kernels are 26-58 KB); a role's
+- **Code size:** 55-123 KB a row count (the existing one-launch kernels are 26-58 KB); a role's
   path is straight-line and runs once a wave.
 - **A new kernel faulting on the card** (as kern1's did at 8 rows): the first window step is the
   byte-identity selftest, with a core-dump mount, before any engine arm.
