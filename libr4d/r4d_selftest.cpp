@@ -144,6 +144,7 @@ struct Plugin {
     void (*pin_gather)(int) = nullptr;
     void (*pin_ddec)(int) = nullptr;
     void (*pin_hc)(int) = nullptr;
+    void (*pin_hc_auto)(const char*) = nullptr;   /* MAINLOBE hcfast; optional */
     void (*pin_qsel)(int) = nullptr;
     void (*pin_mla)(int) = nullptr;
     void (*mla_stats)(unsigned long long*) = nullptr;
@@ -185,6 +186,10 @@ static bool load(Plugin* pl, const char* path) {
     okall &= sym(pl->h, "r4d_mla_matrix_pin_form", &pl->pin_mla);
     okall &= sym(pl->h, "r4d_mla_matrix_stats", &pl->mla_stats);
     okall &= sym(pl->h, "r4d_record_dispatches", &pl->record);
+    /* MAINLOBE hcfast's RADIANCE_HC_AUTO pin: optional, so this selftest still runs a plugin from
+     * before it (its checks then skip). */
+    if (void* f = dlsym(pl->h, "r4d_hc_read_pin_auto")) std::memcpy(&pl->pin_hc_auto, &f, sizeof f);
+    dlerror();
     return okall;
 }
 
@@ -15526,7 +15531,7 @@ static void hc_read_one(const Plugin& pl, int64_t M, bool inject, bool quant, bo
     struct Out { std::vector<uint8_t> x, inj, q, qs, rq, rs; };
     void* scratch = nullptr;
     int64_t scratch_bytes = -1;
-    auto run = [&](int launch, int upw, Out& o) -> int {
+    auto run = [&](int launch, int upw, Out& o, int ugate = 0) -> int {
         std::vector<RadTensor> ts = {
             T(d_h,  RAD_BF16,   { M, HN }),     T(d_w,  RAD_F32,    { HN }),
             T(d_dn, RAD_F8E4M3, { lr, HN }),    T(d_up, RAD_F8E4M3, { HN, lr }),
@@ -15542,7 +15547,7 @@ static void hc_read_one(const Plugin& pl, int64_t M, bool inject, bool quant, bo
             PI("M", M), PI("n", n), PI("hc", hc), PI("lowrank", lr), PF("eps", 1e-6),
             PS("dtype", "bf16"), PF("wadd", 1.0), PI("inject", inject ? 1 : 0),
             PI("group", quant ? grp : 0), PI("rotate", rotate ? 1 : 0), PS("mix", "e4m3"),
-            PI("launch", launch), PI("upw", upw),
+            PI("launch", launch), PI("upw", upw), PI("ugate", ugate),
         };
         RadArgs a;
         std::memset(&a, 0, sizeof(a));
@@ -15589,9 +15594,56 @@ static void hc_read_one(const Plugin& pl, int64_t M, bool inject, bool quant, bo
     for (uint16_t v : std::vector<uint16_t>((const uint16_t*)ref.x.data(),
                                             (const uint16_t*)ref.x.data() + M * n))
         nz += v != 0 && v != 0xA5A5;
-    (void)hipStreamDestroy(hs);
     ok(nm.c_str(), bad.empty() && nz > (size_t)(M * n) / 2,
        bad.empty() ? fmt("%zu of %lld x values written non-zero", nz, (long long)(M * n)) : bad);
+
+    /* MAINLOBE hcfast: the fast per-row form (`launch` 2) below eight rows, each up-product width
+     * with the weight gate and the first without it, three repeats each on one stream (a counter
+     * left dirty would show in the next); and RADIANCE_HC_AUTO's rule, through its pin, against
+     * the same bytes in the form the rule names: one dispatch where it takes a one-launch form. */
+    const std::string kind = !inject ? "the mixer" : rotate ? "MoE-side, int8 + rotated codes"
+                                                            : "attention-side, int8 codes";
+    auto differs = [&](const Out& o) {
+        std::string d;
+        if (o.x != ref.x) d += " x";
+        if (o.inj != ref.inj) d += " inj";
+        if (o.q != ref.q) d += " q";
+        if (o.qs != ref.qs) d += " qs";
+        if (o.rq != ref.rq) d += " rq";
+        if (o.rs != ref.rs) d += " rs";
+        return d;
+    };
+    if (M < 8) {
+        std::string fbad;
+        const int forms[][2] = { { 0, 0 }, { 4, 0 }, { 0, 1 } };
+        for (const auto& f : forms)
+            for (int rep = 0; rep < 3 && fbad.empty(); ++rep) {
+                Out o;
+                rc = run(2, f[0], o, f[1]);
+                if (rc != RAD_OK) {
+                    fbad = fmt(" (launch 2 upw %d ugate %d failed, rc %d)", f[0], f[1], rc);
+                    break;
+                }
+                const std::string d = differs(o);
+                if (!d.empty()) fbad = fmt(" upw %d ugate %d repeat %d differs in", f[0], f[1], rep) + d;
+            }
+        ok(fmt("hc_read_e4m3 fast per-row form at M=%lld (%s): byte-identical to the split launches",
+               (long long)M, kind.c_str()).c_str(), fbad.empty(), fbad);
+    }
+    if (pl.pin_hc_auto && pl.record) {
+        std::vector<const void*> fns(16);
+        pl.pin_hc_auto("1");
+        Out o;
+        pl.record(fns.data(), (int)fns.size());
+        rc = run(0, 0, o);
+        const int nd = pl.record(nullptr, 0);
+        pl.pin_hc_auto(nullptr);
+        std::string d = rc != RAD_OK ? fmt(" (failed, rc %d)", rc) : differs(o);
+        if (nd != 1) d += fmt(" (%d dispatches, not one)", nd);
+        ok(fmt("hc_read_e4m3 under RADIANCE_HC_AUTO=1 at M=%lld (%s): one dispatch, byte-identical",
+               (long long)M, kind.c_str()).c_str(), d.empty(), d);
+    }
+    (void)hipStreamDestroy(hs);
 }
 
 /* ==================================== MAINLOBE: cheaper drafting and verify (mainlobe/DRAFT.md)
@@ -15981,10 +16033,13 @@ void perf(const Plugin& pl, int64_t M, int iters) {
 }  /* namespace dsel */
 #endif
 
-/* --perfhc1 M [iters]: the split launches against the one launch (each up-product width) at M
- * rows and Qwen3.8-Flash-Next's shape, as a decode step issues its reads: back to back on one
- * stream over kConn connections' weights, more than the last-level cache holds, so every read
- * streams its mix matrices from memory. Microseconds a read, the batch timed by events. */
+/* --perfhc1 M [iters]: the split launches against the one launch (each up-product width) and,
+ * below eight rows, the fast per-row form (MAINLOBE hcfast: `launch` 2 at `upw` 2 and 4, with its
+ * weight gate and at 2 without it) at M rows and Qwen3.8-Flash-Next's shape, as a decode step
+ * issues its reads: back to back on one stream over kConn connections' weights, more than the
+ * last-level cache holds, so every read streams its mix matrices from memory. Microseconds a
+ * read, the batch timed by events; the last line names the fastest form, which is what
+ * RADIANCE_HC_AUTO's rule should take at M. */
 static void hc_one_perf(const Plugin& pl, int64_t M, int iters) {
     const RadKernelInfo* r = find(pl, "hc_read_e4m3");
     if (!r) { skip("hc_read_e4m3 one-launch timing", "row absent"); return; }
@@ -16041,16 +16096,28 @@ static void hc_one_perf(const Plugin& pl, int64_t M, int iters) {
         };
     void* scratch = nullptr;
     int64_t scratch_bytes = 0;
-    const int forms[][2] = { { 0, 0 }, { 1, 1 }, { 1, 2 }, { 1, 4 } };
-    const int nforms = M < 8 ? 4 : 2;
+    /* launch, upw, ugate: the split launches, the one launch at each width, then (below eight
+     * rows) the fast form at upw 2 and 4 behind its gate and at 2 without it. */
+    const int forms_row[][3] = { { 0, 0, 0 }, { 1, 1, 0 }, { 1, 2, 0 }, { 1, 4, 0 },
+                                 { 2, 2, 0 }, { 2, 4, 0 }, { 2, 2, 1 } };
+    const int forms_tile[][3] = { { 0, 0, 0 }, { 1, 0, 0 } };
+    const int (*forms)[3] = M < 8 ? forms_row : forms_tile;
+    const int nforms = M < 8 ? 7 : 2;
+    auto form_name = [&](int f) -> std::string {
+        if (forms[f][0] == 0) return "split launches";
+        if (forms[f][0] == 1) return M < 8 ? fmt("one launch, upw %d", forms[f][1]) : "one launch";
+        return fmt("fast form, upw %d%s", forms[f][1], forms[f][2] == 1 ? ", no gate" : "");
+    };
     std::printf("hc_read_e4m3 at M=%lld, %d connections back to back (MoE-side: gains, int8 codes, "
                 "rotated twin):\n", (long long)M, kConn);
-    double base_us = 0;
+    double base_us = 0, best_us = 0;
+    int best = 0;
     for (int f = 0; f < nforms; ++f) {
         std::vector<RadParam> ps = {
             PI("M", M), PI("n", n), PI("hc", hc), PI("lowrank", lr), PF("eps", 1e-6),
             PS("dtype", "bf16"), PF("wadd", 1.0), PI("inject", 1), PI("group", grp),
             PI("rotate", 1), PS("mix", "e4m3"), PI("launch", forms[f][0]), PI("upw", forms[f][1]),
+            PI("ugate", forms[f][2]),
         };
         std::vector<RadArgs> as(kConn);
         for (int c = 0; c < kConn; ++c) {
@@ -16070,11 +16137,14 @@ static void hc_one_perf(const Plugin& pl, int64_t M, int iters) {
             for (int c = 0; c < kConn; ++c) r->launch(&as[c], (RadStream)hs);
         }, iters, hs) / kConn;
         if (f == 0) base_us = us;
-        std::printf("    %-34s %8.2f us a read%s\n",
-                    f == 0 ? "split launches"
-                           : M < 8 ? fmt("one launch, upw %d", forms[f][1]).c_str() : "one launch", us,
+        if (f == 0 || us < best_us) { best_us = us; best = f; }
+        std::printf("    %-34s %8.2f us a read%s\n", form_name(f).c_str(), us,
                     f == 0 ? "" : fmt("  (%+.2f us, %.3fx)", us - base_us, base_us / us).c_str());
     }
+    std::printf("    fastest at M=%lld: %s (%.2f us a read, %.0f GB/s of mixing weights; "
+                "RADIANCE_HC_AUTO item %lld:%d/%d)\n", (long long)M, form_name(best).c_str(), best_us,
+                best_us > 0 ? (double)(dn.size() + upv.size()) / (best_us * 1e3) : 0.0,
+                (long long)M, forms[best][0], forms[best][1]);
     (void)hipStreamDestroy(hs);
 }
 
@@ -27191,7 +27261,7 @@ static void device_phase(const Plugin& pl) {
         }
         /* MAINLOBE: the one-launch form at every decode and verify row count it serves (the
          * per-row form below 8, the 32- and 64-row tiles), the trunk's three connection kinds. */
-        for (int64_t m : { 1, 2, 3, 4, 5, 7, 8, 12, 16, 24, 32, 36, 48, 64 }) {
+        for (int64_t m : { 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 36, 48, 64 }) {
             hc_read_one(pl, m, true, true, false);
             hc_read_one(pl, m, true, true, true);
         }
@@ -27593,7 +27663,9 @@ static void usage(void) {
                 "             sample_temp and sample_topk (sel 0 and 1) over M rows (mainlobe/DRAFT.md).\n"
                 "  --perfhc1 M [iters]:  MAINLOBE: hc_read_e4m3 at Qwen3.8-Flash-Next's shape and M\n"
                 "             decode rows, the split launches against the one launch (tunable\n"
-                "             `launch` 1, each `upw`), over 24 connections' weights back to back.\n"
+                "             `launch` 1, each `upw`) and, below 8 rows, the fast per-row form\n"
+                "             (`launch` 2, mainlobe/HCREAD.md hcfast), over 24 connections' weights\n"
+                "             back to back; the last line names the fastest form.\n"
                 "  --perfarpf [iters] [MB] [short] [extra]:  MAINLOBE arpf2 (mainlobe/ARPF2.md), two\n"
                 "             cards: Flash-Next's decode all-reduce through pinned host memory\n"
                 "             (ar_hc_write_host) behind short kernels and a cold weight stream, alone\n"

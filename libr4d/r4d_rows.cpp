@@ -4954,26 +4954,37 @@ static const RadTunable tMv[] = {
  * lowrank 320; hc 2 or 4) as one kernel instead of two or four, its workgroups taking the split
  * launches' roles in ticket order (r4d_hc_bf16.hip, "hc_read in one launch"); any other read keeps
  * the split launches. `upw` is that form's up-product workgroup width in 64-row passes of mix_up
- * (0 = 4, the width that keeps both roles resident at one and four rows). No axis changes the
- * result: every output byte equals the split launches'. */
-static const int64_t kHcLaunch[] = { 0, 1 };
+ * (0 = 4, the width that keeps both roles resident at one and four rows).
+ * MAINLOBE hcfast: `launch` 2 is the fast per-row form, a read of 1-7 rows (r4d_hc_bf16.hip, "hc_read,
+ * the fast per-row form"; wider reads keep the split launches); its `upw` is 2 or 4 (0 = 2), and
+ * `ugate` 1 lets its up product request mix_up at once instead of behind half of mix_down (0, 2).
+ * RADIANCE_HC_AUTO picks `launch` and `upw` by row count instead. No axis changes the result: every
+ * output byte equals the split launches'. */
+static const int64_t kHcLaunch[] = { 0, 1, 2 };
 static const int64_t kHcUpw[]    = { 0, 1, 2, 4 };
+static const int64_t kHcUgate[]  = { 0, 1, 2 };
 static const RadTunable tHcRead[] = {
   { "launch", kHcLaunch, NELEM(kHcLaunch), 0,
-    "1 = a decode or verify read in one kernel; 0 = the split launches" },
+    "1 = a decode or verify read in one kernel; 2 = the fast per-row form (1-7 rows); "
+    "0 = the split launches" },
   { "upw",    kHcUpw,    NELEM(kHcUpw),    0,
-    "one-launch up-product workgroup width in 64-row passes of mix_up. 0 = 4" },
+    "one-launch up-product workgroup width in 64-row passes of mix_up. 0 = 4 (launch 1), "
+    "2 (launch 2)" },
+  { "ugate",  kHcUgate,  NELEM(kHcUgate),  0,
+    "fast form: 1 = mix_up requested at once; 0, 2 = behind half of mix_down" },
 };
-/* `upw` means nothing to the split launches, so the tuner skips it there. */
+/* `upw` means nothing to the split launches and `ugate` only to the fast form, so the tuner skips
+ * them elsewhere. */
 static int r4d_tune_valid_hc_read(const RadParam* p, int n_p, const RadParam* c, int n_c) {
     (void)p; (void)n_p;
-    long long launch = 0, upw = 0;
+    long long launch = 0, upw = 0, ugate = 0;
     for (int i = 0; i < n_c; ++i) {
         if (c[i].kind != RAD_P_INT) continue;
         if      (!std::strcmp(c[i].key, "launch")) launch = c[i].ival;
         else if (!std::strcmp(c[i].key, "upw"))    upw = c[i].ival;
+        else if (!std::strcmp(c[i].key, "ugate"))  ugate = c[i].ival;
     }
-    return (launch == 1 || upw == 0) ? 1 : 0;
+    return ((launch >= 1 || upw == 0) && (launch == 2 || ugate == 0)) ? 1 : 0;
 }
 
 /* ==================================================================================== the rows */

@@ -177,7 +177,7 @@ RadParam pstr(const char* k, const char* v) { RadParam p{}; p.key = k; p.kind = 
  * how many grids it ran and the last one's name. */
 int grids = 0;
 std::string kernel;
-int run(const Case& c, Inputs& in, int launch, int upw, Outputs& o) {
+int run(const Case& c, Inputs& in, int launch, int upw, Outputs& o, int ugate = 0) {
     const long long n = c.n, hc = c.hc, lr = c.lr, M = c.rows, HN = hc * n;
     const long long hp = HN + c.hpad, xp = n + c.xpad, nkb = n / 128;
     o.x.assign((size_t)(M * xp), kPoison16);
@@ -206,7 +206,7 @@ int run(const Case& c, Inputs& in, int launch, int upw, Outputs& o) {
         pint("M", c.band ? c.band : M), pint("n", n), pint("hc", hc), pint("lowrank", lr),
         pf64("eps", 1e-6), pstr("dtype", "bf16"), pf64("wadd", 1.0),
         pint("inject", c.inject), pint("group", c.quant ? 128 : 0), pint("rotate", c.rotate),
-        pstr("mix", "e4m3"), pint("launch", launch), pint("upw", upw),
+        pstr("mix", "e4m3"), pint("launch", launch), pint("upw", upw), pint("ugate", ugate),
     };
     RadArgs a{};
     a.t = ts.data();
@@ -308,10 +308,11 @@ bool served(const Case& c) {
     return c.lr == 320 && c.rows <= 64 && 64 % c.hc == 0;
 }
 
-/* The fast per-row form's U passes for `upw` (hc_fast_passes: 0 is 2, then 4, then 1), 0 if none. */
+/* The fast per-row form's U passes for `upw` (hc_fast_passes: 0 is 2, then 4; 1 is not offered),
+ * 0 if none. */
 int fast_passes(const Case& c, int upw) {
     const long long ipb = 64 / c.hc;
-    for (int p : { 2, 4, 1 }) {
+    for (int p : { 2, 4 }) {
         if (upw > 0 && p != upw) continue;
         if (128 % (p * ipb) == 0 && c.n % (p * ipb) == 0) return p;
     }
@@ -327,9 +328,13 @@ bool served_fast(const Case& c, int upw) {
  * served one) with the guard pages before every buffer and with 16 blocks at once, jittered. */
 void check_fast(const Case& c, Inputs& in, const Outputs& ref) {
     int first = -1;
-    for (int upw : { 0, 1, 2, 4 }) {
+    /* Each up-product width with the weight gate (`ugate` 0, the rule), then the first without
+     * it (`ugate` 1). */
+    const int forms[][2] = { { 0, 0 }, { 1, 0 }, { 2, 0 }, { 4, 0 }, { 0, 1 } };
+    for (const auto& f : forms) {
+        const int upw = f[0], ug = f[1];
         Outputs one;
-        const int rc = run(c, in, 2, upw, one);
+        const int rc = run(c, in, 2, upw, one, ug);
         ++cases;
         std::string bad = rc == RAD_OK ? diff(ref, one) : std::string(" (refused)");
         const bool fast_ran = grids == 1 && kernel.find("hc_one_fast_kernel") != std::string::npos;
@@ -339,21 +344,23 @@ void check_fast(const Case& c, Inputs& in, const Outputs& ref) {
                         : " (took the fast form for a read it should decline)";
         if (!bad.empty()) {
             ++fails;
-            std::printf("FAIL %s, launch 2 upw %d: differs from the split launches in%s\n", c.what,
-                        upw, bad.c_str());
+            std::printf("FAIL %s, launch 2 upw %d ugate %d: differs from the split launches in%s\n",
+                        c.what, upw, ug, bad.c_str());
         } else {
-            std::printf("ok   %s, launch 2 upw %d: byte-identical (%s)\n", c.what, upw,
+            std::printf("ok   %s, launch 2 upw %d ugate %d: byte-identical (%s)\n", c.what, upw, ug,
                         fast_ran ? "the fast form" : "declined: the split launches");
         }
         if (want && first < 0) first = upw;
     }
     if (first < 0) return;
-    for (int pass = 0; pass < 2; ++pass) {
+    /* The guard pages before every buffer, then 16 blocks at once and jittered, with the gate and
+     * without it (the gate is one more wait among the roles). */
+    for (int pass = 0; pass < 3; ++pass) {
         Outputs one;
         g_guard_before = pass == 0;
-        emu_resident = pass == 1 ? 16 : 0;
-        emu_jitter_us = pass == 1 ? 50 : 0;
-        const int rc = run(c, in, 2, first, one);
+        emu_resident = pass >= 1 ? 16 : 0;
+        emu_jitter_us = pass >= 1 ? 50 : 0;
+        const int rc = run(c, in, 2, first, one, pass == 2 ? 1 : 0);
         g_guard_before = false;
         emu_resident = 0;
         emu_jitter_us = 0;
@@ -361,7 +368,9 @@ void check_fast(const Case& c, Inputs& in, const Outputs& ref) {
         std::string bad = rc == RAD_OK ? diff(ref, one) : std::string(" (refused)");
         if (grids != 1 || kernel.find("hc_one_fast_kernel") == std::string::npos)
             bad += " (ran " + std::to_string(grids) + " grids, last " + kernel + ")";
-        const char* how = pass == 0 ? "guard pages before every buffer" : "16 blocks at once, jittered";
+        const char* how = pass == 0 ? "guard pages before every buffer"
+                        : pass == 1 ? "16 blocks at once, jittered"
+                                    : "16 blocks at once, jittered, no gate";
         if (!bad.empty()) {
             ++fails;
             std::printf("FAIL %s, launch 2 upw %d, %s: differs from the split launches in%s\n",

@@ -4189,8 +4189,9 @@ constexpr long kOneRowStaticLds = (long)(kWaves * kHcMax + kHcMax) * (long)sizeo
  *   D   a workgroup owns kWaves columns of mix_down for every row, a wave one column: the wave
  *       loads its whole column (kFastSteps sixteen-code vectors and their scales a lane) before
  *       it waits for SG, so all of mix_down is in flight at once and read once. It then stages N
- *       in kFastKC-element chunks of every row and runs kernel A's dot per row: decode a step's
- *       codes once, then each row's sixteen products and its fmaf into the row's accumulator.
+ *       in kFastKC-element chunks of every row, widened to f32 once a workgroup, and runs kernel
+ *       A's dot per row: decode a step's codes once, then each row's sixteen products and its
+ *       fmaf into the row's accumulator.
  *   U   hc_up_mix_kernel's body over P 64-row passes (default 2: 80 workgroups at n 2560, so SG,
  *       D and U, 121-127 workgroups, are resident together at nine waves a SIMD): every pass's
  *       quarter of mix_up and the mix's `h` and norm weight loaded before the wait for D.
@@ -4199,9 +4200,9 @@ constexpr long kOneRowStaticLds = (long)(kWaves * kHcMax + kHcMax) * (long)sizeo
  *   - the scales: each stream's sum over a thread's elements t + 256 j ascending, wave_sum, the
  *     waves in order, __frsqrt_rn; N = f2bf(h * scale * (w + wadd)), as kernel A narrows it;
  *   - d: a lane's chain over the column's 512-code steps in order, each step's sixteen fmaf
- *     products from zero, then fmaf(p, scale, acc); wave_sum; silu; f2bf. N is staged in LDS in a
- *     lane-transposed order (a lane's sixteen values in two 16-byte slots 512 bytes apart), which
- *     moves addresses only;
+ *     products from zero, then fmaf(p, scale, acc); wave_sum; silu; f2bf. N is staged in LDS as
+ *     the f32 values the kernel A's dot widens it to, lane-transposed (a lane's sixteen in four
+ *     16-byte slots 512 bytes apart), which moves addresses only;
  *   - the gains: one_dot_lds's lane chains (ascending, loads batched kFastGainU deep instead of
  *     kDotU, which only moves when a load issues);
  *   - u, x and the codes: hc_up_mix_kernel's, as role B already restates them.
@@ -4214,13 +4215,15 @@ constexpr long kOneRowStaticLds = (long)(kWaves * kHcMax + kHcMax) * (long)sizeo
  * their callers (see one_dot16). */
 constexpr int  kFastRows    = 7;                        /* kDecMinRows - 1: the per-row band */
 constexpr int  kFastSteps   = 20;                       /* 512-code steps a D wave holds: HN <= 10240 */
-constexpr long kFastKC      = 2048;                     /* N elements a D workgroup stages per chunk */
-constexpr int  kFastCS      = (int)(kFastKC / kHc8Step);   /* steps a chunk: 4 */
+constexpr long kFastKC      = 1024;                     /* N elements a D workgroup stages per chunk */
+constexpr int  kFastCS      = (int)(kFastKC / kHc8Step);   /* steps a chunk: 2 */
 constexpr int  kFastSgJ     = kFastSteps * (int)kHc8Step / kThreads;   /* SG elements a thread: 40 */
 constexpr int  kFastHcMax   = 4;                        /* streams the form serves: 2 or 4 */
-constexpr int  kFastPMax    = 4;                        /* U passes a workgroup, at most */
 constexpr int  kFastGainU   = 10;                       /* injw loads a gains wave keeps in flight */
 static_assert(kFastKC % kHc8Step == 0 && kFastSteps % kFastCS == 0, "whole steps a chunk");
+static_assert(kFastKC == 4 * kThreads, "a thread stages four elements of a chunk's row");
+typedef unsigned int hc_u32x2 __attribute__((ext_vector_type(2)));
+typedef float        hc_f32x4 __attribute__((ext_vector_type(4)));
 
 struct HcFastArgs {
     const unsigned short* h;
@@ -4240,6 +4243,7 @@ struct HcFastArgs {
     unsigned int*         ctr;
     long  dld, uld, rows, n, lr, hrow, irow, xrow, qrow, srow, rqrow, rsrow;
     int   hc, P, i8;
+    int   gate;                /* U's weight gate: 0 none, 1 half of each D column landed */
     float eps, wadd;
     unsigned nsg, nd, nu;      /* workgroups of SG (one a row), D and U */
 };
@@ -4322,28 +4326,43 @@ __device__ __forceinline__ float fast_dot_lds(const unsigned short* __restrict__
     return acc;
 }
 
-/* hc8_up_rows, restated (role B's quarter dot over a runtime row count). */
+/* hc8_up_rows, restated for a row count known at compile time (role B's quarter dot): each row's
+ * sum over the same products in the same order. A row's sixteen d values are read while the row
+ * before it multiplies, and a schedule barrier a row keeps the compiler from reading every row's
+ * at once. */
+template <int RG>
 __device__ __forceinline__ void fast_up_rows(const float* __restrict__ sd, long lr,
-                                             const uint4 (&c)[kOneNQ], long k0, float sc, int rg,
+                                             const uint4 (&c)[kOneNQ], long k0, float sc,
                                              float* acc) {
 #pragma unroll
-    for (int r = 0; r < kOneRgMax; ++r) acc[r] = 0.0f;
+    for (int r = 0; r < RG; ++r) acc[r] = 0.0f;
 #pragma unroll
     for (int i = 0; i < kOneNQ; ++i) {
         float wf[16];
         e4m3x8(c[i].x, c[i].y, wf);
         e4m3x8(c[i].z, c[i].w, wf + 8);
+        const float* const d0 = sd + k0 + 16 * i;
+        hc_f32x4 dx[4];
 #pragma unroll
-        for (int r = 0; r < kOneRgMax; ++r) {
-            if (r >= rg) break;
-            const float* dr = sd + (long)r * lr + k0 + 16 * i;
+        for (int q = 0; q < 4; ++q) dx[q] = *(const hc_f32x4*)(d0 + 4 * q);
+#pragma unroll
+        for (int r = 0; r < RG; ++r) {
+            float dr[16];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                dr[4 * q] = dx[q].x; dr[4 * q + 1] = dx[q].y;
+                dr[4 * q + 2] = dx[q].z; dr[4 * q + 3] = dx[q].w;
+            }
+            if (r + 1 < RG)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) dx[q] = *(const hc_f32x4*)(d0 + (r + 1) * lr + 4 * q);
 #pragma unroll
             for (int t = 0; t < 16; ++t) acc[r] = fmaf(wf[t], dr[t], acc[r]);
+            __builtin_amdgcn_sched_barrier(0);
         }
     }
 #pragma unroll
-    for (int r = 0; r < kOneRgMax; ++r) {
-        if (r >= rg) break;
+    for (int r = 0; r < RG; ++r) {
         float v = acc[r] * sc;
         v += __shfl_xor(v, 1);
         v += __shfl_xor(v, 2);
@@ -4366,14 +4385,15 @@ __device__ __forceinline__ void fast_sg_role(const HcFastArgs& a, long r,
     /* A thread's elements are tid + 256 j, j ascending: stream j / npc (n is whole 256s), so
      * stream c's are kernel A's i = tid, tid + 256, ... in its order. */
     const int nj = (int)(HN / kThreads), npc = (int)(n / kThreads);
+    /* Every load issued before the first is used, unconditionally (an index past a narrower
+     * stream reads element tid again, never used): a guarded load would sit in a block of its own
+     * and wait there. */
     uint32_t hv[kFastSgJ];
     float    wv[kFastSgJ];
 #pragma unroll
-    for (int j = 0; j < kFastSgJ; ++j)
-        if (j < nj) hv[j] = bfw(hp + tid + (long)j * kThreads);
+    for (int j = 0; j < kFastSgJ; ++j) hv[j] = bfw(hp + tid + (long)(j < nj ? j : 0) * kThreads);
 #pragma unroll
-    for (int j = 0; j < kFastSgJ; ++j)
-        if (j < nj) wv[j] = a.w[tid + (long)j * kThreads];
+    for (int j = 0; j < kFastSgJ; ++j) wv[j] = a.w[tid + (long)(j < nj ? j : 0) * kThreads];
 
     {
         float acc = 0.0f;
@@ -4434,11 +4454,12 @@ __device__ __forceinline__ void fast_sg_role(const HcFastArgs& a, long r,
 }
 
 /* Role D for column block `d`: column d * kWaves + wave of mix_down for all MR rows. sC is the N
- * chunk, [MR][kFastKC] bf16, a chunk's element p = 512 s + 16 L + 8 h + e (step s, lane L, half
- * h) at 512 s + 256 h + 8 L + e, so a lane's two 16-byte reads of a step are conflict-free. */
+ * chunk as f32, [MR][kFastKC], widened from bf16 once a workgroup rather than once a wave. A chunk's
+ * element p = 512 s + 16 L + 4 i + e (step s, lane L, four-group i) sits at 512 s + 128 i + 4 L + e,
+ * so a lane's four 16-byte reads of a step are each 512 contiguous bytes across the wave. */
 template <int MR>
 __device__ __forceinline__ void fast_d_role(const HcFastArgs& a, unsigned d,
-                                            unsigned short* __restrict__ sC) {
+                                            float* __restrict__ sC) {
     const long n = a.n, lr = a.lr;
     const int  hc = a.hc;
     const long HN = (long)hc * n;
@@ -4447,7 +4468,9 @@ __device__ __forceinline__ void fast_d_role(const HcFastArgs& a, unsigned d,
     const long k = (long)d * kWaves + wave;
     const bool live = k < lr;
 
-    /* The whole column before the wait: every step's sixteen codes and their group's scale. */
+    /* The whole column before the wait: every step's sixteen codes and their group's scale,
+     * unconditionally (a dead wave reads column 0, a step past a narrower stream step 0, neither
+     * used), so the loads issue back to back. */
     uint4 cw[kFastSteps];
     float cs[kFastSteps];
     {
@@ -4455,12 +4478,23 @@ __device__ __forceinline__ void fast_d_role(const HcFastArgs& a, unsigned d,
         const float* __restrict__ sr = (const float*)(wr + HN);
 #pragma unroll
         for (int s = 0; s < kFastSteps; ++s) {
-            if (live && s < ns) {
-                const long e = (long)s * kHc8Step + lane * 16;
-                cw[s] = *(const uint4*)(wr + e);
-                cs[s] = sr[e / r4d_hc8::kDownGroup];
-            }
+            const long e = (long)(s < ns ? s : 0) * kHc8Step + lane * 16;
+            cw[s] = *(const uint4*)(wr + e);
+            cs[s] = sr[e / r4d_hc8::kDownGroup];
         }
+    }
+
+    /* The weight gate: once its column's first half has landed, each wave counts itself on
+     * kOneDone2, which U waits for before it requests mix_up, so mix_down streams first. Loads
+     * land in order, so waiting for step kFastSteps / 2 - 1's scale is waiting for every load
+     * before it; the count depends on that scale so the compiler must wait for it (a NaN scale,
+     * which no stored row holds, would count 2 and only open the gate early). One step is named,
+     * not a choice of two: a select would wait for both. */
+    if (a.gate != 0) {
+        const float gv = cs[kFastSteps / 2 - 1];
+        if (lane == 0)
+            __hip_atomic_fetch_add(&a.ctr[kOneDone2], gv != gv ? 2u : 1u, __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_AGENT);
     }
 
     fast_wait(a.ctr, kOneDone0, a.nsg);
@@ -4468,18 +4502,20 @@ __device__ __forceinline__ void fast_d_role(const HcFastArgs& a, unsigned d,
     float acc[MR];
 #pragma unroll
     for (int r = 0; r < MR; ++r) acc[r] = 0.0f;
-    /* This thread's eight elements of the next chunk, every row: loaded a chunk ahead, always
-     * (a thread past a short last chunk reads the chunk's first elements and stores nothing), so
-     * the array stays in registers. */
-    r4d_u32x4 nv[MR];
-    const long p8 = (long)tid * 8;
+    /* This thread stages four elements of each row's chunk: step ts, lane tl, four-group ti, the
+     * lane fastest so a wave's stores fill 512 contiguous bytes. They are loaded a chunk ahead,
+     * always (past a short last chunk, the chunk's first four, stored nowhere), so the array
+     * stays in registers. */
+    const int  ts = tid >> 7, ti = (tid >> 5) & 3, tl = tid & 31;
+    const long p4  = 512L * ts + 16L * tl + 4L * ti;
+    const long pos = 512L * ts + 128L * ti + 4L * tl;
+    hc_u32x2 nv[MR];
     {
         const long c0 = kFastKC < HN ? kFastKC : HN;
-        const long o  = p8 < c0 ? p8 : 0;
+        const long o  = p4 < c0 ? p4 : 0;
 #pragma unroll
-        for (int r = 0; r < MR; ++r) nv[r] = *(const r4d_u32x4*)(a.nbuf + r * HN + o);
+        for (int r = 0; r < MR; ++r) nv[r] = *(const hc_u32x2*)(a.nbuf + r * HN + o);
     }
-    const long pos = (p8 & ~(kHc8Step - 1)) + ((p8 >> 3) & 1) * 256 + ((p8 & (kHc8Step - 1)) >> 4) * 8;
 
 #pragma unroll
     for (int q = 0; q < kFastSteps / kFastCS; ++q) {
@@ -4487,16 +4523,21 @@ __device__ __forceinline__ void fast_d_role(const HcFastArgs& a, unsigned d,
         if (k0 >= HN) break;
         const long kc = (HN - k0 < kFastKC) ? HN - k0 : kFastKC;
         __syncthreads();
-        if (p8 < kc)
+        if (p4 < kc)
 #pragma unroll
-            for (int r = 0; r < MR; ++r) *(r4d_u32x4*)(sC + r * kFastKC + pos) = nv[r];
+            for (int r = 0; r < MR; ++r) {
+                hc_f32x4 f;
+                f.x = bf16w_lo(nv[r].x); f.y = bf16w_hi(nv[r].x);
+                f.z = bf16w_lo(nv[r].y); f.w = bf16w_hi(nv[r].y);
+                *(hc_f32x4*)(sC + r * kFastKC + pos) = f;
+            }
         __syncthreads();
         const long k1 = k0 + kFastKC;
         if (k1 < HN) {
             const long c1 = (HN - k1 < kFastKC) ? HN - k1 : kFastKC;
-            const long o  = k1 + (p8 < c1 ? p8 : 0);
+            const long o  = k1 + (p4 < c1 ? p4 : 0);
 #pragma unroll
-            for (int r = 0; r < MR; ++r) nv[r] = *(const r4d_u32x4*)(a.nbuf + r * HN + o);
+            for (int r = 0; r < MR; ++r) nv[r] = *(const hc_u32x2*)(a.nbuf + r * HN + o);
         }
         if (!live) continue;
 #pragma unroll
@@ -4506,16 +4547,30 @@ __device__ __forceinline__ void fast_d_role(const HcFastArgs& a, unsigned d,
             float wf[16];
             e4m3x8(cw[s].x, cw[s].y, wf);
             e4m3x8(cw[s].z, cw[s].w, wf + 8);
+            /* Rows one at a time, the next row's N read during this row's products: a schedule
+             * barrier a row keeps the compiler from reading every row's N at once (MR x 16
+             * registers beside the column's 100). */
+            const float* nb = sC + t * kHc8Step + lane * 4;
+            hc_f32x4 nx[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) nx[i] = *(const hc_f32x4*)(nb + 128 * i);
 #pragma unroll
             for (int r = 0; r < MR; ++r) {
-                const unsigned short* nb = sC + r * kFastKC + t * kHc8Step + lane * 8;
                 float nf[16];
-                bf16x8(*(const uint4*)nb, nf);
-                bf16x8(*(const uint4*)(nb + 256), nf + 8);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    nf[4 * i] = nx[i].x; nf[4 * i + 1] = nx[i].y;
+                    nf[4 * i + 2] = nx[i].z; nf[4 * i + 3] = nx[i].w;
+                }
+                if (r + 1 < MR)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        nx[i] = *(const hc_f32x4*)(nb + (r + 1) * kFastKC + 128 * i);
                 float p = 0.0f;
 #pragma unroll
                 for (int e = 0; e < 16; ++e) p = fmaf(wf[e], nf[e], p);
                 acc[r] = fmaf(p, cs[s], acc[r]);
+                __builtin_amdgcn_sched_barrier(0);
             }
         }
     }
@@ -4531,13 +4586,17 @@ __device__ __forceinline__ void fast_d_role(const HcFastArgs& a, unsigned d,
 
 /* Role U for channel block `b`: hc_up_mix_kernel<rg, true, I8>'s body over P passes, as role B,
  * with every pass's quarter and the mix's first `h` and norm-weight values loaded before the wait
- * for D. The rows are one row group (rg = rows). */
-__device__ __forceinline__ void fast_u_role(const HcFastArgs& a, unsigned b, int rg,
+ * for D. The rows are one row group (rg = rows). P is a template parameter so that every load
+ * before the wait is unconditional: a guarded one ends a block, and the join after it can wait on
+ * the load. */
+template <int P, int RG>
+__device__ __forceinline__ void fast_u_role(const HcFastArgs& a, unsigned b,
                                             float* __restrict__ sd,
                                             unsigned short* __restrict__ s_u,
                                             unsigned int& s_arrived) {
+    constexpr int rg = RG;
     const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
-    const int  hc = a.hc, P = a.P;
+    const int  hc = a.hc;
     const long n = a.n, lr = a.lr;
     const int  ipb = kUpRows / hc;                  /* channels a pass covers */
     const int  cpw = P * ipb;                       /* channels this workgroup owns */
@@ -4545,46 +4604,74 @@ __device__ __forceinline__ void fast_u_role(const HcFastArgs& a, unsigned b, int
 
     const int  t = tid >> 2, q4 = tid & 3;
     const long k0 = (long)q4 * (lr / 4);
-    uint4 cw[kFastPMax][kOneNQ];
-    float cs[kFastPMax];
-#pragma unroll
-    for (int p = 0; p < kFastPMax; ++p) {
-        if (p < P) {
-            const long j = (long)(t / ipb) * n + i0 + (long)p * ipb + t % ipb;
-            const unsigned char* wr = (const unsigned char*)a.up + j * a.uld;
-#pragma unroll
-            for (int i = 0; i < kOneNQ; ++i) cw[p][i] = *(const uint4*)(wr + k0 + 16 * i);
-            cs[p] = ((const float*)(wr + lr))[q4];
-        }
-    }
-    /* The mix's own inputs for this thread's first output, which do not depend on d. */
+    /* The mix's own inputs for this thread's first output, which do not depend on d: raw, and
+     * unconditionally (a thread with no output, or a stream past hc, reads output 0's stream 0),
+     * so nothing waits on them before the wait for D. */
     const int  nmix = rg * cpw;
-    float mh[kFastHcMax], mw[kFastHcMax];
-    if (tid < nmix) {
-        const int  rl = tid / cpw;
-        const long i  = i0 + (tid - rl * cpw);
+    uint32_t mh[kFastHcMax];
+    float    mw[kFastHcMax];
+    {
+        const int  m0 = tid < nmix ? tid : 0;
+        const int  rl = m0 / cpw;
+        const long i  = i0 + (m0 - rl * cpw);
 #pragma unroll
         for (int c = 0; c < kFastHcMax; ++c) {
-            if (c < hc) {
-                const long j = (long)c * n + i;
-                mh[c] = bf2f(a.h[rl * a.hrow + j]);
-                mw[c] = a.w[j];
-            }
+            const long j = (long)(c < hc ? c : 0) * n + i;
+            mh[c] = bfw(a.h + rl * a.hrow + j);
+            mw[c] = a.w[j];
         }
+    }
+    /* Behind the weight gate, if any: every D wave's count (see fast_d_role). */
+    if (a.gate != 0) fast_wait(a.ctr, kOneDone2, a.nd * (unsigned)kWaves);
+    uint4 cw[P][kOneNQ];
+    float cs[P];
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        const long j = (long)(t / ipb) * n + i0 + (long)p * ipb + t % ipb;
+        const unsigned char* wr = (const unsigned char*)a.up + j * a.uld;
+#pragma unroll
+        for (int i = 0; i < kOneNQ; ++i) cw[p][i] = *(const uint4*)(wr + k0 + 16 * i);
+        cs[p] = ((const float*)(wr + lr))[q4];
     }
 
     fast_wait(a.ctr, kOneDone1, a.nd);
 
-    for (long k = tid; k < (long)rg * lr; k += kThreads) sd[k] = bf2f(a.dbuf[k]);
+    /* d, widened to f32 as hc_up_mix_kernel stages it: eight bf16 a load, at most two a thread
+     * (rg * lr <= 7 * 320), both issued before either is used; then this thread's scales for the
+     * mix, which SG published before D counted itself done. */
+    {
+        const int ng = (int)(rg * lr / 8);
+        uint4 dv[2];
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const int gg = tid + g * kThreads;
+            dv[g] = *(const uint4*)(a.dbuf + 8L * (gg < ng ? gg : 0));
+        }
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const int gg = tid + g * kThreads;
+            if (gg < ng) {
+                float f[8];
+                bf8_f(dv[g], f);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) sd[8L * gg + e] = f[e];
+            }
+        }
+    }
+    float msc[kFastHcMax];
+    {
+        const int rl = (tid < nmix ? tid : 0) / cpw;
+#pragma unroll
+        for (int c = 0; c < kFastHcMax; ++c) msc[c] = a.scale[rl * kHcMax + (c < hc ? c : 0)];
+    }
     __syncthreads();
 #pragma unroll
-    for (int p = 0; p < kFastPMax; ++p) {
-        if (p >= P) break;
-        float acc[kOneRgMax];
-        fast_up_rows(sd, lr, cw[p], k0, cs[p], rg, acc);
+    for (int p = 0; p < P; ++p) {
+        float acc[RG];
+        fast_up_rows<RG>(sd, lr, cw[p], k0, cs[p], acc);
 #pragma unroll
-        for (int r = 0; r < kOneRgMax; ++r)
-            if (r < rg && q4 == 0) s_u[(p * kOneRgMax + r) * kUpRows + t] = f2bf(sigmoidf_(acc[r]));
+        for (int r = 0; r < RG; ++r)
+            if (q4 == 0) s_u[(p * kOneRgMax + r) * kUpRows + t] = f2bf(sigmoidf_(acc[r]));
     }
     __syncthreads();
 
@@ -4598,9 +4685,10 @@ __device__ __forceinline__ void fast_u_role(const HcFastArgs& a, unsigned b, int
         for (int c = 0; c < kFastHcMax; ++c) {
             if (c < hc) {
                 const long  j  = (long)c * n + i;
-                const float hx = idx == tid ? mh[c] : bf2f(a.h[rl * a.hrow + j]);
+                const float hx = idx == tid ? bfw_f(mh[c]) : bf2f(a.h[rl * a.hrow + j]);
                 const float wx = idx == tid ? mw[c] : a.w[j];
-                const float Nv = nbf(hx * a.scale[rl * kHcMax + c] * (wx + a.wadd));
+                const float sx = idx == tid ? msc[c] : a.scale[rl * kHcMax + c];
+                const float Nv = nbf(hx * sx * (wx + a.wadd));
                 acc += bf2f(s_u[(p * kOneRgMax + rl) * kUpRows + c * ipb + iw]) * Nv;
             }
         }
@@ -4669,23 +4757,24 @@ void hc_one_fast_kernel(const HcFastArgs a) {
     if (t < a.nsg) {
         fast_sg_role(a, (long)t, s16, s16 + (long)a.hc * a.n, s_part, s_scale);
     } else if (t < a.nsg + a.nd) {
-        fast_d_role<MR>(a, t - a.nsg, s16);
+        fast_d_role<MR>(a, t - a.nsg, (float*)s_dyn);
         fast_done(a.ctr, kOneDone1);
     } else {
-        /* The row count reaches U at run time, as role B's: a constant one lets the compiler
-         * hoist every pass's d reads at once. */
         float* const sd = (float*)s_dyn;
-        fast_u_role(a, t - a.nsg - a.nd, (int)a.rows, sd,
-                    (unsigned short*)(sd + (long)MR * a.lr), s_arrived);
+        unsigned short* const su = (unsigned short*)(sd + (long)MR * a.lr);
+        const unsigned b = t - a.nsg - a.nd;
+        if (a.P == 4) fast_u_role<4, MR>(a, b, sd, su, s_arrived);
+        else          fast_u_role<2, MR>(a, b, sd, su, s_arrived);
     }
 }
 
 /* U passes for the `upw` axis under `launch` 2 (0 = 2, the width that keeps SG, D and U resident
- * together at n 2560): P * 64 / hc channels a workgroup must divide a scale group and the width. */
+ * together at n 2560; 4 halves U's workgroups; 1 is not offered, its 160 do not fit beside D): P *
+ * 64 / hc channels a workgroup must divide a scale group and the width. */
 static inline int hc_fast_passes(long long upw, long long n, int hc) {
     if (hc <= 0 || kUpRows % hc) return 0;
     const long long ipb = kUpRows / hc;
-    for (int p : { 2, 4, 1 }) {
+    for (int p : { 2, 4 }) {
         if (upw > 0 && p != upw) continue;
         const long long cpw = p * ipb;
         if (kUpTB % cpw == 0 && n % cpw == 0) return p;
@@ -4696,7 +4785,7 @@ static inline int hc_fast_passes(long long upw, long long n, int hc) {
 /* Dynamic LDS of the fast form: the largest role's. */
 static inline long long hc_fast_lds(int rows, long long HN, long long lr, int P) {
     const long long sg = HN * 2 + (long long)kWaves * kWave * 8 * 2;
-    const long long d  = (long long)rows * kFastKC * 2;
+    const long long d  = (long long)rows * kFastKC * 4;
     const long long u  = (long long)rows * lr * 4 + (long long)P * kOneRgMax * kUpRows * 2;
     long long m = sg > d ? sg : d;
     return m > u ? m : u;
@@ -5217,6 +5306,8 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
             fa.qrow = (long)qrow;  fa.srow = (long)srow;  fa.rqrow = (long)rqrow;
             fa.rsrow = (long)rsrow;
             fa.hc = (int)hc;  fa.P = P;  fa.i8 = i8 ? 1 : 0;  fa.eps = eps;  fa.wadd = wadd;
+            /* `ugate` 0 is the form's rule, the gate; 1 none; 2 the gate. */
+            fa.gate = r4d_geti_or(a, "ugate", 0) == 1 ? 0 : 1;
             fa.nsg = (unsigned)rows;
             fa.nd  = (unsigned)((lr + kWaves - 1) / kWaves);
             fa.nu  = (unsigned)(n / ((long long)P * (kUpRows / hc)));
