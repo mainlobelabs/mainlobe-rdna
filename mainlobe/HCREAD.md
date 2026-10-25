@@ -308,7 +308,8 @@ one kernel built around the weight stream, byte-identical to the split launches.
 - **`RADIANCE_HC_AUTO=1`** (the window's switch): 1-7 rows the fast form, 8-64 the one launch's tiles
   (§2), wider reads unchanged. `RADIANCE_HC_AUTO=SPEC` sets another rule, `ROWS:FORM[/UPW],...` with
   FORM 0 split, 1 one launch, 2 fast (e.g. `1:1/2,2-7:2,8-64:1`). Read once a process; it logs
-  `[r4d] RADIANCE_HC_AUTO=...` at the first read.
+  `[r4d] RADIANCE_HC_AUTO=...` at the first read. Since `mainlobe/hcnorm` the built-in rule is the
+  table the window measured (§9.7); the fast form is reached only through a SPEC or `launch` 2.
 - The tunable `launch` 2 (`RADIANCE_TUNE=hc_read:launch=2`), `upw` 2 (default) or 4, `ugate` 1 to
   turn the weight gate off.
 - Unset, nothing changes: the launcher reads the same tunables, the default path's 108 device
@@ -481,3 +482,255 @@ The same by hand, as HCREAD §8's commands (DEV, GRP as there):
   path is straight-line and runs once a wave.
 - **A new kernel faulting on the card** (as kern1's did at 8 rows): the first window step is the
   byte-identity selftest, with a core-dump mount, before any engine arm.
+
+### 9.7 The measured table: RADIANCE_HC_AUTO=1 since `mainlobe/hcnorm`
+
+Window hcfast measured every form on the card (2026-10-25,
+`$ML_RESULTS/hcfast/gt/run.log`; `--perfhc1`, 24 connections back to
+back, µs a read, warm / `--cold 256`). The fast form was slower than the split launches at every row
+count it serves, and its design model (~15 µs at 4 rows) was off by 3x:
+
+| M | split launches | one launch, upw 1 | upw 2 | upw 4 | fast form, upw 2 | fastest (item) |
+|---|---|---|---|---|---|---|
+| 1 | 29.6 / 29.6 | 28.6 / 28.5 | **27.3 / 27.9** | 29.7 / 30.4 | 30.0 / 30.7 | one launch upw 2 (`1:1/2`) |
+| 2 | 31.2 / **31.0** | 31.5 / 31.4 | **30.7** / 31.3 | 33.5 / 34.3 | 36.5 / 37.4 | level (`2:1/2` warm, `2:0/0` cold) |
+| 4 | **33.2 / 32.9** | 35.9 / 35.6 | 35.6 / 36.2 | 38.7 / 39.4 | 45.7 / 46.9 | split (`4:0/0`) |
+| 6 | **40.0 / 39.7** | 41.6 / 41.4 | 43.2 / 43.8 | 52.3 / 53.8 | 57.1 / 58.4 | split (`6:0/0`) |
+| 8 | 44.8 / 43.0 | **37.1 / 37.8** (tiles) | | | | one launch (`8:1/0`) |
+| 32 | 48.4 / 46.2 | **41.5 / 41.9** (tiles) | | | | one launch (`32:1/0`) |
+
+In the engine (hf-ab, production's switches) the fast form cost +22 % ms/step at 1 user (KA 14.63
+-> KAF 17.89 at code-u1, story-u1 alike): the microbenchmark understated the loss, as it overstated
+the one launch's gains in window A.
+
+`RADIANCE_HC_AUTO=1` is now that table, `1-2:1/2,3-7:0,8-64:1`: the one launch at `upw` 2 at 1-2 rows
+(2 is level; the one launch keeps the 1-row MTP reads' form), the split launches at 3-7 (measured at 4
+and 6, so at the 1-user verify's 4 rows nothing changes), the one launch's tiles at 8-64 (as window A).
+Byte-identical either way, so T=0 text cannot move. Expected: ~0 at 1 user (only the ~6 one-row MTP
+reads change, ~-2 µs each) and window A's ~-0.5 % at 8 users. Its value is a default with no slower
+form in it: `RADIANCE_HC_AUTO=1` is the base the late norm's arms add to (§10.6).
+
+Code: `hc_auto_parse` (`r4d_hc_bf16.hip`); `tests/r4d_emu/test_hcread.cpp` `check_auto` (1 and 2 rows
+`hc_one_row_kernel<2, ...>`, 3/4/7 the split launches, 8 and 32 `hc_one_tile_kernel`, 65 the prefill
+form; `1-7:2` still reaches the fast form); `r4d_selftest` expects one dispatch at 1-2 and 8-64 rows and
+two at 3-7.
+
+## 10. hcnorm: the norm off the critical path (branch `mainlobe/hcnorm`)
+
+Branch `mainlobe/hcnorm` on `mainlobe/hcfast` (310089a). **Switch:** `RADIANCE_HC_LATE_NORM=1`, read
+once a process, logged at the first read (`[r4d] RADIANCE_HC_LATE_NORM=1: ...`); unset, empty or 0
+off, anything else off with a warning. Test hook `r4d_hc_read_pin_late(1 | 0 | -1)` (`r4d.h`). It is
+**not byte-identical**, so it is a switch and not a tunable axis (`rad-tune` must not pick it).
+
+### 10.1 What is on the critical path today
+
+| Form | Before the first `mix_down` byte is asked for |
+|---|---|
+| kernel A (split launches, 1-7 rows; AUTO 3-7) and role A of the one launch (AUTO 1-2) | the norm prologue, a loop over the 4 streams: the sums of squares (a batch of 8 loads, then the tail one at a time), barrier, scales, barrier, then N (a batch of 8 `h` + 8 norm-weight loads, then the tail), barrier. In base 310089a's gfx1201 code that is ~24 dependent load waits a workgroup and three barriers (§9.1's "~16 round trips, 6.7 of 18.7 µs") |
+| split tiles (8-64 rows) | `hc_norm_scale` is a launch of its own, one workgroup a (row, stream), each thread 10 dependent loads; `hc_down_tiled` follows it |
+| one-launch tiles (AUTO 8-64) | D asks for its first 4 of 7 k steps of `mix_down`, then waits for S (one workgroup a row: ~3 dependent batches, its count, D's poll and acquire) |
+
+### 10.2 Design
+
+The scale is one scalar a (row, stream), so W_down N = sum_g s_g (W_down[:, g] . (h_g * (w_g +
+wadd))): the down product and the gains can run on the unscaled h * (w + wadd), a partial a stream,
+while the sums of squares are formed, each partial multiplied by its stream's scale at the end.
+
+| Form | Kernel | Change |
+|---|---|---|
+| split, 1-7 rows | `hc_read_a_late_kernel` (kernel A's grid, LDS, 9 waves a SIMD) | each wave asks for its first column's first 4 steps (codes and group scales) first; the gains block's waves their first 8 vectors of `inject_w`. Then ONE pass over `h` and the norm weight, 40 + 40 loads a thread at once: HW = bf16(h (w + wadd)) into LDS and each stream's sum of squares from the same loads, in kernel A's order. One barrier. Every wave forms the scales itself (no second barrier); the dot keeps a partial a stream, folded into the total by `fmaf(partial, scale, total)` when the next stream begins. The gains keep 8 loads in flight instead of 4 (the gains block was the slowest at 1 row, §9.1) |
+| one launch, 1-7 rows | `hc_one_row_late_kernel<P, I8>` | role A = the same body; role B unchanged (same grid, tickets, counters) |
+| split, 8-64 rows | `hc_down_late_kernel<RT>` + `hc_down_reduce_late_kernel`, then `hc_up_mix_tiled` as before | the down tiles stage bf16(h (w + wadd)) with no scale (no `hc_norm_scale` in front: 3 launches, not 4) and write their accumulator a stream at a time; one workgroup a row at the end of the tiles' grid forms the scales (role S's arithmetic, `hc_norm_scale`'s bits). The reduce sums each stream's partials in K order and applies its scale |
+| one launch, 8-64 rows | `hc_one_tile_late_kernel<RT, I8>` | S as before; D no longer waits for it (its first 4 steps of `mix_down` still asked for first); R waits for S and D and applies the scales (so R always runs); U as before |
+
+A K chunk of the split-K down product (448 of a 2560 stream here) may cross a stream boundary. It
+then writes its first stream's part where the split-K form writes its chunk, starts again from zero,
+and writes the rest to a slot a boundary in the scratch's `u` room (`[hc - 1][rows][ncol]` f32, unused
+by the decode tiles). The launcher takes the late tiles when every chunk crosses at most one boundary
+(`kc <= n`) and both regions fit, which the scratch hook already guarantees at this shape.
+
+Not changed: the fast form (`launch` 2; it ignores the switch), prefill (65 rows and more), bf16
+mixing matrices, and reads with `n` not whole 512-code steps or (per-row forms) `hc * n > 10240`: all
+keep the default bytes. The fast form, the prefill forms and every default kernel are untouched.
+
+**Exact as before:** the scales (each stream's sum in kernel A's / `hc_norm_scale`'s order, the same
+bits), so N in the mix (rebuilt from `h`, the published scales and `w`) and every step after d keep
+today's arithmetic. **Changed by rounding:** d and the gains: the narrowing of h (w + wadd) instead
+of h s (w + wadd), and a stream's scale applied to its partial sum instead of to each element. The
+late forms are byte-identical to one another (split and one launch, every `upw`, under
+RADIANCE_HC_AUTO=1), as the default forms are.
+
+**Machine code.** gfx1201 (ROCm 10.1 clang, `-O3 -ffp-contract=off`, VOPD off), per-function assembly
+against 310089a: all 115 existing functions instruction-identical, same resources; 14 new kernels,
+no scratch, no spills. The one launch's ticket/done/wait/finish helpers and its roles B, S and U carry
+a copy tag (`template <int C = 0>`): the late kernels take them at C = 1. Without it, sharing them
+changed the register allocation of the existing one-launch kernels (10 functions: equivalent code,
+different instructions), whose speed the AUTO table rests on.
+
+| Kernel | VGPRs | Waves a SIMD | LDS (bytes) | default counterpart |
+|---|---|---|---|---|
+| `hc_read_a_late_kernel` | 122 | 9 | 4352 + HN·2 | kernel A: 9 waves |
+| `hc_one_row_late_kernel<1, 2, 4>` | 122 / 122 / 132 | 9 | 5392-8464 + dyn | `hc_one_row_kernel`: 9 |
+| `hc_down_late_kernel<32, 64>` | 81 / 112 | 16 / 12 | 13312 / 17664 | `hc_down_tiled` |
+| `hc_down_reduce_late_kernel` | 44 | 16 | 0 | |
+| `hc_one_tile_late_kernel<32, 64>` | 111 / 152 | 12 / 9 | 13320 / 17672 | `hc_one_tile_kernel`: 111 / 133, 12 / 10 |
+
+### 10.3 Numerical bound and evidence
+
+`libr4d/r4d_hc_bound.h` models the read in f64 with nothing narrowed (s_c, N* = h s (w + wadd), z* =
+W N* / hc, d* = silu(z*), gains* = 2 sigmoid(W_inj N* / hc), u* = W_up d*, x* = mean_c sigmoid(u*) N*;
+W and W_up exact from their codes and scales) and bounds every element v of d, the gains and x:
+
+    |v_kernel - v*| <= 6 sigma_v + omega_v
+
+- sigma_v: each bf16 narrowing of a value a errs evenly within half an ulp, <= 2^-8 |a|, so with a
+  deviation <= 2^-8 |a| / sqrt(3); the deviations are carried through the read's linear maps (root sum
+  of squares) and the slopes |silu'| <= 1.1, sigmoid' <= 1/4 (2 sigmoid' <= 1/2). The down product's
+  input is narrowed once in the per-row forms (N today, h (w + wadd) late) and its operands twice in
+  the tiles (plus `mix_down` staged as bf16); `mix_up` once in the tiles; d, sigmoid(u), N in the mix,
+  x and the gains on the way out.
+- omega_v: what is not random: f32 sums, 2^-14 of the summed magnitudes (the longest chain is a few
+  hundred roundings), and the curvature of silu and sigmoid (second order).
+- The same bound holds for the default forms and the late ones, which may therefore differ by up to
+  twice it; a worst case with no cancellation (sums of magnitudes) is also computed and must hold.
+
+Evidence, `r4d_emu_hcread` (`check_late`; inputs with the streams' magnitudes 1/8, 2, 1/2, 8, row r
+x(1 + r/2), so the four scales differ 64-fold, and inject weights large enough that the gains span
+most of (0, 2)): 487 cases PASS (all of the test, 253 before). At every per-row count 1-7, the 8- and 32-row tiles, both
+connection kinds, the final mixer, hc 2, pitched rows, a wider band, a shape whose chunks cross a
+stream boundary (n 1024 hc 4, chunks of 192), Flash-Next's own (chunks of 448 cross three):
+
+| | default | late |
+|---|---|---|
+| largest error / bound: d | 0.24-0.42 | 0.27-0.40 |
+| largest error / bound: x | 0.04-0.13 | 0.04-0.19 |
+| largest error / bound: gains | 0.08-0.25 | 0.08-0.29 |
+| relative L2 error: d | 2.1-3.0e-3 | 2.1-3.0e-3 |
+| relative L2 error: x | 3.6-5.4e-3 | 3.8-5.5e-3 |
+
+Late against default: d differs in 56-65 % of elements, by at most 1-2 bf16 ulps of the largest |d|
+(max 0.031-0.125 at |d| up to ~16; relative L2 2.8-3.7e-3); x in 35-44 % of elements, max
+0.012-0.024 (relative L2 3.9-5.4e-3). That is the size of today's own rounding: the late form is as
+far from the exact read as the default is (relative L2 of the late error / the default's: d
+0.95-1.08, x 0.88-1.05), not further.
+
+The late forms agree with one another byte for byte (x, gains, codes, rotated codes, d) at every
+`upw` and under RADIANCE_HC_AUTO=1, with the guard pages before every buffer and with 16 blocks at once,
+jittered; a read the late forms do not take (n 640) keeps the default's kernels and bytes, and the
+fast form under the switch keeps the default's bytes.
+
+On the card, `r4d_selftest --case hc_read_e4m3` holds the same (`hc_read_one`, 33 "late norm" lines:
+the late forms byte-identical to one another three times on one stream, d / x / gains of the late and
+the default within the bound, the numbers printed under each line).
+
+### 10.4 What it removes and what to expect (not measured)
+
+- **Per-row (kernel A, role A):** ~24 dependent load waits and two barriers become one batch of loads
+  and one barrier, and the first `mix_down` step is in flight during it. Loads land in order, so the
+  prologue's first use still waits for that weight batch (one DRAM round trip that today follows the
+  prologue); what goes is the prologue's own chain. §9.1 puts it at 6.7 µs of kernel A's 18.7 in
+  isolation; kernel A is 12.5 µs at 4 rows in the engine. Conservatively **-2 to -4 µs a 4-row
+  read**: `--perfhc1` at M=4 split 33.2 -> ~29-31 µs, at M=1 one launch upw 2 27.3 -> ~24-26.
+- **Tiles:** split, `hc_norm_scale`'s launch and its chain go (-2 to -4 µs: 44.8 / 48.4 -> ~41-43 /
+  ~45-46 at 8 / 32 rows); one launch, D's wait for S goes (-1 to -2 µs: 37.1 / 41.5 -> ~35-36 /
+  ~39.5-40.5).
+- **A step:** 1 user, ~97 reads at 4 rows: **-0.2 to -0.4 ms (-1.3 to -2.6 % of 15.1 ms)**; 8 users,
+  ~106 reads at 32 and 8 rows: -0.1 to -0.2 ms (-0.3 to -0.7 % of ~30 ms). Window A's lesson stands:
+  `--perfhc1` µs do not carry 1:1 into the engine (the fast form lost more there than in it).
+
+### 10.5 Tests (no GPU)
+
+| Test | Result |
+|---|---|
+| `r4d_emu_hcread` (ROCm image's clang, BuildKit) | 487 cases PASS (253 before): §10.3, and the AUTO table (§9.7) |
+| gfx1201 compile of `r4d_hc_bf16.hip` | clean; 115 of 115 existing functions instruction-identical (VOPD off), 14 new, no scratch or spills (§10.2) |
+| `libr4d/isa/spin.sh` (`r4d_isa_spin`) | PASS, VOPD on and off: 27 `hc_one_` kernels (10 new), 158 spin loops (44 new), none with a cache invalidate or clock read |
+| `r4d_selftest.cpp` with HIP (`-Wall -Wextra`) | compiles; its 10 warnings are the existing ones (missing-field initializers and an unused capture in other ops' checks) |
+| host build (gcc 15, HIP off), `ctest -LE 'gpu\|oot\|slow'` | 83 of 86, as the base (images, videos: no FFmpeg; ops_doc: mawk); arch_test PASS (pinned graph and step hashes) |
+| the image's test stage (`build-image.sh`'s command with `--target test`, no load or tag) | STAGE_RESULT |
+
+### 10.6 The GPU window (`mainlobe/gpu-tests.sh hcnorm`)
+
+Build the images first (off-GPU): `mainlobe/build-image.sh -r mainlobe/hcnorm -T hcnorm` and
+`mainlobe/build-image.sh -r mainlobe/hcnorm -T hcnorm-build --target build`. Then, production stopped:
+
+    OUT=~/hcnorm-window mainlobe/gpu-tests.sh hcnorm   # all three below, end marker HCNORM-FINISHED (~2.5 h)
+    mainlobe/gpu-tests.sh hn-selftest   # ~25 min: --case hc_read_e4m3 first (seconds; stops on any FAIL or
+                                        # fault, a trap leaves a core in ~/hcnorm-cores), then --perfhc1 at
+                                        # M 1 2 4 6 8 32 warm and --cold 256: every form, the late ones against
+                                        # the same form without the switch, "fastest" lines without and with it
+    mainlobe/gpu-tests.sh hn-ab         # ~60 min: NA NAA NAL NAL2 NAA2 NA2 on production's flags, R0 and switches
+                                        # (RADIANCE_DRAFT_SELECT=1 RADIANCE_VERIFY_FAST=1
+                                        # RADIANCE_TUNE=sample_topk:sel=1 RADIANCE_MOE_FUSED=1, HIST_MASK as always);
+                                        # NAA = + RADIANCE_HC_AUTO=1, NAL = + RADIANCE_HC_AUTO=1 RADIANCE_HC_LATE_NORM=1;
+                                        # T=0 texts of three prompts sent alone, fixed-prompt T=0 cells
+                                        # (port/t0fixed.py) code and story at 1/4/8 users, 512 tokens.
+                                        # Optional arms: NL (switches + LATE, no AUTO), P (kern4, NA's reference)
+    mainlobe/gpu-tests.sh hn-kl         # ~60-70 min: the KL gate, two KL-mode runs of R0 (below)
+
+The same by hand, as §8's commands (DEV, GRP as there):
+
+    RUN=(docker run --rm "${DEV[@]}" "${GRP[@]}" --security-opt seccomp=unconfined --ulimit core=-1
+         -v "$HOME/hcnorm-cores:/cores" -e HSA_COREDUMP_PATTERN=/cores/gpucore.%p radiance-mainlobe:hcnorm-build)
+    ST='RADIANCE_HOME=/build/radiance_home /build/bin/r4d_selftest /build/radiance_home/kernels/libr4d.so'
+    "${RUN[@]}" sh -c "$ST --case hc_read_e4m3"
+    for m in 1 2 4 6 8 32; do for c in '' '--cold 256'; do "${RUN[@]}" sh -c "$ST --perfhc1 $m 30 $c"; done; done
+
+**The KL gate.** `$ML_DATA/pipeline/gates.sh` has no environment passthrough: its `gpu_start`
+takes `ENV=VAL` words before `--`, but `kl()` passes none, so `MODEL=... IMG=radiance-mainlobe:hcnorm
+gates.sh r0-late kl` would score the default. Its KL step also could not see the change: with an
+8192-token budget the steps are 2048-token chunks, which take hc_read's prefill forms. The scheduler's
+least budget is the chunk quantum, 64 (attention block 4, GDN state chunk 64: "chunk geometry: quantum
+64" in every server log), and 64-row steps are decode-band reads (the tiles' late form; the per-row
+form appears only at documents' last chunks and is covered by the bound). `hn-kl` runs gates.sh's
+`kl()` command line with the environment and that budget, twice, then the paired bootstrap; by hand:
+
+    D=$ML_DATA/; KLREF=$D/kld/orca-bf16; M=$HOME/models/radiance/mainlobe-r0/mainlobe-r0.rad
+    O=~/hcnorm-window/kl; mkdir -p $O
+    SW=(-e RADIANCE_DRAFT_SELECT=1 -e RADIANCE_VERIFY_FAST=1 -e RADIANCE_TUNE=sample_topk:sel=1 -e RADIANCE_MOE_FUSED=1)
+    for arm in base late; do
+      E=(-e RADIANCE_HC_AUTO=1 "${SW[@]}"); [ $arm = late ] && E+=(-e RADIANCE_HC_LATE_NORM=1)
+      docker run --rm --name mainlobe-ab --init --network host --user "$(id -u):$(id -g)" "${GRP[@]}" "${DEV[@]}" \
+        --security-opt seccomp=unconfined --ulimit memlock=-1 -v "$HOME/models:$HOME/models:ro" -v "$D:$D:ro" \
+        -v "$O:$O" "${E[@]}" radiance-mainlobe:hcnorm --model "$M" --tp 2 --tp-wire wht6 --kv-cache-dtype fp8 \
+        --placement expert_tiered --host-pool-mib 12288 --gpu-headroom-mib 768 --ngram-placement ram \
+        --max-model-len 131072 --max-num-seqs 8 --max-num-batched-tokens 64 --num-speculative-tokens 0 \
+        --p2p off --kld-ref "$KLREF" --kld-out "$O/r0-hn$arm-m64.json"
+    done
+    python3 -I $D/eval/kl/bootstrap.py --ref $KLREF --a $O/r0-hnbase-m64.json --b $O/r0-hnlate-m64.json
+
+A passthrough for gates.sh, for its owner (not applied here: `$ML_DATA/` is not this branch's):
+`KL_ENV="RADIANCE_HC_AUTO=1 RADIANCE_HC_LATE_NORM=1"` read once, and `gpu_start "$IMG" $KL_ENV --
+...` in `kl()` (and in `serve()` for the other steps), with `KL_MNBT=64` for this switch.
+
+**Pass, in order:**
+1. `--case hc_read_e4m3` exits 0, no `FAIL`, no `HW Exception`: 33 "late norm" lines `ok` (the late
+   forms byte-identical to one another on the card, d / x / gains within the bound; the printed error
+   / bound near the emulator's 0.3-0.4), 33 AUTO lines and 33 one-launch lines `ok`. Nothing below
+   runs otherwise.
+2. `--perfhc1`: each late form below the same form without it (the "against the same form without"
+   column), by about §10.4's -2 to -4 µs at 1-6 rows and -1 to -4 µs at 8 and 32. If a late form is
+   not faster, stop: the switch has nothing to offer there.
+3. hn-ab: T=0 texts P = NA = NAA (= NA2 = NAA2) IDENTICAL, NAL = NAL2 IDENTICAL; NAL differs from NAA
+   (expected; the summary prints the common prefixes). ms/step NAL below NAA at 1 user by ~0.2-0.4
+   ms (code-u1, story-u1), not above it at 4 and 8. The late arms decode other tokens after the
+   texts part, so read tokens/step/user beside ms/step: a drop in acceptance would show there.
+4. hn-kl: B - A (late - base) mean KL with its 95 % CI's upper end <= +0.0005 (R0 is 0.0204; INT6's
+   budget was +0.003, and this change is rounding-sized: expected |dKL| ~1e-4), and no category's
+   mean worse beyond its CI.
+
+### 10.7 Risks
+
+- **Not byte-identical.** T=0 output changes; batched T=0 was never reproducible, and now a lone
+  prompt's text parts from the default's too. Judge speed by ms/step at fixed prompts with
+  tokens/step/user beside it, quality by the KL gate.
+- **The KL gate sees the tiles' late form only** (64-row steps). The per-row form shares its error
+  model and bound (one narrowing of the down product's input, as today's kernel A) and is held to
+  it in the emulator and on the card, not by KL.
+- **Loads land in order:** the late prologue's first use waits for the weight batch asked for before
+  it. If that DRAM round trip under load outlasts the old prologue's L2 chain, the per-row gain
+  shrinks (the dot then starts with its first batch in registers, so it is not lost entirely).
+- **`hc_one_tile_late_kernel<64>`** (33-64 rows, AUTO): 152 VGPRs, 9 waves a SIMD against the
+  default's 133 and 10. The decode verify is 32 rows at 8 users; 33-64 are rare.
+- **The split tiles' scale workgroups** share the down product's grid (at its end); if the grid
+  outgrows residency they wait for slots the tiles leave, which only the reduce waits on.
