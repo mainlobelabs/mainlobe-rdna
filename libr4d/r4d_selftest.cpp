@@ -24585,6 +24585,7 @@ struct Opts {
     std::vector<int64_t> ms = { 1, 4, 8, 16, 25, 32 };
     std::vector<int64_t> ms6 = { 32 };
     double delay_mb = 8.0;
+    int nblocks = 0;   /* the rows' tunable `nblocks` (0: the block rule), as RADIANCE_TUNE=ar_hc_write:nblocks=N */
 };
 struct Cell { int wire; int64_t M; };
 std::vector<Cell> cells(const Opts& o) {
@@ -24667,6 +24668,7 @@ void worker(Rank* t) {
         const int64_t M = cl[mi].M;
         std::vector<RadParam> ip = { PI("world_size", 2), PI("M", M), PI("n", kN), PI("hc", kHc),
                                      PS("dtype", "bf16"), PI("wire", cl[mi].wire) };
+        if (t->o.nblocks > 0) ip.push_back(PI("nblocks", t->o.nblocks));
         void* inst = nullptr;
         int rc = t->failed->load() ? RAD_E_STATE : t->ar->init(ip.data(), (int)ip.size(), t->rank, 2, &inst);
         if (rc != RAD_OK) t->failed->store(1);
@@ -24795,9 +24797,10 @@ static void ar1r_perf(const Plugin& pl, const ar1rp::Opts& o) {
     for (int64_t m : o.ms6) ms6 += (ms6.empty() ? "" : ",") + std::to_string(m);
     std::printf("--perfar1r: ar_hc_write through pinned host memory (--p2p off) at n %lld hc %lld, M %s "
                 "on the exact wire and %s on the rotated one, on devices %d and %d; %d iterations an arm "
-                "of a 256 KiB read and the write; late1 delays rank 1 by a %.1f MB read; "
+                "of a 256 KiB read and the write; late1 delays rank 1 by a %.1f MB read; blocks %s; "
                 "GPU_MAX_HW_QUEUES=%s\n", (long long)kN, (long long)kHc, ms.c_str(),
-                ms6.empty() ? "none" : ms6.c_str(), devs[0], devs[1], o.iters, o.delay_mb, hwq ? hwq : "unset");
+                ms6.empty() ? "none" : ms6.c_str(), devs[0], devs[1], o.iters, o.delay_mb,
+                o.nblocks > 0 ? fmt("%d (tuned)", o.nblocks).c_str() : "the rule", hwq ? hwq : "unset");
     std::atomic<int> failed{0};
     StBarrier bar(2);
     Rank rk[2];
@@ -24846,11 +24849,13 @@ static void ar1r_perf(const Plugin& pl, const ar1rp::Opts& o) {
         const int64_t n16 = M * kN / 8;
         int words = 0;
         if (wire == 0) {
-            const int64_t nbk = std::min<int64_t>(std::max<int64_t>(n16 / 1400, 4), 24);
+            int64_t nbk = o.nblocks > 0 ? o.nblocks : std::min<int64_t>(std::max<int64_t>(n16 / 1400, 4), 24);
+            nbk = std::min(nbk, n16);
             words = (int)(((n16 + nbk - 1) / nbk + 1023) / 1024);
         } else {
             const int64_t chunks = (M * kN / 64 + 7) / 8;
-            const int64_t nbk = std::min<int64_t>(std::min<int64_t>(std::max<int64_t>(n16 / 1400, 4), 48), chunks);
+            int64_t nbk = o.nblocks > 0 ? o.nblocks : std::min<int64_t>(std::max<int64_t>(n16 / 1400, 4), 48);
+            nbk = std::min(nbk, chunks);
             words = (int)((((chunks + nbk - 1) / nbk) + 15) / 16);
         }
         for (int f = 0; f < 2; ++f) {
@@ -28287,13 +28292,14 @@ static void usage(void) {
                 "             workgroups, on lane 0 ordered and beside (any-order), and with `extra`\n"
                 "             (2) waiting streams; iteration and bracketed per-op times. Skips on one\n"
                 "             card. Run with GPU_MAX_HW_QUEUES=8.\n"
-                "  --perfar1r [iters] [M,M,..] [MB] [M6,..]:  MAINLOBE ar2, two cards:\n"
+                "  --perfar1r [iters] [M,M,..] [MB] [M6,..] [NB]:  MAINLOBE ar2, two cards:\n"
                 "             RADIANCE_AR_ONEREAD's ar_hc_write_host against the two-read kernel at\n"
                 "             n 2560, hc 4 and each M (1,4,8,16,25,32) on the exact wire and each M6\n"
                 "             (32) on the rotated one (\"-\": none): both forms' bytes from the same\n"
                 "             inputs, then the write behind a short kernel on both ranks at once\n"
                 "             (iteration and bracketed us) and with rank 1 late by an MB (8) read (the\n"
-                "             late rank's write: nothing to wait for). Skips on one card. Run with\n"
+                "             late rank's write: nothing to wait for), at the block rule or NB blocks\n"
+                "             (8, 16, 24: the rows' `nblocks`). Skips on one card. Run with\n"
                 "             GPU_MAX_HW_QUEUES=8.\n"
                 "  --perfhc M [iters]:  hc_read_e4m3 at Qwen3.8-Flash-Next's shape and M rows, every\n"
                 "             prefill-tile form (PF2 from M=512) compared byte for byte and timed\n"
@@ -28446,6 +28452,7 @@ int main(int argc, char** argv) {
     const char* ar1r_ms = nullptr;
     const char* ar1r_ms6 = nullptr;
     double ar1r_mb = 8.0;
+    int ar1r_nb = 0;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--real")) {
             if (i + 5 >= argc) { usage(); return 2; }
@@ -28589,6 +28596,7 @@ int main(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar1r_ms = argv[++i];
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar1r_mb = std::strtod(argv[++i], nullptr);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar1r_ms6 = argv[++i];
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar1r_nb = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--perfmhcpre")) {
             /* mhc_pre and mhc_post at GLM's shape, 16-byte rows against pitched ones. */
             if (i + 1 >= argc) { usage(); return 2; }
@@ -28833,10 +28841,15 @@ int main(int argc, char** argv) {
         }
         for (int64_t m : o.ms6)
             if (m * 2560 % 64) { std::fprintf(stderr, "--perfar1r: the rotated wire takes whole groups\n"); return 2; }
+        if (ar1r_nb != 0 && ar1r_nb != 8 && ar1r_nb != 16 && ar1r_nb != 24) {
+            std::fprintf(stderr, "--perfar1r: blocks 0 (the rule), 8, 16 or 24 (the tunable's values)\n");
+            return 2;
+        }
+        o.nblocks = ar1r_nb;
         o.delay_mb = ar1r_mb > 0.0 && ar1r_mb <= 64.0 ? ar1r_mb : 8.0;
         ar1r_perf(pl, o);
 #else
-        (void)ar1r_it; (void)ar1r_ms; (void)ar1r_ms6; (void)ar1r_mb;
+        (void)ar1r_it; (void)ar1r_ms; (void)ar1r_ms6; (void)ar1r_mb; (void)ar1r_nb;
         skip("--perfar1r", "built without HIP");
 #endif
         return g_fail ? 1 : 0;

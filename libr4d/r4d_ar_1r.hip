@@ -9,9 +9,10 @@
 // Each step is a loop over the thread's words that waits for one word's loads before it asks for
 // the next, and the write waits for each stream's word in turn. Under --p2p off the peer's message
 // sits in pinned host memory (fine-grained, uncached), so every read of it is a PCIe round trip.
-// At a 16-row verify (4 words a thread at most, nb_for's 4 blocks of 1024 threads) that is four
-// host round trips and eight dependent loads of h behind the handshake on every all-reduce, 96 a
-// step, and the second read of the message is a whole crossing of the link that buys nothing.
+// At a 16-row verify (two words a thread, nb_for's 4 blocks of 1024 threads) that is four host
+// round trips after the flag's (the check twice, the reduce twice) and eight dependent loads of h
+// behind the handshake on every all-reduce, 96 a step, and the second read of the message is a
+// whole crossing of the link that buys nothing.
 //
 // This kernel keeps the protocol and the arithmetic and changes only when the bytes are asked for:
 //   - before the push: every word of y the thread owns, all at once;
