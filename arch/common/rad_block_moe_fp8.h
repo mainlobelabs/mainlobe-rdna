@@ -255,6 +255,9 @@ struct MoeFP8 {
          * tokens runs both experts in two launches where the layer is the form they serve
          * (MoeFP8::dec_rows); 0, the default, declares neither. */
         int64_t fused_rows   = 0;
+        /* MAINLOBE RADIANCE_MOE_PERSIST (rad_arch.h: moe_persist_mode): 2 also declares
+         * `moe_dec_one` beside the pair (MoeFP8::op_dec_one); 0 and 1 declare nothing more. */
+        int     persist      = 0;
     };
 
     /* Only the four planes with one row per (token, slot) are a pass tall; everything else has one
@@ -403,7 +406,12 @@ struct MoeFP8 {
      * `dec_rows`), so both decide on the same T. */
     int64_t dec_rows = 0;
     rad_op  op_dec_up = 0, op_dec_down = 0;
+    /* MAINLOBE RADIANCE_MOE_PERSIST=2: the pair in one launch (moe_dec_one), issued in its place on
+     * the same passes where it resolved, behind the protected experts' launches. */
+    rad_op  op_dec_one = 0;
     int  declare_dec(RadBuilder* b, int64_t wq0, int64_t wq1);
+    void declare_dec_one(RadBuilder* b, int64_t wq0, int64_t wq1, int64_t rows,
+                         const std::vector<rad_weight>& wu, const std::vector<rad_weight>& wd);
     bool dec_takes(int64_t T, int64_t rows) const { return T <= dec_rows && rows == T; }
     void pass_dec(RadCtx* c, int64_t r0, int64_t rows, bool gate_done) const;
     /* The protected experts' three launches (op_pgu, gq_prot, op_pdn) over the trailing offsets. */
@@ -1860,7 +1868,58 @@ inline int MoeFP8::declare_dec(RadBuilder* b, int64_t wq0, int64_t wq1) {
     op_dec_up = up;
     op_dec_down = down;
     dec_rows = rows;
+    if (c.persist == 2) declare_dec_one(b, wq0, wq1, rows, wu, wd);
     return RAD_OK;
+}
+
+/* MAINLOBE RADIANCE_MOE_PERSIST=2: `moe_dec_one` over the pair's operands, declared after them (so
+ * every buffer either touches is live across the block, as theirs are). Its weights in operand
+ * order: the gate_up tables and the shared gate_up's weight and scale (the pair's `wu`), then the
+ * down tables and the shared down's (`wd`). A table operand takes an equal share of the tables'
+ * weights, so the expert count must be even (two equal parity classes); otherwise, or where no
+ * library serves it, op_dec_one stays 0 and the pair runs (a note says why, once). */
+inline void MoeFP8::declare_dec_one(RadBuilder* b, int64_t wq0, int64_t wq1, int64_t rows,
+                                    const std::vector<rad_weight>& wu,
+                                    const std::vector<rad_weight>& wd) {
+    const char* why = nullptr;
+    if (n_reg % 2)
+        why = "its quantised experts are an odd count";
+    else if (!rad_op_declared(b, "moe_dec_one"))
+        why = "no loaded library declares moe_dec_one";
+    if (!why) {
+        std::vector<rad_weight> ws(wu);
+        ws.insert(ws.end(), wd.begin(), wd.end());
+        op_dec_one = rad_decl_op(b, "moe_dec_one",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", 2 * wq0),
+                                            RAD_INT("K", g.n_embd), RAD_INT("n_expert", n_reg),
+                                            RAD_INT("top_k", c.top_k),
+                                            RAD_INT("group", RAD_FP8_BLOCK),
+                                            RAD_STR("dtype", kServed[5]), RAD_INT("N_odd", 2 * wq1),
+                                            RAD_INT("K_odd", g.n_embd), RAD_INT("parts", 2),
+                                            RAD_INT("N_sh", 2 * c.n_ff_shared),
+                                            RAD_STR("sh_dtype", "i8a8"),
+                                            RAD_INT("N_dn", g.n_embd), RAD_INT("K_dn", wq0),
+                                            RAD_INT("K_dn_odd", wq1),
+                                            RAD_INT("K_sh", c.n_ff_shared),
+                                            RAD_STR("act", c.shared_ungated ? "none" : "sigmoid")),
+                                 ws.data(), (int)ws.size());
+        if (op_dec_one) {
+            const rad_buf rd[9] = { w.hr.q, w.hr.s, w.sorted, w.eoff, w.h.q8, w.h.s8, w.ew,
+                                    w.sgate, w.edn };
+            const rad_buf wr[8] = { w.egu, w.eff.q, w.eff.s, w.sff.q8, w.sff.s8, w.edn, w.h.x,
+                                    w.sout };
+            rad_op_reads (b, op_dec_one, rd, op_pdn ? 9 : 8);
+            rad_op_writes(b, op_dec_one, wr, 8);
+        } else {
+            why = "moe_dec_one did not resolve";
+        }
+    }
+    if (why) {
+        static bool told = false;
+        if (!told) rad_note(b, "RADIANCE_MOE_PERSIST=2: layer %d keeps the two persistent launches: "
+                               "%s", layer, why);
+        told = true;
+    }
 }
 
 /* MAINLOBE RADIANCE_MOE_FUSED: a pass's experts in two launches (dec_rows). The router, the rotated
@@ -1875,6 +1934,31 @@ inline void MoeFP8::pass_dec(RadCtx* c_, int64_t r0, int64_t rows, bool gate_don
     else if (!gate_done)
         RAD_ISSUE_N(c_, op_sgate, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_sgate),
                     brow_slice(w.sgate, r0, rows, 1));
+    /* MAINLOBE RADIANCE_MOE_PERSIST=2: the protected experts first (they read the router's sort and
+     * the block input, and the one launch sums their rows), then both halves in one launch. */
+    if (op_dec_one) {
+        issue_prot(c_, r0, rows);
+        RAD_ISSUE_N(c_, op_dec_one, rows,
+                    brow_slice(w.hr.q, r0, rows, g.n_embd),
+                    brow_slice(w.hr.s, r0, rows, g.n_embd / RAD_FP8_BLOCK),
+                    RAD_WTAB(w_gu[0], half), RAD_WTAB(w_gus[0], half),
+                    brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
+                    RAD_WTAB(w_gu[1], half), RAD_WTAB(w_gus[1], half),
+                    brows(w.egu, rows * k), brows(w.eff.q, rows * k), brows(w.eff.s, rows * k),
+                    brow_slice(w.h.q8, r0, rows, g.n_embd),
+                    brow_slice(w.h.s8, r0, rows, g.n_embd / RAD_FP8_BLOCK),
+                    RAD_W(sh_gate_up.w), RAD_W(sh_gate_up.ws),
+                    brow_slice(w.sff.q8, r0, rows, fs),
+                    brow_slice(w.sff.s8, r0, rows, fs / RAD_FP8_BLOCK),
+                    RAD_WTAB(w_dn[0], half), RAD_WTAB(w_dns[0], half),
+                    RAD_WTAB(w_dn[1], half), RAD_WTAB(w_dns[1], half),
+                    brow_slice(w.ew, r0, rows, k), brows(w.edn, rows * k),
+                    brow_slice(w.h.x, r0, rows, g.n_embd),
+                    RAD_W(sh_down.w), RAD_W(sh_down.ws),
+                    brow_slice(w.sgate, r0, rows, 1), brow_slice(w.sout, r0, rows, g.n_embd));
+        (void)rad_expert_prefetch_mark(c_);
+        return;
+    }
     RAD_ISSUE_N(c_, op_dec_up, rows,
                 brow_slice(w.hr.q, r0, rows, g.n_embd),
                 brow_slice(w.hr.s, r0, rows, g.n_embd / RAD_FP8_BLOCK),

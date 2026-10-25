@@ -682,6 +682,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         std::getenv("RADIANCE_MOE_FUSED"));
             mc.fused_rows = 0;
         }
+        /* MAINLOBE RADIANCE_MOE_PERSIST=2: the fused pair also as one launch (moe_dec_one). Modes
+         * 0 and 1 declare nothing here: libr4d reads 1 (and 2) in the pair's own launchers. */
+        mc.persist = moe_persist_mode();
+        if (mc.persist < 0) {
+            if (g.rank == 0)
+                fprintf(stderr, "radiance: qwen4exp: RADIANCE_MOE_PERSIST=%s is not 0, 1 or 2: the "
+                                "routed blocks keep moe_dec's launches\n",
+                        std::getenv("RADIANCE_MOE_PERSIST"));
+            mc.persist = 0;
+        }
         if (mc.n_expert <= 0 || mc.top_k <= 0 || mc.top_k > mc.n_expert) {
             fprintf(stderr, "radiance: qwen4exp: the container describes %lld expert(s) with "
                             "top_k %lld\n", (long long)mc.n_expert, (long long)mc.top_k);
@@ -1237,6 +1247,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         64, std::max<int64_t>(1, g.max_seqs * (1 + (g.max_spec > 0 ? g.max_spec : 0))));
     int n_fused = 0;
     int n_moe_dec = 0;   /* MAINLOBE RADIANCE_MOE_FUSED: blocks declaring the two launches */
+    int n_moe_one = 0;   /* MAINLOBE RADIANCE_MOE_PERSIST=2: of those, blocks declaring moe_dec_one */
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
@@ -1436,6 +1447,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             /* MAINLOBE RADIANCE_MOE_FUSED: steps the block sums itself take no gather here. */
             lay.hc_ffn.moe_fused_rows = lay.mlp.dec_rows;
             n_moe_dec += lay.mlp.dec_rows > 0;
+            n_moe_one += lay.mlp.op_dec_one != 0;
         }
     }
 
@@ -1446,6 +1458,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 n_moe_dec, (long long)g.n_layer, (long long)m.moecfg.fused_rows,
                 n_moe_dec ? "" : " (none: w4nl64a8h experts, an int8 shared expert and a library "
                                  "serving both ops are needed)");
+    if (m.moecfg.persist == 2 && m.moecfg.fused_rows > 0 && g.rank == 0)
+        fprintf(stderr, "radiance: qwen4exp: RADIANCE_MOE_PERSIST=2: %d of those %d run them in one "
+                        "launch (moe_dec_one)\n", n_moe_one, n_moe_dec);
 
     if (ctx->fused_hc_ar && g.rank == 0)
         fprintf(stderr, "radiance: qwen4exp: --fused-hc-ar %s: %d of %lld blocks run their out "

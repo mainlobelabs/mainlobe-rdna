@@ -711,6 +711,20 @@ inline int64_t moe_fused_rows() {
     return v < kMoeFusedRows ? (int64_t)v : kMoeFusedRows;
 }
 
+/* MAINLOBE RADIANCE_MOE_PERSIST (mainlobe/MOE2.md): the routed block's experts as packed work lists
+ * in persistent launches, where RADIANCE_MOE_FUSED runs them in two launches. `1`: the pair's own
+ * launches take the persistent kernels (libr4d reads the switch; nothing is declared here). `2`:
+ * the same, and MoeFP8::declare_dec also declares `moe_dec_one`, both in one launch, which a pass
+ * issues in place of the pair where it resolved. Unset, empty or `0`: 0. Anything else -1, which
+ * the architecture reports and treats as 0. Read at declare. */
+inline int moe_persist_mode() {
+    const char* e = std::getenv("RADIANCE_MOE_PERSIST");
+    if (!e || !*e || !std::strcmp(e, "0")) return 0;
+    if (!std::strcmp(e, "1")) return 1;
+    if (!std::strcmp(e, "2")) return 2;
+    return -1;
+}
+
 /* One read: a `prefetch` of up to kPrefetchWeights weights, in the order the kernels after it
  * stream them, `bytes` in all (each weight gives at most what it holds), and where it goes
  * (prefetch_lane). `op` 0 is no read. */
