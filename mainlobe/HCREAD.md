@@ -388,11 +388,11 @@ Files:
 | `--perfhc1` at 1 row | 29.6 µs (27.6 one launch, upw 2) | ~14 µs |
 | 1 user, ms a step | 15.1 (hc_read 2.48 on the critical path) | **-1.0 to -1.5 ms (-7 to -10 %)**: -10 to -13 µs of kernel time on ~97 four-row reads, ~-9 µs on ~6 one-row reads, one dependent launch fewer a read (~0.7 µs in the engine, where the step's ~1,190 kernels leave ~0.8 ms of gaps) |
 | 8 users | 30.7 (hc_read ~3.6) | no read below 8 rows (verify 32, MTP passes 8); AUTO's tiles there gave -0.5 % in window A: **~-0.15 ms** |
+| 4 users | 23.6 | the MTP rounds' 4-row reads take the fast form, the verify (16 rows) the tiles: small |
 
 The gain is kernel time, which should carry into the engine: window A's one-launch tiles saved 5-6 µs a
 read in `--perfhc1` but ~0.2 ms a step, because 3 of those µs a launch are `--perfhc1`'s dependent-launch
 floor (2.14 µs) against the engine's ~0.7 µs.
-| 4 users | 23.6 | the MTP rounds' 4-row reads take the fast form, the verify (16 rows) the tiles: small |
 
 ### 9.4 Exactness evidence (no GPU)
 
