@@ -647,6 +647,10 @@ void r4d_moe_gemm_pin_down_dec(int pin);
 // (refused likewise, and below 512 rows, whose scratch is not sized for their weight planes).
 // All bit-identical; r4d_selftest compares their bytes.
 void r4d_hc_read_pin_prefill(int form);
+// Test hook (MAINLOBE hcfast): sets the RADIANCE_HC_AUTO rule, the form a decode or verify read
+// takes by its row count, in place of the environment's: "1" the built-in rule, "ROWS:FORM[/UPW],..."
+// a rule of the caller's, null, "" or "0" off. Every form writes the same bytes.
+void r4d_hc_read_pin_auto(const char* spec);
 // Test hook: pins the MLA matrix row's key load. 0 is the launcher's rule (sixteen-byte vectors
 // wherever the cache rows are aligned to them), 1 the element-wise load the rule falls back to.
 // Bit-identical; r4d_selftest compares them and --perfmla times both.

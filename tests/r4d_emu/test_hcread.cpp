@@ -49,6 +49,8 @@ extern int emu_grids;
 extern const char* emu_last_kernel;
 extern int emu_resident;
 extern int emu_jitter_us;
+/* RADIANCE_HC_AUTO's rule, set in place of the environment (r4d_hc_bf16.hip, MAINLOBE hcfast). */
+extern "C" void r4d_hc_read_pin_auto(const char* spec);
 
 namespace {
 
@@ -306,6 +308,70 @@ bool served(const Case& c) {
     return c.lr == 320 && c.rows <= 64 && 64 % c.hc == 0;
 }
 
+/* The fast per-row form's U passes for `upw` (hc_fast_passes: 0 is 2, then 4, then 1), 0 if none. */
+int fast_passes(const Case& c, int upw) {
+    const long long ipb = 64 / c.hc;
+    for (int p : { 2, 4, 1 }) {
+        if (upw > 0 && p != upw) continue;
+        if (128 % (p * ipb) == 0 && c.n % (p * ipb) == 0) return p;
+    }
+    return 0;
+}
+/* Whether the fast per-row form (`launch` 2) serves this case at `upw`. */
+bool served_fast(const Case& c, int upw) {
+    return c.lr == 320 && c.rows >= 1 && c.rows <= 7 && (c.hc == 2 || c.hc == 4) &&
+           c.hc * c.n <= 20 * 512 && c.n % 256 == 0 && fast_passes(c, upw) > 0;
+}
+
+/* The fast per-row form against the split launches' bytes `ref`: each `upw`, then (at the first
+ * served one) with the guard pages before every buffer and with 16 blocks at once, jittered. */
+void check_fast(const Case& c, Inputs& in, const Outputs& ref) {
+    int first = -1;
+    for (int upw : { 0, 1, 2, 4 }) {
+        Outputs one;
+        const int rc = run(c, in, 2, upw, one);
+        ++cases;
+        std::string bad = rc == RAD_OK ? diff(ref, one) : std::string(" (refused)");
+        const bool fast_ran = grids == 1 && kernel.find("hc_one_fast_kernel") != std::string::npos;
+        const bool want = served_fast(c, upw);
+        if (want != fast_ran)
+            bad += want ? " (ran " + std::to_string(grids) + " grids, last " + kernel + ")"
+                        : " (took the fast form for a read it should decline)";
+        if (!bad.empty()) {
+            ++fails;
+            std::printf("FAIL %s, launch 2 upw %d: differs from the split launches in%s\n", c.what,
+                        upw, bad.c_str());
+        } else {
+            std::printf("ok   %s, launch 2 upw %d: byte-identical (%s)\n", c.what, upw,
+                        fast_ran ? "the fast form" : "declined: the split launches");
+        }
+        if (want && first < 0) first = upw;
+    }
+    if (first < 0) return;
+    for (int pass = 0; pass < 2; ++pass) {
+        Outputs one;
+        g_guard_before = pass == 0;
+        emu_resident = pass == 1 ? 16 : 0;
+        emu_jitter_us = pass == 1 ? 50 : 0;
+        const int rc = run(c, in, 2, first, one);
+        g_guard_before = false;
+        emu_resident = 0;
+        emu_jitter_us = 0;
+        ++cases;
+        std::string bad = rc == RAD_OK ? diff(ref, one) : std::string(" (refused)");
+        if (grids != 1 || kernel.find("hc_one_fast_kernel") == std::string::npos)
+            bad += " (ran " + std::to_string(grids) + " grids, last " + kernel + ")";
+        const char* how = pass == 0 ? "guard pages before every buffer" : "16 blocks at once, jittered";
+        if (!bad.empty()) {
+            ++fails;
+            std::printf("FAIL %s, launch 2 upw %d, %s: differs from the split launches in%s\n",
+                        c.what, first, how, bad.c_str());
+        } else {
+            std::printf("ok   %s, launch 2 upw %d, %s: byte-identical\n", c.what, first, how);
+        }
+    }
+}
+
 void check(const Case& c, std::initializer_list<int> upws, bool model = true) {
     std::printf("case %s: n %lld, hc %lld, lowrank %lld, %lld rows\n", c.what, c.n, c.hc, c.lr, c.rows);
     Inputs in = make_inputs(c);
@@ -372,6 +438,8 @@ void check(const Case& c, std::initializer_list<int> upws, bool model = true) {
                         one_ran ? "one grid" : "declined: the split launches");
         }
     }
+    /* The fast per-row form (`launch` 2) at every row count it serves, and its decline at 8. */
+    if (c.rows <= 8) check_fast(c, in, ref);
     if (!served(c)) return;
     /* The one launch again at its first width: with the guard pages before every buffer, then with
      * 16 blocks resident at once and their starts jittered (the guard pages after). */
@@ -396,6 +464,47 @@ void check(const Case& c, std::initializer_list<int> upws, bool model = true) {
                         c.what, upw, how, bad.c_str());
         } else {
             std::printf("ok   %s, launch 1 upw %d, %s: byte-identical\n", c.what, upw, how);
+        }
+    }
+}
+
+/* RADIANCE_HC_AUTO (r4d_hc_read_pin_auto): the form each row count takes, byte-identical to the
+ * split launches either way. The built-in rule: the fast form below 8 rows, the one launch's tiles
+ * to 64, the split launches past it. A rule of the caller's, then a malformed one (off). */
+void check_auto() {
+    struct Want { const char* rule; long long rows; const char* kernel; int grids; };
+    const Want ws[] = {
+        { "1", 1, "hc_one_fast_kernel", 1 },  { "1", 4, "hc_one_fast_kernel", 1 },
+        { "1", 7, "hc_one_fast_kernel", 1 },  { "1", 8, "hc_one_tile_kernel", 1 },
+        { "1", 32, "hc_one_tile_kernel", 1 }, { "1", 65, "", 2 },
+        { "1:1/2,2-7:2,8-64:0", 1, "hc_one_row_kernel", 1 },
+        { "1:1/2,2-7:2,8-64:0", 3, "hc_one_fast_kernel", 1 },
+        { "1:1/2,2-7:2,8-64:0", 8, "", 4 },
+        { "4:2/4", 4, "hc_one_fast_kernel", 1 }, { "4:2/4", 2, "", 2 },
+        { "1-9:3", 4, "", 2 },
+    };
+    for (const Want& w : ws) {
+        /* The rotated twin to 64 rows; the prefill tile past it as the 65-row case above. */
+        const Case c = { "auto", 512, 4, 320, w.rows, 1, 1, w.rows <= 64 ? 1 : 0, 1, 0, 0, 0 };
+        Inputs in = make_inputs(c);
+        Outputs ref, got;
+        r4d_hc_read_pin_auto(nullptr);
+        const int rc0 = run(c, in, 0, 0, ref);
+        r4d_hc_read_pin_auto(w.rule);
+        const int rc1 = run(c, in, 0, 0, got);
+        r4d_hc_read_pin_auto(nullptr);
+        ++cases;
+        std::string bad = rc0 == RAD_OK && rc1 == RAD_OK ? diff(ref, got) : std::string(" (refused)");
+        /* The split launches: their two (per-row) or more (tiled) grids, none of them hc_one_. */
+        const bool form_ok = *w.kernel ? grids == w.grids && kernel.find(w.kernel) != std::string::npos
+                                       : grids >= w.grids && kernel.find("hc_one_") == std::string::npos;
+        if (!form_ok) bad += " (ran " + std::to_string(grids) + " grids, last " + kernel + ")";
+        if (!bad.empty()) {
+            ++fails;
+            std::printf("FAIL RADIANCE_HC_AUTO=%s at %lld rows:%s\n", w.rule, w.rows, bad.c_str());
+        } else {
+            std::printf("ok   RADIANCE_HC_AUTO=%s at %lld rows: %s, byte-identical\n", w.rule, w.rows,
+                        *w.kernel ? w.kernel : "the split launches");
         }
     }
 }
@@ -435,6 +544,14 @@ int main() {
     check({ "lowrank 256 (declined)", 512, 4, 256, 4, 1, 1, 0, 1, 0, 0, 0 }, { 0 });
     check({ "hc 3 (declined)", 512, 3, 320, 4, 1, 1, 0, 1, 0, 0, 0 }, { 0 });
     check({ "65 rows (declined)", 512, 4, 320, 65, 1, 1, 0, 1, 0, 0, 0 }, { 0 }, false);
+
+    /* The fast form's chunked N at other stream widths: 8 steps (two chunks), 12 (three), and a
+     * width past its 20 steps, which it declines. */
+    check({ "n 1024 hc 4, 4 rows (two chunks)", 1024, 4, 320, 4, 1, 1, 1, 1, 0, 0, 0 }, { 0 });
+    check({ "n 1536 hc 4 pitched, 5 rows (three chunks)", 1536, 4, 320, 5, 1, 1, 0, 0, 8, 8, 0 }, { 0 });
+    check({ "n 3072 hc 4, 2 rows (fast declined)", 3072, 4, 320, 2, 1, 1, 0, 1, 0, 0, 0 }, { 0 });
+
+    check_auto();
 
     std::printf("%s: %d case(s), %d failure(s)\n", fails ? "FAIL" : "PASS", cases, fails);
     return fails ? 1 : 0;

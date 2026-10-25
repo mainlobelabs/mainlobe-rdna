@@ -55,7 +55,9 @@
 
 #include <atomic>
 #include <type_traits>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include "r4d.h"
 #include "r4d_emit.h"
@@ -4171,6 +4173,553 @@ constexpr long kOneRowStaticLds = (long)(kWaves * kHcMax + kHcMax) * (long)sizeo
                                 + (long)kWaves * kWave * 8 * (long)sizeof(unsigned short)
                                 + 4L * kOneRgMax * kUpRows * (long)sizeof(unsigned short) + 16;
 
+/* ==================================================== hc_read, the fast per-row form (MAINLOBE hcfast)
+ *
+ * The tunable `launch` 2 (or RADIANCE_HC_AUTO, below) issues a decode or verify read of one to
+ * kFastRows rows as one kernel whose roles are cut for the weight stream rather than copied from
+ * the split launches. mainlobe/HCREAD.md, "hcfast", has the measurements behind it; in short, at
+ * four rows kernel A streams mix_down at ~270 GB/s because its 84 workgroups each own one row: the
+ * four rows' workgroups read the same columns, so three quarters of the loads in flight are L2
+ * hits, and a wave keeps only kDotU (4) loads of its column in flight, ten dependent round trips a
+ * column. Kernel B waits behind a launch boundary, then for d, then for its weights.
+ *
+ *   SG  one workgroup a row (the smallest tickets): kernel A's prologue with every load of `h` and
+ *       the norm weight issued at once, the scales and N published to the scratch (N in `u`'s
+ *       room, [rows, HN] bf16), then the inject gains from N in LDS.
+ *   D   a workgroup owns kWaves columns of mix_down for every row, a wave one column: the wave
+ *       loads its whole column (kFastSteps sixteen-code vectors and their scales a lane) before
+ *       it waits for SG, so all of mix_down is in flight at once and read once. It then stages N
+ *       in kFastKC-element chunks of every row and runs kernel A's dot per row: decode a step's
+ *       codes once, then each row's sixteen products and its fmaf into the row's accumulator.
+ *   U   hc_up_mix_kernel's body over P 64-row passes (default 2: 80 workgroups at n 2560, so SG,
+ *       D and U, 121-127 workgroups, are resident together at nine waves a SIMD): every pass's
+ *       quarter of mix_up and the mix's `h` and norm weight loaded before the wait for D.
+ *
+ * Bit-identical to the split launches (hc_read_a_kernel<true>, hc_up_mix_kernel<rows, true, I8>):
+ *   - the scales: each stream's sum over a thread's elements t + 256 j ascending, wave_sum, the
+ *     waves in order, __frsqrt_rn; N = f2bf(h * scale * (w + wadd)), as kernel A narrows it;
+ *   - d: a lane's chain over the column's 512-code steps in order, each step's sixteen fmaf
+ *     products from zero, then fmaf(p, scale, acc); wave_sum; silu; f2bf. N is staged in LDS in a
+ *     lane-transposed order (a lane's sixteen values in two 16-byte slots 512 bytes apart), which
+ *     moves addresses only;
+ *   - the gains: one_dot_lds's lane chains (ascending, loads batched kFastGainU deep instead of
+ *     kDotU, which only moves when a load issues);
+ *   - u, x and the codes: hc_up_mix_kernel's, as role B already restates them.
+ * The tickets and waits are role B's: a role waits only on smaller tickets (SG on nothing, D on
+ * SG, U on D), so residency matters for speed only. Every poll is one_wait's (relaxed, bounded by
+ * R4D_ONE_SPIN_MAX, one acquire after), and the kernel's name holds `hc_one_`, so libr4d/isa/spin.sh
+ * checks it. The counter block is the one launch's, and its header is reset the same way.
+ *
+ * Every helper with a loop is this form's own copy, so the existing kernels' instantiations keep
+ * their callers (see one_dot16). */
+constexpr int  kFastRows    = 7;                        /* kDecMinRows - 1: the per-row band */
+constexpr int  kFastSteps   = 20;                       /* 512-code steps a D wave holds: HN <= 10240 */
+constexpr long kFastKC      = 2048;                     /* N elements a D workgroup stages per chunk */
+constexpr int  kFastCS      = (int)(kFastKC / kHc8Step);   /* steps a chunk: 4 */
+constexpr int  kFastSgJ     = kFastSteps * (int)kHc8Step / kThreads;   /* SG elements a thread: 40 */
+constexpr int  kFastHcMax   = 4;                        /* streams the form serves: 2 or 4 */
+constexpr int  kFastPMax    = 4;                        /* U passes a workgroup, at most */
+constexpr int  kFastGainU   = 10;                       /* injw loads a gains wave keeps in flight */
+static_assert(kFastKC % kHc8Step == 0 && kFastSteps % kFastCS == 0, "whole steps a chunk");
+
+struct HcFastArgs {
+    const unsigned short* h;
+    const float*          w;
+    const void*           down;
+    const void*           up;
+    const unsigned short* injw;
+    unsigned short*       dbuf;        /* d, [rows, lr] bf16 */
+    float*                scale;       /* the norm scales, [rows, kHcMax] */
+    unsigned short*       nbuf;        /* N, [rows, HN] bf16: the scratch's `u` room */
+    unsigned short*       inj;
+    unsigned short*       x;
+    unsigned char*        q;
+    float*                qs;
+    unsigned char*        rq;
+    float*                rqs;
+    unsigned int*         ctr;
+    long  dld, uld, rows, n, lr, hrow, irow, xrow, qrow, srow, rqrow, rsrow;
+    int   hc, P, i8;
+    float eps, wadd;
+    unsigned nsg, nd, nu;      /* workgroups of SG (one a row), D and U */
+};
+
+/* one_ticket, one_done, one_wait and one_finish, restated for this form (see the note above). */
+__device__ __forceinline__ unsigned fast_ticket(unsigned int* ctr, unsigned int& s_t) {
+    if (threadIdx.x == 0)
+        s_t = __hip_atomic_fetch_add(&ctr[kOneTicket], 1u, __ATOMIC_RELAXED,
+                                     __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
+    return s_t;
+}
+__device__ __forceinline__ void fast_done(unsigned int* ctr, int which) {
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0)
+        __hip_atomic_fetch_add(&ctr[which], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+}
+__device__ __forceinline__ void fast_wait(unsigned int* ctr, int which, unsigned want) {
+    if (threadIdx.x == 0) {
+        unsigned z = 0;
+        while (__hip_atomic_load(&ctr[which], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < want) {
+            __builtin_amdgcn_s_sleep(2);
+            if (++z > R4D_ONE_SPIN_MAX) __builtin_trap();
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    }
+    __syncthreads();
+    __threadfence();
+}
+__device__ __forceinline__ void fast_finish(unsigned int* ctr, unsigned nlast) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned prev = __hip_atomic_fetch_add(&ctr[kOneFin], 1u, __ATOMIC_RELAXED,
+                                                     __HIP_MEMORY_SCOPE_AGENT);
+        if (prev + 1u == nlast)
+            for (int k = 0; k < kOneHdr; ++k)
+                __hip_atomic_store(&ctr[k], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+}
+
+/* one_dot_lds (the gains' dot), restated: lane L sums elements L + 32 m ascending. */
+template <int kU>
+__device__ __forceinline__ float fast_dot_lds(const unsigned short* __restrict__ sv,
+                                              const unsigned short* __restrict__ wr, long HN,
+                                              int lane, unsigned short* stage) {
+    constexpr long kPer = kWave * 8;
+    float acc = 0.0f;
+    long  j = 0;
+    if (((uintptr_t)wr & 15u) == 0u) {
+        for (; j + kPer * kU <= HN; j += kPer * kU) {
+            uint4 v[kU];
+#pragma unroll
+            for (int u = 0; u < kU; ++u)
+                v[u] = *(const uint4*)(wr + j + (long)u * kPer + lane * 8);
+#pragma unroll
+            for (int u = 0; u < kU; ++u) {
+                *(uint4*)(stage + lane * 8) = v[u];
+                R4D_EMU_WAVE_SYNC();
+#pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const int jj = lane + t * kWave;
+                    acc += sv_at(sv, j + (long)u * kPer + jj) * bf2f(stage[jj]);
+                }
+                R4D_EMU_WAVE_SYNC();
+            }
+        }
+        for (; j + kPer <= HN; j += kPer) {
+            *(uint4*)(stage + lane * 8) = *(const uint4*)(wr + j + lane * 8);
+            R4D_EMU_WAVE_SYNC();
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int jj = lane + t * kWave;
+                acc += sv_at(sv, j + jj) * bf2f(stage[jj]);
+            }
+            R4D_EMU_WAVE_SYNC();
+        }
+    }
+    for (long i = j + lane; i < HN; i += kWave) acc += sv_at(sv, i) * bf2f(wr[i]);
+    return acc;
+}
+
+/* hc8_up_rows, restated (role B's quarter dot over a runtime row count). */
+__device__ __forceinline__ void fast_up_rows(const float* __restrict__ sd, long lr,
+                                             const uint4 (&c)[kOneNQ], long k0, float sc, int rg,
+                                             float* acc) {
+#pragma unroll
+    for (int r = 0; r < kOneRgMax; ++r) acc[r] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kOneNQ; ++i) {
+        float wf[16];
+        e4m3x8(c[i].x, c[i].y, wf);
+        e4m3x8(c[i].z, c[i].w, wf + 8);
+#pragma unroll
+        for (int r = 0; r < kOneRgMax; ++r) {
+            if (r >= rg) break;
+            const float* dr = sd + (long)r * lr + k0 + 16 * i;
+#pragma unroll
+            for (int t = 0; t < 16; ++t) acc[r] = fmaf(wf[t], dr[t], acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kOneRgMax; ++r) {
+        if (r >= rg) break;
+        float v = acc[r] * sc;
+        v += __shfl_xor(v, 1);
+        v += __shfl_xor(v, 2);
+        acc[r] = v;
+    }
+}
+
+/* Role SG for row `r`. sN is [HN] bf16 in kernel A's natural order, `stage` eight 256-entry slots.
+ * Counts kOneDone0 once the scales and N are published; the gains follow, which nothing waits on. */
+__device__ __forceinline__ void fast_sg_role(const HcFastArgs& a, long r,
+                                             unsigned short* __restrict__ sN,
+                                             unsigned short* __restrict__ stage,
+                                             float (&s_part)[kWaves][kHcMax],
+                                             float (&s_scale)[kHcMax]) {
+    const long n  = a.n;
+    const int  hc = a.hc;
+    const long HN = (long)hc * n;
+    const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const unsigned short* hp = a.h + r * a.hrow;
+    /* A thread's elements are tid + 256 j, j ascending: stream j / npc (n is whole 256s), so
+     * stream c's are kernel A's i = tid, tid + 256, ... in its order. */
+    const int nj = (int)(HN / kThreads), npc = (int)(n / kThreads);
+    uint32_t hv[kFastSgJ];
+    float    wv[kFastSgJ];
+#pragma unroll
+    for (int j = 0; j < kFastSgJ; ++j)
+        if (j < nj) hv[j] = bfw(hp + tid + (long)j * kThreads);
+#pragma unroll
+    for (int j = 0; j < kFastSgJ; ++j)
+        if (j < nj) wv[j] = a.w[tid + (long)j * kThreads];
+
+    {
+        float acc = 0.0f;
+        int   c = 0, left = npc;
+#pragma unroll
+        for (int j = 0; j < kFastSgJ; ++j) {
+            if (j < nj) {
+                const float v = bfw_f(hv[j]);
+                acc += v * v;
+                if (--left == 0) {
+                    const float t = wave_sum(acc);
+                    if (lane == 0) s_part[wave][c] = t;
+                    acc = 0.0f;
+                    ++c;
+                    left = npc;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < hc) {
+        float ss = 0.0f;
+        for (int k = 0; k < kWaves; ++k) ss += s_part[k][tid];
+        s_scale[tid] = __frsqrt_rn(ss / (float)n + a.eps);
+        a.scale[r * kHcMax + tid] = s_scale[tid];
+    }
+    __syncthreads();
+
+    {
+        int   c = 0, left = npc;
+        float sc = s_scale[0];
+#pragma unroll
+        for (int j = 0; j < kFastSgJ; ++j) {
+            if (j < nj) {
+                sN[tid + (long)j * kThreads] = f2bf(bfw_f(hv[j]) * sc * (wv[j] + a.wadd));
+                if (--left == 0) {
+                    ++c;
+                    left = npc;
+                    if (c < hc) sc = s_scale[c];
+                }
+            }
+        }
+    }
+    __syncthreads();
+    uint4* const np = (uint4*)(a.nbuf + r * HN);
+    for (long k = tid; k < HN / 8; k += kThreads) np[k] = ((const uint4*)sN)[k];
+    fast_done(a.ctr, kOneDone0);
+
+    if (a.injw && a.inj) {
+        const float inv_hc = 1.0f / (float)hc;
+        for (int c = wave; c < hc; c += kWaves) {
+            float acc = fast_dot_lds<kFastGainU>(sN, a.injw + (long)c * HN, HN, lane,
+                                                 stage + wave * (kWave * 8));
+            acc = wave_sum(acc);
+            if (lane == 0) a.inj[r * a.irow + c] = f2bf(2.0f * sigmoidf_(acc * inv_hc));
+        }
+    }
+}
+
+/* Role D for column block `d`: column d * kWaves + wave of mix_down for all MR rows. sC is the N
+ * chunk, [MR][kFastKC] bf16, a chunk's element p = 512 s + 16 L + 8 h + e (step s, lane L, half
+ * h) at 512 s + 256 h + 8 L + e, so a lane's two 16-byte reads of a step are conflict-free. */
+template <int MR>
+__device__ __forceinline__ void fast_d_role(const HcFastArgs& a, unsigned d,
+                                            unsigned short* __restrict__ sC) {
+    const long n = a.n, lr = a.lr;
+    const int  hc = a.hc;
+    const long HN = (long)hc * n;
+    const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const int  ns = (int)(HN / kHc8Step);
+    const long k = (long)d * kWaves + wave;
+    const bool live = k < lr;
+
+    /* The whole column before the wait: every step's sixteen codes and their group's scale. */
+    uint4 cw[kFastSteps];
+    float cs[kFastSteps];
+    {
+        const unsigned char* wr = (const unsigned char*)a.down + (live ? k : 0) * a.dld;
+        const float* __restrict__ sr = (const float*)(wr + HN);
+#pragma unroll
+        for (int s = 0; s < kFastSteps; ++s) {
+            if (live && s < ns) {
+                const long e = (long)s * kHc8Step + lane * 16;
+                cw[s] = *(const uint4*)(wr + e);
+                cs[s] = sr[e / r4d_hc8::kDownGroup];
+            }
+        }
+    }
+
+    fast_wait(a.ctr, kOneDone0, a.nsg);
+
+    float acc[MR];
+#pragma unroll
+    for (int r = 0; r < MR; ++r) acc[r] = 0.0f;
+    /* This thread's eight elements of the next chunk, every row: loaded a chunk ahead, always
+     * (a thread past a short last chunk reads the chunk's first elements and stores nothing), so
+     * the array stays in registers. */
+    r4d_u32x4 nv[MR];
+    const long p8 = (long)tid * 8;
+    {
+        const long c0 = kFastKC < HN ? kFastKC : HN;
+        const long o  = p8 < c0 ? p8 : 0;
+#pragma unroll
+        for (int r = 0; r < MR; ++r) nv[r] = *(const r4d_u32x4*)(a.nbuf + r * HN + o);
+    }
+    const long pos = (p8 & ~(kHc8Step - 1)) + ((p8 >> 3) & 1) * 256 + ((p8 & (kHc8Step - 1)) >> 4) * 8;
+
+#pragma unroll
+    for (int q = 0; q < kFastSteps / kFastCS; ++q) {
+        const long k0 = (long)q * kFastKC;
+        if (k0 >= HN) break;
+        const long kc = (HN - k0 < kFastKC) ? HN - k0 : kFastKC;
+        __syncthreads();
+        if (p8 < kc)
+#pragma unroll
+            for (int r = 0; r < MR; ++r) *(r4d_u32x4*)(sC + r * kFastKC + pos) = nv[r];
+        __syncthreads();
+        const long k1 = k0 + kFastKC;
+        if (k1 < HN) {
+            const long c1 = (HN - k1 < kFastKC) ? HN - k1 : kFastKC;
+            const long o  = k1 + (p8 < c1 ? p8 : 0);
+#pragma unroll
+            for (int r = 0; r < MR; ++r) nv[r] = *(const r4d_u32x4*)(a.nbuf + r * HN + o);
+        }
+        if (!live) continue;
+#pragma unroll
+        for (int t = 0; t < kFastCS; ++t) {
+            const int s = q * kFastCS + t;
+            if (s >= ns) break;
+            float wf[16];
+            e4m3x8(cw[s].x, cw[s].y, wf);
+            e4m3x8(cw[s].z, cw[s].w, wf + 8);
+#pragma unroll
+            for (int r = 0; r < MR; ++r) {
+                const unsigned short* nb = sC + r * kFastKC + t * kHc8Step + lane * 8;
+                float nf[16];
+                bf16x8(*(const uint4*)nb, nf);
+                bf16x8(*(const uint4*)(nb + 256), nf + 8);
+                float p = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 16; ++e) p = fmaf(wf[e], nf[e], p);
+                acc[r] = fmaf(p, cs[s], acc[r]);
+            }
+        }
+    }
+    if (live) {
+        const float inv_hc = 1.0f / (float)hc;
+#pragma unroll
+        for (int r = 0; r < MR; ++r) {
+            const float v = wave_sum(acc[r]);
+            if (lane == 0) a.dbuf[r * lr + k] = f2bf(siluf_(v * inv_hc));
+        }
+    }
+}
+
+/* Role U for channel block `b`: hc_up_mix_kernel<rg, true, I8>'s body over P passes, as role B,
+ * with every pass's quarter and the mix's first `h` and norm-weight values loaded before the wait
+ * for D. The rows are one row group (rg = rows). */
+__device__ __forceinline__ void fast_u_role(const HcFastArgs& a, unsigned b, int rg,
+                                            float* __restrict__ sd,
+                                            unsigned short* __restrict__ s_u,
+                                            unsigned int& s_arrived) {
+    const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const int  hc = a.hc, P = a.P;
+    const long n = a.n, lr = a.lr;
+    const int  ipb = kUpRows / hc;                  /* channels a pass covers */
+    const int  cpw = P * ipb;                       /* channels this workgroup owns */
+    const long i0 = (long)b * cpw;
+
+    const int  t = tid >> 2, q4 = tid & 3;
+    const long k0 = (long)q4 * (lr / 4);
+    uint4 cw[kFastPMax][kOneNQ];
+    float cs[kFastPMax];
+#pragma unroll
+    for (int p = 0; p < kFastPMax; ++p) {
+        if (p < P) {
+            const long j = (long)(t / ipb) * n + i0 + (long)p * ipb + t % ipb;
+            const unsigned char* wr = (const unsigned char*)a.up + j * a.uld;
+#pragma unroll
+            for (int i = 0; i < kOneNQ; ++i) cw[p][i] = *(const uint4*)(wr + k0 + 16 * i);
+            cs[p] = ((const float*)(wr + lr))[q4];
+        }
+    }
+    /* The mix's own inputs for this thread's first output, which do not depend on d. */
+    const int  nmix = rg * cpw;
+    float mh[kFastHcMax], mw[kFastHcMax];
+    if (tid < nmix) {
+        const int  rl = tid / cpw;
+        const long i  = i0 + (tid - rl * cpw);
+#pragma unroll
+        for (int c = 0; c < kFastHcMax; ++c) {
+            if (c < hc) {
+                const long j = (long)c * n + i;
+                mh[c] = bf2f(a.h[rl * a.hrow + j]);
+                mw[c] = a.w[j];
+            }
+        }
+    }
+
+    fast_wait(a.ctr, kOneDone1, a.nd);
+
+    for (long k = tid; k < (long)rg * lr; k += kThreads) sd[k] = bf2f(a.dbuf[k]);
+    __syncthreads();
+#pragma unroll
+    for (int p = 0; p < kFastPMax; ++p) {
+        if (p >= P) break;
+        float acc[kOneRgMax];
+        fast_up_rows(sd, lr, cw[p], k0, cs[p], rg, acc);
+#pragma unroll
+        for (int r = 0; r < kOneRgMax; ++r)
+            if (r < rg && q4 == 0) s_u[(p * kOneRgMax + r) * kUpRows + t] = f2bf(sigmoidf_(acc[r]));
+    }
+    __syncthreads();
+
+    const float inv_hc = 1.0f / (float)hc;
+    for (int idx = tid; idx < nmix; idx += kThreads) {
+        const int  rl = idx / cpw, ii = idx - rl * cpw;
+        const int  p = ii / ipb, iw = ii - p * ipb;
+        const long i = i0 + ii;
+        float acc = 0.0f;
+#pragma unroll
+        for (int c = 0; c < kFastHcMax; ++c) {
+            if (c < hc) {
+                const long  j  = (long)c * n + i;
+                const float hx = idx == tid ? mh[c] : bf2f(a.h[rl * a.hrow + j]);
+                const float wx = idx == tid ? mw[c] : a.w[j];
+                const float Nv = nbf(hx * a.scale[rl * kHcMax + c] * (wx + a.wadd));
+                acc += bf2f(s_u[(p * kOneRgMax + rl) * kUpRows + c * ipb + iw]) * Nv;
+            }
+        }
+        acc *= inv_hc;
+        a.x[rl * a.xrow + i] = f2bf(acc);
+    }
+
+    if (a.q) {
+        /* The group's last workgroup quantises it, as role B's finisher. */
+        const int nbw = kUpTB / cpw;
+        __threadfence();
+        __syncthreads();
+        const unsigned slot = kOneHdr + (unsigned)(i0 / kUpTB);
+        if (tid == 0)
+            s_arrived = __hip_atomic_fetch_add(&a.ctr[slot], 1u, __ATOMIC_ACQ_REL,
+                                               __HIP_MEMORY_SCOPE_AGENT);
+        __syncthreads();
+        if (s_arrived + 1u == (unsigned)nbw) {
+            if (tid == 0)
+                __hip_atomic_store(&a.ctr[slot], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __threadfence();
+            const long r = wave;
+            if (wave < rg) {
+                const long base = (i0 / kUpTB) * kUpTB;
+                const unsigned short* const xr = a.x + r * a.xrow + base;
+                float m = 0.0f;
+                for (int tt = lane; tt < kUpTB; tt += kWave) m = fmaxf(m, fabsf(bf2f(xr[tt])));
+                m = r4d_wave_max(m);
+                const float rtop = a.i8 ? 1.0f / q8_top<true>() : 1.0f / q8_top<false>();
+                const float sc  = m > 0.0f ? m * rtop : 1.0f;
+                const float inv = 1.0f / sc;
+                if (lane == 0) a.qs[r * a.srow + base / kUpTB] = sc;
+                for (int dd = lane; dd < kUpTB / 4; dd += kWave) {
+                    const int c4 = dd * 4;
+                    const float v0 = bf2f(xr[c4 + 0]), v1 = bf2f(xr[c4 + 1]);
+                    const float v2 = bf2f(xr[c4 + 2]), v3 = bf2f(xr[c4 + 3]);
+                    const uint32_t pk = a.i8 ? q8_pack4<true>(v0, v1, v2, v3, inv)
+                                             : q8_pack4<false>(v0, v1, v2, v3, inv);
+                    *(unsigned*)(a.q + r * a.qrow + base + c4) = (unsigned)pk;
+                }
+                if (a.rq) {
+                    float v[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) v[j] = bf2f(xr[lane * 4 + j]);
+                    hc_rot_group(v, lane, a.rq + r * a.rqrow + base,
+                                 a.rqs + r * a.rsrow + base / kUpTB);
+                }
+            }
+        }
+    }
+    fast_finish(a.ctr, a.nu);
+}
+
+/* One instantiation a row count (D keeps a row's accumulator in a register). The dynamic LDS is
+ * the largest role's: SG's N and staging slots, D's N chunk, or U's d and u. */
+template <int MR>
+__global__ __launch_bounds__(kThreads)
+__attribute__((amdgpu_waves_per_eu(8, 8)))
+void hc_one_fast_kernel(const HcFastArgs a) {
+    R4D_DYN_LDS(r4d_u32x4, s_dyn);
+    __shared__ float s_part[kWaves][kHcMax];
+    __shared__ float s_scale[kHcMax];
+    __shared__ unsigned int s_t, s_arrived;
+    unsigned short* const s16 = (unsigned short*)s_dyn;
+    const unsigned t = fast_ticket(a.ctr, s_t);
+    if (t < a.nsg) {
+        fast_sg_role(a, (long)t, s16, s16 + (long)a.hc * a.n, s_part, s_scale);
+    } else if (t < a.nsg + a.nd) {
+        fast_d_role<MR>(a, t - a.nsg, s16);
+        fast_done(a.ctr, kOneDone1);
+    } else {
+        /* The row count reaches U at run time, as role B's: a constant one lets the compiler
+         * hoist every pass's d reads at once. */
+        float* const sd = (float*)s_dyn;
+        fast_u_role(a, t - a.nsg - a.nd, (int)a.rows, sd,
+                    (unsigned short*)(sd + (long)MR * a.lr), s_arrived);
+    }
+}
+
+/* U passes for the `upw` axis under `launch` 2 (0 = 2, the width that keeps SG, D and U resident
+ * together at n 2560): P * 64 / hc channels a workgroup must divide a scale group and the width. */
+static inline int hc_fast_passes(long long upw, long long n, int hc) {
+    if (hc <= 0 || kUpRows % hc) return 0;
+    const long long ipb = kUpRows / hc;
+    for (int p : { 2, 4, 1 }) {
+        if (upw > 0 && p != upw) continue;
+        const long long cpw = p * ipb;
+        if (kUpTB % cpw == 0 && n % cpw == 0) return p;
+    }
+    return 0;
+}
+
+/* Dynamic LDS of the fast form: the largest role's. */
+static inline long long hc_fast_lds(int rows, long long HN, long long lr, int P) {
+    const long long sg = HN * 2 + (long long)kWaves * kWave * 8 * 2;
+    const long long d  = (long long)rows * kFastKC * 2;
+    const long long u  = (long long)rows * lr * 4 + (long long)P * kOneRgMax * kUpRows * 2;
+    long long m = sg > d ? sg : d;
+    return m > u ? m : u;
+}
+
+static inline int hc_fast_launch(int rows, const HcFastArgs& fa, unsigned grid, size_t lds,
+                                 RadStream s) {
+    int rc = RAD_OK;
+#define HC_FAST(MR_) rc = R4D_EMIT(s, (hc_one_fast_kernel<MR_>), dim3(grid), dim3(kThreads), lds, fa)
+    switch (rows) {
+        case 1:  HC_FAST(1); break;
+        case 2:  HC_FAST(2); break;
+        case 3:  HC_FAST(3); break;
+        case 4:  HC_FAST(4); break;
+        case 5:  HC_FAST(5); break;
+        case 6:  HC_FAST(6); break;
+        case 7:  HC_FAST(7); break;
+        default: rc = RAD_E_SHAPE; break;
+    }
+#undef HC_FAST
+    return rc;
+}
+
 }  // namespace
 
 // ============================================================== the plugin ABI entry points
@@ -4388,6 +4937,108 @@ extern "C" int64_t r4d_rad_mtp_enter_scratch(const RadArgs* a) {
     if (M <= 0 || n <= 0 || hc <= 0) return R4D_NO(RAD_E_SHAPE);
     return M >= kMtpPrefillRows ? mtp_prefill_bytes(M, n, hc) : 0;
 }
+/* ==================================================== RADIANCE_HC_AUTO (MAINLOBE hcfast)
+ *
+ * Which form a decode or verify read takes, by its row count, in place of the `launch` and `upw`
+ * tunables (which a band pins once for all its row counts). Off unless set:
+ *
+ *   RADIANCE_HC_AUTO=1         the built-in rule: 1-7 rows the fast per-row form (`launch` 2,
+ *                              `upw` 0), 8-64 the one launch's tiled form (`launch` 1), wider reads
+ *                              as the tunables say (the prefill forms)
+ *   RADIANCE_HC_AUTO=SPEC      SPEC = ROWS:FORM[/UPW] items joined by commas, ROWS a count or a
+ *                              range A-B within 1-64, FORM 0 (split), 1 (one launch) or 2 (fast),
+ *                              e.g. "1:1/2,2-7:2,8-64:1"; row counts it does not name keep the
+ *                              tunables
+ *   unset, empty or 0          off: every read as the tunables say, as before
+ *
+ * A form a read does not serve falls back as its tunable value would (to the split launches), so
+ * the choice moves time only: every form writes the same bytes. Read once a process; a malformed
+ * SPEC leaves the rule off with one warning. r4d_hc_read_pin_auto (r4d.h) sets it for tests. */
+namespace {
+struct HcAutoRule {
+    bool        on = false;
+    signed char form[kOneMaxRows + 1];
+    signed char upw[kOneMaxRows + 1];
+};
+
+bool hc_auto_parse(const char* e, HcAutoRule* out) {
+    HcAutoRule r;
+    for (int i = 0; i <= kOneMaxRows; ++i) { r.form[i] = -1; r.upw[i] = 0; }
+    if (!std::strcmp(e, "1")) {
+        for (int i = 1; i <= kFastRows; ++i) r.form[i] = 2;
+        for (int i = kFastRows + 1; i <= kOneMaxRows; ++i) r.form[i] = 1;
+        r.on = true;
+        *out = r;
+        return true;
+    }
+    const char* p = e;
+    while (*p) {
+        char* q = nullptr;
+        const long lo = std::strtol(p, &q, 10);
+        if (q == p) return false;
+        long hi = lo;
+        p = q;
+        if (*p == '-') {
+            hi = std::strtol(p + 1, &q, 10);
+            if (q == p + 1) return false;
+            p = q;
+        }
+        if (*p != ':') return false;
+        const long f = std::strtol(p + 1, &q, 10);
+        if (q == p + 1 || f < 0 || f > 2) return false;
+        p = q;
+        long u = 0;
+        if (*p == '/') {
+            u = std::strtol(p + 1, &q, 10);
+            if (q == p + 1 || (u != 0 && u != 1 && u != 2 && u != 4)) return false;
+            p = q;
+        }
+        if (lo < 1 || hi > kOneMaxRows || lo > hi) return false;
+        for (long i = lo; i <= hi; ++i) { r.form[i] = (signed char)f; r.upw[i] = (signed char)u; }
+        if (*p == ',') ++p;
+        else if (*p) return false;
+    }
+    r.on = true;
+    *out = r;
+    return true;
+}
+
+std::mutex        g_hc_auto_mu;
+std::atomic<bool> g_hc_auto_ready{ false };
+HcAutoRule        g_hc_auto;
+
+/* The rule in force: a test's pin, else the environment, read once. */
+const HcAutoRule& hc_auto_rule() {
+    if (!g_hc_auto_ready.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(g_hc_auto_mu);
+        if (!g_hc_auto_ready.load(std::memory_order_relaxed)) {
+            const char* e = std::getenv("RADIANCE_HC_AUTO");
+            if (e && *e && std::strcmp(e, "0") != 0) {
+                if (hc_auto_parse(e, &g_hc_auto)) {
+                    std::fprintf(stderr, "[r4d] RADIANCE_HC_AUTO=%s: hc_read's decode form by rows "
+                                 "(MAINLOBE hcfast)\n", e);
+                } else {
+                    std::fprintf(stderr, "[r4d] RADIANCE_HC_AUTO=\"%s\" ignored (needs 1, or "
+                                 "ROWS:FORM[/UPW] items such as 1-7:2,8-64:1); hc_read keeps its "
+                                 "tunables\n", e);
+                    g_hc_auto = HcAutoRule{};
+                }
+            }
+            g_hc_auto_ready.store(true, std::memory_order_release);
+        }
+    }
+    return g_hc_auto;
+}
+}  // namespace
+
+extern "C" void r4d_hc_read_pin_auto(const char* spec) {
+    std::lock_guard<std::mutex> lk(g_hc_auto_mu);
+    g_hc_auto = HcAutoRule{};
+    if (spec && *spec && std::strcmp(spec, "0") != 0 && !hc_auto_parse(spec, &g_hc_auto))
+        g_hc_auto = HcAutoRule{};
+    g_hc_auto_ready.store(true, std::memory_order_release);
+}
+
 /* `d` between the two kernels, with the per-stream norm scales beside it. Sized from the band's `M`,
  * not the operand: the arena is sized once per band and the launch checks the same number. */
 extern "C" int64_t r4d_rad_hc_read_scratch(const RadArgs* a) {
@@ -4532,16 +5183,59 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
                           && (((uintptr_t)h->data & 15u) == 0u)
                           && (((uintptr_t)down->data & 15u) == 0u)
                           && (((uintptr_t)up->data & 15u) == 0u);
+    /* MAINLOBE: the form, from the tunables `launch` and `upw`, or by row count under
+     * RADIANCE_HC_AUTO (hc_auto_rule; off unless set). */
+    long long launch = r4d_geti_or(a, "launch", 0), upw = r4d_geti_or(a, "upw", 0);
+    if (rows <= kOneMaxRows) {
+        const HcAutoRule& ar = hc_auto_rule();
+        if (ar.on && ar.form[rows] >= 0) { launch = ar.form[rows]; upw = ar.upw[rows]; }
+    }
+    /* MAINLOBE hcfast: `launch` 2 issues a read of 1 to kFastRows rows as the fast per-row form
+     * (see "hc_read, the fast per-row form"), byte-identical to the split launches. A read it does
+     * not take -- another lowrank, bf16 mixing matrices, hc other than 2 or 4, a stream wider than
+     * kFastSteps steps, eight rows or more, no counter block -- runs the split launches. */
+    if (launch == 2 && f8 && lr == 64LL * kOneNQ && rows <= kFastRows && (hc == 2 || hc == 4) &&
+        HN <= (long long)kFastSteps * kHc8Step && n % kThreads == 0 &&
+        (((uintptr_t)down->data | (uintptr_t)up->data) & 15u) == 0) {
+        unsigned int* const octr = hc_one_ctr(s);
+        const int P = hc_fast_passes(upw, n, (int)hc);
+        if (octr && P > 0 && ubytes >= rows * HN * 2 && n / kUpTB <= (long long)kOneSlots) {
+            HcFastArgs fa{};
+            fa.h = (const unsigned short*)h->data;  fa.w = (const float*)w->data;
+            fa.down = down->data;  fa.up = up->data;
+            fa.injw = injw ? (const unsigned short*)injw->data : nullptr;
+            fa.dbuf = dbuf;  fa.scale = scale;  fa.nbuf = ubuf;
+            fa.inj = inj ? (unsigned short*)inj->data : nullptr;
+            fa.x = (unsigned short*)x->data;
+            fa.q = q ? (unsigned char*)q->data : nullptr;
+            fa.qs = q ? (float*)qs->data : nullptr;
+            fa.rq = rq ? (unsigned char*)rq->data : nullptr;
+            fa.rqs = rq ? (float*)rqs->data : nullptr;
+            fa.ctr = octr;
+            fa.dld = (long)dld;  fa.uld = (long)uld;  fa.rows = (long)rows;  fa.n = (long)n;
+            fa.lr = (long)lr;  fa.hrow = (long)hrow;  fa.irow = (long)irow;  fa.xrow = (long)xrow;
+            fa.qrow = (long)qrow;  fa.srow = (long)srow;  fa.rqrow = (long)rqrow;
+            fa.rsrow = (long)rsrow;
+            fa.hc = (int)hc;  fa.P = P;  fa.i8 = i8 ? 1 : 0;  fa.eps = eps;  fa.wadd = wadd;
+            fa.nsg = (unsigned)rows;
+            fa.nd  = (unsigned)((lr + kWaves - 1) / kWaves);
+            fa.nu  = (unsigned)(n / ((long long)P * (kUpRows / hc)));
+            const long long lds = hc_fast_lds((int)rows, HN, lr, P);
+            if (hc_fast_launch((int)rows, fa, fa.nsg + fa.nd + fa.nu, (size_t)lds, s) != RAD_OK)
+                return R4D_NO(RAD_E_DEVICE);
+            return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+        }
+    }
     /* MAINLOBE: the tunable `launch` 1 issues a decode or verify read as one kernel (see "hc_read
      * in one launch"), byte-identical to the forms below. A read it does not take -- another
      * lowrank, bf16 mixing matrices, hc 3, more than kOneMaxRows rows, no counter block (the null
      * stream) -- runs the split launches as with 0. */
-    if (r4d_geti_or(a, "launch", 0) == 1 && f8 && lr == 64LL * kOneNQ && rows <= kOneMaxRows &&
+    if (launch == 1 && f8 && lr == 64LL * kOneNQ && rows <= kOneMaxRows &&
         kUpRows % hc == 0 && kTNT % hc == 0) {
         unsigned int* const octr = hc_one_ctr(s);
         const long ipb = (long)(kUpRows / hc);       /* channels a 64-row pass or tile covers */
         if (octr && rows < kDecMinRows) {
-            const int  P  = hc_one_passes(r4d_geti_or(a, "upw", 0), n, (int)hc);
+            const int  P  = hc_one_passes(upw, n, (int)hc);
             const long rg = hc_up_rg(rows, lr);
             const long nrg = (long)((rows + rg - 1) / rg);
             if (P > 0 && rg <= kOneRgMax && HN * 2 + kOneRowStaticLds <= 65536 &&
