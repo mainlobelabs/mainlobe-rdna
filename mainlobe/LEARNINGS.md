@@ -211,6 +211,33 @@ Names used throughout:
   | reducing writes | 8 % |
   | router | 3.6 % |
 
+## Kernel window A (2026-10-25, `$ML_RESULTS/kern4/RESULTS.md`)
+
+- **Measure kernels with fixed-prompt T=0 cells** (`port/t0fixed.py`): the same tokens and expert hits in every arm.
+  - At 1 user, run to run is 0.2 %, and a repeat 20 minutes later lands within 0.1 %, against 5-14 % for one T=1 cell.
+  - Run 0 is a warm-up. At 4 users one warm-up was not enough once: the expert tier was still taking in that prompt's
+    experts.
+- **Drafting (`RADIANCE_DRAFT_SELECT`, `RADIANCE_VERIFY_FAST`, `sample_topk:sel=1`) and the fused routed block
+  (`RADIANCE_MOE_FUSED`) each take ~1 %.** Together that is −2.5 to −3.6 % against sd4 and −7 % at 8 x 58K, T=0
+  byte-identical.
+- **Microbenchmarks overstate engine gains.** The fused routed block was −20 to −36 % per layer back to back, warm,
+  and ~1 % in the engine. hc_read in one launch was −11 to −20 % at M ≥ 8 and +5.5 % at 1 user, where the verify is
+  4 rows. Its per-row form is slower at M=4, and `upw` 4 (the default) is its worst setting.
+- **A queue blocked on a barrier slows every other queue ~5x on this stack** (`--perfarpf`: lane 1 only waiting,
+  +474 %). That was the prefetch convoy. Never leave a second lane waiting on joins across a step.
+  - Prefetch reads on lane 0 remove the convoy, but at 1 user they still cost +3 %, so no gain.
+- **The decode step is kernel-bound.** The timeline gives 14.5 ms of kernel time in a ~15.1 ms step at 1 user and
+  ~1,190 kernels a step. RefEngine's lead is in kernel time and bytes, not launches.
+  - A per-packet timeline signal inflates the gaps (18.1 ms spans), so trust busy time and not idle time.
+- **Two skinny GEMMs take ~2.2 ms a 1-user step:** `gemm_nt` bf16 N=48 (`ssm_ab`, 36 a step, ~36 µs) and
+  `gemm_nt_q` i8a8 N=256 (attention k/v, 30 a step, ~30 µs).
+  - Production has no tune cache, so every shape runs its plugin's first variant or law. `rad-tune` (the skinny
+    GEMM's `sk` split-K axis among ~900 points) is the first thing to try.
+- **INT6 (RTN) container:**
+  - −3 to −5 % ms/step at 1-4 users and ~0 at 8 users verifying 32 rows.
+  - The tiled i6a8 prefill GEMM is 18-19 % slower than int8 at M=2048.
+  - Acceptance moves with the changed text, so judge it over many prompts after the KL gate.
+
 ## Backlog
 
 - Draft-off v2: skip the history pass too, and measure acceptance after resume. v1 (`--draft-live-kv`, which keeps the history
