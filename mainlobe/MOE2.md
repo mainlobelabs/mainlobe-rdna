@@ -57,9 +57,13 @@ T=0; the kernels are the same in both images):
 
 (gap: moe_dec_up's end to moe_dec_down's start. 560 GB/s: about the 565 GB/s `docs/TOOLS.md` gives
 for a cold weight read on this card.) Over 48 layers the routed blocks take 4.15 / 8.16 / 13.73 ms a
-step against 2.97 / 7.32 (5.14 at D 45) / 11.23 (8.95 at D 80) ms at 560 GB/s. At phase 0's D the
-4-user up call would stream at 83 % of peak, better than the 1-user call that has fewer empty
-workgroups (section 2), which is one more reason to expect a lower D in these cells.
+step against 2.97 / 7.32 (5.14 at D 45) / 11.23 (8.95 at D 80) ms at 560 GB/s. The kern4 window's
+`--perfmoedec` (`port/kern4/G/perfmoedec.log`: uniform routing, each expert its own planes) prices
+the pair the same way at a known D: 8 tokens cold (D ~70, 92 MB) 185.2 µs for both launches, 498
+GB/s, against the 4-user cell's 170.0 µs for 85 MB at D 65 (502 GB/s); 32 tokens (D ~240, 270 MB,
+beyond the 64 MB cache) 494.9 µs, 546 GB/s. So the 4-user cell's D is probably near phase 0's, the
+pair approaches ~550 GB/s only when every slot has several items, and the low-D rows are a bound,
+not the likely case.
 
 **The host tier.** `--host-pool-mib 20480` keeps 20 GiB of a rank's experts in pinned host memory;
 the VRAM slab holds 10.85 GiB of the rank's 29.6 GiB of experts (37 %; the engine's startup lines
@@ -176,6 +180,7 @@ Only which workgroup computes an element, the order items run in and when a load
 | `r4d_isa_spin_moe_one` (new ctest) | PASS: 13 spin loops in moe_dec_one, none repeating a cache invalidate or a clock read |
 | HIP tree, `ctest -LE 'gpu\|oot'` | as the base: ops_doc (moe_dec_one documented), runtime_test, arch_test, r4d_isa_spin*, every r4d_emu test (r4d_emu_hcread once over its 120 s budget at -j8, a load artefact); images/videos need FFmpeg (built without) |
 | `r4d_selftest` without a card | 0 failures, 446 skipped |
+| `gpu-tests.sh moe2`, dry | docker and curl stubbed: every phase's shell path, the gate's counts (104 / 104), the arms' switches, the summary; m2-tl through the real `timeline.py` on a copied timeline; no container |
 
 On a card (`mainlobe/gpu-tests.sh m2-selftest`): `r4d_selftest --case moe_dec_up_w4nl64` holds moe_dec's
 pair and the four persistent forms (persistent pair at the rule's grid and 37 workgroups with one
@@ -197,12 +202,14 @@ fixed-prompt cells on R0-I6G (13.8 / 21.7 / 27.7 ms at 1 / 4 / 8 users).
 | `1` | 77.9: -0.4 ms a step (-3 %) | 168.4: -0.1 (-0.4 %) | 123.2: -2.3 (-10 %) | 250.1: -1.7 (-6 %) | 202.6: -4.0 (-14 %) |
 | `2` | 67.9: -0.9 ms (-6.5 %) | 158.4: -0.6 (-2.6 %) | 113.2: -2.7 (-13 %) | 239.9: -2.2 (-8 %) | 192.4: -4.5 (-16 %) |
 
-The gains are the empty workgroups gone, the down's items longer, two passes in flight and, for `2`,
-the boundary. Where today's calls already stream near 560 GB/s (4 users at D 65) there is little to
-take. If the persistent kernels stream no faster than today's (a limit this model does not see:
-DRAM locality of many 4 KB tiles, instruction fetch of the larger kernels; LEARNINGS: a
-microbenchmark does not price the engine's instruction fetch), `1` gains about nothing and `2`
-keeps the gap and a ramp, ~-0.3 ms a step. The low-D columns are the model's upper end.
+The likely case is phase 0's D (section 1): **1 user `1` -0.4 ms a step, `2` -0.9; 4 users -0.1 /
+-0.6; 8 users -1.7 / -2.2.** The gains are the empty workgroups gone, the down's items longer, two
+passes in flight and, for `2`, the boundary. Where today's calls already stream near the ceiling (4
+users at D 65) there is little to take. The low-D columns are the model's upper end. If the
+persistent kernels stream no faster than today's (a limit this model does not see: DRAM locality of
+many 4 KB tiles, instruction fetch of the larger kernels; LEARNINGS: a microbenchmark does not price
+the engine's instruction fetch), `1` gains about nothing and `2` keeps the gap and a ramp, ~-0.3 ms
+a step.
 
 ## 7. The window (`mainlobe/gpu-tests.sh moe2`)
 
