@@ -4503,22 +4503,28 @@ __device__ __forceinline__ void fast_d_role(const HcFastArgs& a, unsigned d,
 #pragma unroll
     for (int r = 0; r < MR; ++r) acc[r] = 0.0f;
     /* This thread stages four elements of each row's chunk: step ts, lane tl, four-group ti, the
-     * lane fastest so a wave's stores fill 512 contiguous bytes. They are loaded a chunk ahead,
-     * always (past a short last chunk, the chunk's first four, stored nowhere), so the array
-     * stays in registers. */
+     * lane fastest so a wave's stores fill 512 contiguous bytes. They are loaded kPD chunks ahead
+     * (a chunk's products at one row are far shorter than a round trip to L2; twelve registers'
+     * worth of chunks, all ten at one row), always (past a short last chunk, the chunk's first
+     * four, stored nowhere), so the ring stays in registers. */
+    constexpr int kNQ = kFastSteps / kFastCS;
+    constexpr int kPD = (12 / MR) < 1 ? 1 : (12 / MR) > kNQ ? kNQ : (12 / MR);
     const int  ts = tid >> 7, ti = (tid >> 5) & 3, tl = tid & 31;
     const long p4  = 512L * ts + 16L * tl + 4L * ti;
     const long pos = 512L * ts + 128L * ti + 4L * tl;
-    hc_u32x2 nv[MR];
-    {
-        const long c0 = kFastKC < HN ? kFastKC : HN;
-        const long o  = p4 < c0 ? p4 : 0;
+    hc_u32x2 nv[kPD][MR];
+    auto fetch = [&](int slot, long k1) {
+        const long c1 = (HN - k1 < kFastKC) ? HN - k1 : kFastKC;
+        const long o  = k1 + (p4 < c1 ? p4 : 0);
 #pragma unroll
-        for (int r = 0; r < MR; ++r) nv[r] = *(const hc_u32x2*)(a.nbuf + r * HN + o);
-    }
+        for (int r = 0; r < MR; ++r) nv[slot][r] = *(const hc_u32x2*)(a.nbuf + r * HN + o);
+    };
+#pragma unroll
+    for (int q = 0; q < kPD; ++q)
+        if ((long)q * kFastKC < HN) fetch(q, (long)q * kFastKC);
 
 #pragma unroll
-    for (int q = 0; q < kFastSteps / kFastCS; ++q) {
+    for (int q = 0; q < kNQ; ++q) {
         const long k0 = (long)q * kFastKC;
         if (k0 >= HN) break;
         const long kc = (HN - k0 < kFastKC) ? HN - k0 : kFastKC;
@@ -4526,19 +4532,15 @@ __device__ __forceinline__ void fast_d_role(const HcFastArgs& a, unsigned d,
         if (p4 < kc)
 #pragma unroll
             for (int r = 0; r < MR; ++r) {
+                const hc_u32x2 v = nv[q % kPD][r];
                 hc_f32x4 f;
-                f.x = bf16w_lo(nv[r].x); f.y = bf16w_hi(nv[r].x);
-                f.z = bf16w_lo(nv[r].y); f.w = bf16w_hi(nv[r].y);
+                f.x = bf16w_lo(v.x); f.y = bf16w_hi(v.x);
+                f.z = bf16w_lo(v.y); f.w = bf16w_hi(v.y);
                 *(hc_f32x4*)(sC + r * kFastKC + pos) = f;
             }
         __syncthreads();
-        const long k1 = k0 + kFastKC;
-        if (k1 < HN) {
-            const long c1 = (HN - k1 < kFastKC) ? HN - k1 : kFastKC;
-            const long o  = k1 + (p4 < c1 ? p4 : 0);
-#pragma unroll
-            for (int r = 0; r < MR; ++r) nv[r] = *(const hc_u32x2*)(a.nbuf + r * HN + o);
-        }
+        const long k1 = k0 + (long)kPD * kFastKC;
+        if (k1 < HN) fetch(q % kPD, k1);
         if (!live) continue;
 #pragma unroll
         for (int t = 0; t < kFastCS; ++t) {

@@ -554,10 +554,10 @@ int main() {
     check({ "hc 3 (declined)", 512, 3, 320, 4, 1, 1, 0, 1, 0, 0, 0 }, { 0 });
     check({ "65 rows (declined)", 512, 4, 320, 65, 1, 1, 0, 1, 0, 0, 0 }, { 0 }, false);
 
-    /* The fast form's chunked N at other stream widths: 8 steps (two chunks), 12 (three), and a
-     * width past its 20 steps, which it declines. */
-    check({ "n 1024 hc 4, 4 rows (two chunks)", 1024, 4, 320, 4, 1, 1, 1, 1, 0, 0, 0 }, { 0 });
-    check({ "n 1536 hc 4 pitched, 5 rows (three chunks)", 1536, 4, 320, 5, 1, 1, 0, 0, 8, 8, 0 }, { 0 });
+    /* The fast form's chunked N at other stream widths: 8 steps (four 1024-element chunks), 12
+     * (six), and a width past its 20 steps, which it declines. */
+    check({ "n 1024 hc 4, 4 rows (four chunks)", 1024, 4, 320, 4, 1, 1, 1, 1, 0, 0, 0 }, { 0 });
+    check({ "n 1536 hc 4 pitched, 5 rows (six chunks)", 1536, 4, 320, 5, 1, 1, 0, 0, 8, 8, 0 }, { 0 });
     check({ "n 3072 hc 4, 2 rows (fast declined)", 3072, 4, 320, 2, 1, 1, 0, 1, 0, 0, 0 }, { 0 });
 
     check_auto();

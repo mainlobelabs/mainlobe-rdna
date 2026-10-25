@@ -300,3 +300,168 @@ Only after a pass do `mainlobe/gpu-tests.sh hc-ab` and then `hc-profile` follow.
 A second trap would mean a wait went 2^24 polls without its count, which rules out the poll. In that
 case run `rocgdb /build/bin/r4d_selftest -core /cores/gpucore.<pid>` in the same image, with the same
 mount: the wave's PC names the wait, and the counter block holds the counts.
+
+## 9. hcfast: the fast per-row form (branch `mainlobe/hcfast`)
+
+Branch `mainlobe/hcfast` on `mainlobe/kern4` (85d3e58). A decode or verify read of **1-7 rows** as
+one kernel built around the weight stream, byte-identical to the split launches. Opt-in:
+- **`RADIANCE_HC_AUTO=1`** (the window's switch): 1-7 rows the fast form, 8-64 the one launch's tiles
+  (§2), wider reads unchanged. `RADIANCE_HC_AUTO=SPEC` sets another rule, `ROWS:FORM[/UPW],...` with
+  FORM 0 split, 1 one launch, 2 fast (e.g. `1:1/2,2-7:2,8-64:1`). Read once a process; it logs
+  `[r4d] RADIANCE_HC_AUTO=...` at the first read.
+- The tunable `launch` 2 (`RADIANCE_TUNE=hc_read:launch=2`), `upw` 2 (default) or 4, `ugate` 1 to
+  turn the weight gate off.
+- Unset, nothing changes: the launcher reads the same tunables, the default path's 108 device
+  functions are instruction-identical, arch_test's hashes hold.
+
+### 9.1 Where the time goes today (split launches; timeline K-u1, perfhc1 window A)
+
+At 1 user a step has ~97 reads at 4 rows (the verify) and ~6 at 1 row (MTP rounds). In the engine
+a 4-row read is **kernel A 12.5 µs + kernel B 13.0 µs** of kernel time (timeline, rank 0), plus a
+dependent launch between them; `--perfhc1` gives 33 µs a read back to back. Both kernels move their
+3.4 MB at ~270 GB/s, well under the 629 GB/s the part streams cold:
+
+| | Kernel A (norm, down, gains): 84 WGs at 4 rows | Kernel B (up, mix, codes): 160 WGs |
+|---|---|---|
+| Phases | 4 streams x 2 batches of `h` for the sums of squares, barrier, the scales, 4 x 2 batches of `h` and the norm weight for N, barrier, then the dot | `d` (4 x 320 bf16) from L2 into LDS, barrier, then mix_up (5 x 16 B a thread), the products, barrier, the mix (h, scale, w a stream), the group finisher (fence, atomic, the last of 8 workgroups re-reads x, codes, rotated codes) |
+| Load depth | `kDotU` 4: a wave keeps 2 KB of its column in flight, so 2 columns x 5 batches = 10 dependent round trips a wave. The 4 rows' workgroups read the same columns: of the 1.4 MB in flight only ~1/4 is unique DRAM traffic | everything is requested at once, but only after the launch, `d` and a barrier |
+| Latency chain | ~16 dependent L2 round trips of norm prologue (6.7 of 18.7 µs, see kernel A's note) before the first weight byte is asked for | ~6 dependent round trips (d, weights, mix inputs, fence, atomic, x re-read) around a 5.5 µs stream |
+| Other | the gains block (4 waves, 10 batches of injw) is the slowest block at 1 row (14.0 µs vs 11.8 without gains) | 1.5 µs of VALU at 4 rows (80 FMAs x 4 rows a thread) |
+
+The down → up dependency is real (every u needs all 320 of d), but nothing forces the up product's
+3.4 MB to wait for it, and nothing forces mix_down to be read 4 times at 4 rows. The one-launch
+per-row form (§2) overlaps them but keeps kernel A's 4-deep loads and asks for all of mix_up first,
+so A's columns queue behind it: +2.6 to +6.5 µs at 4 rows. The floor: 6.94 MB at 629 GB/s is
+11.0 µs; with one dependent launch ~13 µs a read; 450 GB/s is 15.4 µs.
+
+### 9.2 Design (`r4d_hc_bf16.hip`, "hc_read, the fast per-row form")
+
+One kernel, `hc_one_fast_kernel<rows>`, roles by ticket as the one launch's (a role waits only on
+smaller tickets, so residency affects speed only; the same counter block and header reset):
+
+| Role | Workgroups at n 2560, hc 4, lowrank 320 | Work |
+|---|---|---|
+| SG | one a row (smallest tickets) | kernel A's norm with all 40 `h` and 40 norm-weight loads a thread issued at once; publishes the scales and N (`[rows, 10240]` bf16 in the scratch's `u` room), counts `kOneDone0`, then the 4 gains from N in LDS (`kFastGainU` 10 loads deep) |
+| D | 40: a wave owns one column of mix_down for **all rows** | loads its whole column at once (20 x 16 codes + 20 scales a lane, 100 VGPRs) before any wait, so all 3.38 MB of mix_down is in flight from the start and read once. After SG: N in 1024-element chunks per row, widened to f32 once a workgroup and lane-transposed in LDS (conflict-free 512-byte reads), prefetched up to 10 chunks ahead at 1 row; kernel A's chain per row (decode a step once, 16 fmaf per row, fmaf by the group scale), `wave_sum`, silu. Counts `kOneDone1` |
+| U | 80 (`upw` 2; 40 at `upw` 4) | `hc_up_mix_kernel`'s body over 2 passes of 64 rows for all rows; its mix inputs (h, norm weight) loaded at the start, mix_up behind the **weight gate**, then waits for D; d 8 bf16 a load, the mix scales right after the wait; the group finisher as role B's |
+
+- **Weight gate** (`ugate`, on by default): each D wave counts itself on `kOneDone2` once the
+  first half of its column has landed; U requests mix_up only after all of them. So mix_down is
+  in DRAM's queues first, D's chain is not stuck behind U's bytes, and mix_up still overlaps D's
+  second half and its products. Loads return in order, so "landed" is a wait for step 9's scale;
+  the count's value depends on that scale (a NaN scale, which no stored row holds, counts 2 and
+  only opens the gate early), so the compiler must wait for it.
+- **Residency:** 176-182 VGPRs (8 waves a SIMD, 4 workgroups a WGP), LDS 24.9 KB (28.9 KB at 7
+  rows), so SG + D + U = rows + 120 <= 127 workgroups are resident together on the 32 WGPs. Nothing
+  else runs beside hc_read in the engine (no other kernel or copy overlaps it in K-u1/K-u8).
+- **Every prefetch load is unconditional** (a clamped index past a narrower shape): a guarded load
+  sits in a block of its own, and the compiler waited on each (SG's 40 `h` loads were 40 dependent
+  round trips before this). U is templated on its pass and row counts for the same reason, with one
+  schedule barrier a row in D's and U's products (one row's operands read while the row before
+  multiplies) to keep registers at 176.
+
+Exactness (no tolerance anywhere): the scales are kernel A's sums (a thread's elements `t + 256 j`
+ascending, `wave_sum`, the waves in order, `__frsqrt_rn`); N is `f2bf(h * scale * (w + wadd))`;
+d is kernel A's lane chain (each 512-code step's 16 `fmaf` from zero, then `fmaf(p, scale, acc)`, in
+step order) with N staged as the f32 values kernel A widens it to; the gains are `one_dot_lds`'s
+lane chains (load depth only moves when a load issues); u, x and the codes are role B's (sixteen
+`fmaf` a quarter in order, the scale, two `__shfl_xor` adds, sigmoid; the mix over streams in
+order; the group's amax and codes from the bf16 x). Every helper with a loop is the form's own copy.
+
+Files:
+
+| File | Change |
+|---|---|
+| `libr4d/r4d_hc_bf16.hip` | "hc_read, the fast per-row form": `HcFastArgs`, roles SG/D/U, `hc_one_fast_kernel<1..7>`, its own copies of the ticket/wait/done/finish helpers and of the dots; the launcher's `launch` 2 branch; RADIANCE_HC_AUTO (`hc_auto_rule`, `r4d_hc_read_pin_auto`) |
+| `libr4d/r4d.h` | `r4d_hc_read_pin_auto`, a test hook |
+| `libr4d/r4d_rows.cpp` | `launch` offers 2; axis `ugate` (0 the rule, 1 none, 2 the gate); `tune_valid` skips `upw` and `ugate` where they mean nothing |
+| `libr4d/r4d_selftest.cpp` | `hc_read_one`: the fast form and RADIANCE_HC_AUTO=1 (row 6 added); `--perfhc1`: the fast form's rows and the fastest form |
+| `tests/r4d_emu/test_hcread.cpp` | the fast form, the gate, the AUTO rule (`check_fast`, `check_auto`) |
+| `mainlobe/gpu-tests.sh` | `hf-selftest`, `hf-ab`, `hf-tl`, `hcfast`, `hf-summary` |
+
+### 9.3 Expected (not measured: no GPU was used)
+
+| | split today | fast form (estimate) |
+|---|---|---|
+| A 4-row read, kernel time | 25.5 µs (engine) | ~13 µs: ~11.5 µs of mixing-weight stream + ~1.5 µs tail (the last pass's products, the mix, the group finisher) |
+| `--perfhc1` at 4 rows | 33.0 µs | ~15 µs (~460 GB/s); 16-17 µs if mix_up and mix_down still interleave |
+| `--perfhc1` at 1 row | 29.6 µs (27.6 one launch, upw 2) | ~14 µs |
+| 1 user, ms a step | 15.1 (hc_read 2.48 on the critical path) | **-1.2 to -1.5 ms (-8 to -10 %)**: ~-12.5 µs on ~97 four-row reads, ~-8 µs on ~6 one-row reads, one dependent launch fewer a read |
+| 8 users | 30.7 (hc_read ~3.6) | no read below 8 rows (verify 32, MTP passes 8); AUTO's tiles there gave -0.5 % in window A: **~-0.15 ms** |
+| 4 users | 23.6 | the MTP rounds' 4-row reads take the fast form, the verify (16 rows) the tiles: small |
+
+### 9.4 Exactness evidence (no GPU)
+
+- `r4d_emu_hcread`: **253 cases PASS** (108 before): the fast form at every row count 1-7 it serves
+  and every `upw` (2, 4; 1 is not offered: 160 U workgroups cannot be resident beside D), the gate
+  on and off, all three connection kinds, hc 2 and 4, pitched h and x, scratch sized for a wider
+  band, E4M3 and int8 codes, the rotated twin, 1-, 2-, 4-, 6- and 10-chunk widths (n 512-2560); guard
+  pages before and after every buffer and counter block; 16 blocks at once on threads with
+  jittered starts, gate on and off; declines (8 rows, lowrank 256, hc 3, a stream past 20 steps) run
+  the split launches; RADIANCE_HC_AUTO's choices (built-in rule at 1, 4, 7, 8, 32, 65 rows, a rule
+  of the caller's, a malformed one) each byte-identical in the form it names.
+- gfx1201 (ROCm 10.1 clang, `-O3 -ffp-contract=off`, VOPD off), per-function assembly against
+  85d3e58 with block labels renumbered: **108 of 108 existing functions instruction-identical** with
+  identical resources; 7 new kernels, no scratch, no VGPR spills, 1 SGPR spill (17 at 7 rows, at
+  role entries and the poll).
+- `r4d_isa_spin` PASS: the new kernels' polls (D on SG, U on the gate and on D) are relaxed
+  device-scope loads with `s_sleep 2`, bounded by `R4D_ONE_SPIN_MAX`, one acquire after; no cache
+  invalidate or clock read inside any loop.
+- Full tree with HIP in BuildKit: the 18 emulator tests, `r4d_isa_spin`, arch_test, runtime_test
+  PASS; `r4d_selftest` without a card 0 failures. Host build (gcc 15, HIP off), `ctest -LE
+  'gpu|oot|slow'`: 83 of 86, as the base (images, videos: no FFmpeg; ops_doc: mawk).
+- On the card (next window): `r4d_selftest --case hc_read_e4m3` now also holds the fast form to
+  the split launches at 1-7 rows (upw 2 and 4 with the gate, 2 without, three repeats on one
+  stream) and RADIANCE_HC_AUTO=1 at every row count 1-64 (one dispatch, same bytes).
+
+### 9.5 The GPU window (`mainlobe/gpu-tests.sh hcfast`)
+
+Build the images first (off-GPU): `mainlobe/build-image.sh -r mainlobe/hcfast -T hcfast` and
+`mainlobe/build-image.sh -r mainlobe/hcfast -T hcfast-build --target build`. Then, production
+stopped:
+
+    OUT=~/hcfast-window mainlobe/gpu-tests.sh hcfast      # all three below, end marker HCFAST-FINISHED
+    mainlobe/gpu-tests.sh hf-selftest   # ~25 min: --case hc_read_e4m3 (stops on any FAIL or fault; a trap
+                                        # leaves a core in ~/hcfast-cores), --perfhc1 at M 1 2 4 6 8 32 warm
+                                        # and --cold 256 (the last line of each names the fastest form),
+                                        # then the catalogue and ctest -L gpu
+    mainlobe/gpu-tests.sh hf-ab         # ~60 min: K KF KF2 K2 (production's flags, R0, production's switches;
+                                        # KF = K + RADIANCE_HC_AUTO=1), T=0 texts of three prompts sent alone,
+                                        # fixed-prompt T=0 cells code u1/u4/u8, story u1/u8 (512 tokens);
+                                        # optional arms P (production's kern4 image), KF0 (no gate), KF4 (upw 4)
+    mainlobe/gpu-tests.sh hf-tl         # ~25 min: RADIANCE_TIMELINE of K and KF at 1 and 8 users, critpath.py
+
+The same by hand, as HCREAD §8's commands (DEV, GRP as there):
+
+    RUN=(docker run --rm "${DEV[@]}" "${GRP[@]}" --security-opt seccomp=unconfined --ulimit core=-1
+         -v "$HOME/hcfast-cores:/cores" -e HSA_COREDUMP_PATTERN=/cores/gpucore.%p radiance-mainlobe:hcfast-build)
+    ST='RADIANCE_HOME=/build/radiance_home /build/bin/r4d_selftest /build/radiance_home/kernels/libr4d.so'
+    "${RUN[@]}" sh -c "$ST --case hc_read_e4m3"
+    for m in 1 2 4 6 8 32; do for c in '' '--cold 256'; do "${RUN[@]}" sh -c "$ST --perfhc1 $m 30 $c"; done; done
+
+**Pass, in order:**
+1. `--case hc_read_e4m3` exits 0: every "fast per-row form" line (16) and "RADIANCE_HC_AUTO=1" line
+   (33) `ok`, no `FAIL`, no `HW Exception`. Nothing below runs otherwise.
+2. `--perfhc1`: the fast form under the split launches at 1-7 rows; the expectation is ~15 µs at 4
+   rows (>= 450 GB/s). Set the AUTO rule from the "fastest at M" lines if they disagree with the
+   built-in one (a different `upw`, or the split launches at some M).
+3. hf-ab: T=0 texts K vs KF IDENTICAL (and P vs K with arm P); KF's ms/step below K's at 1 user by
+   ~1.2-1.5 ms (code-u1, story-u1), not above K's at 4 and 8 users (within 0.3 %). KF2 and K2 repeat
+   them within 0.3 %.
+4. hf-tl: hc_read's attributed ms/step at 1 user falls from ~2.5 to ~1.3.
+
+### 9.6 Risks
+
+- **Not measured.** The estimate rests on the DRAM stream staying full and on mix_down being served
+  first behind the gate. If the memory system interleaves them anyway, expect 16-17 µs a read; the
+  `ugate` axis (KF0) shows which order helps.
+- **D waits for its whole column before its first chunk:** loads return in order and N is loaded
+  after the weights, so a wave's products start when its column has landed (~1.5 µs of products at
+  4 rows after that, ~4 µs at 7 rows). A loader wave (7 columns + 1 wave loading N) would overlap
+  them, at 46 D workgroups; not built.
+- **Residency:** the overlap needs the ~124 workgroups resident together (4 a WGP). Another kernel
+  beside the read (none in the engine today) would delay U's loads, not break anything.
+- **Code size:** 55-117 KB a row count (the existing one-launch kernels are 26-58 KB); a role's
+  path is straight-line and runs once a wave.
+- **A new kernel faulting on the card** (as kern1's did at 8 rows): the first window step is the
+  byte-identity selftest, with a core-dump mount, before any engine arm.
