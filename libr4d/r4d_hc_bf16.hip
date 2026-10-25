@@ -4875,6 +4875,7 @@ static inline int hc_fast_launch(int rows, const HcFastArgs& fa, unsigned grid, 
  * roles B, S and U and its ticket and wait helpers are shared, unchanged. */
 constexpr int kLateJ     = 40;   /* h and norm-weight loads a thread issues at once: HN 10240 */
 constexpr int kLateGainU = 8;    /* inject_w vectors a gains wave keeps in flight */
+static_assert(kLateGainU >= kDotU, "the vectors asked for first hold a column's first steps too");
 
 /* hc8_dot16, restated for the late forms. */
 __device__ __forceinline__ float late_dot16(const unsigned short* __restrict__ sv, uint4 c) {
@@ -5061,51 +5062,59 @@ __device__ __forceinline__ void late_a_body(const unsigned short* __restrict__ h
     const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
     const unsigned short* hp = h + r * hrow;
     const float inv_hc = 1.0f / (float)hc;
-    if (bx == nax - 1) {
-        /* The gains block: a wave a stream, its first kLateGainU vectors of inject_w asked for
-         * first (a wave past hc reads stream 0's, a read without gains `h`; neither is used). */
-        const long nsub = HN / (kWave * 8);
-        const unsigned short* wr = injw ? injw + (long)(wave < hc ? wave : 0) * HN : hp;
-        uint4 pv[kLateGainU];
+    const bool pub = bx == nax - 1;
+    const long k0 = bx * ta, kf = k0 + wave;
+    const long ns = HN / kHc8Step, nsub = HN / (kWave * 8);
+    /* Asked for first, by both kinds of block in the same straight-line code: kLateGainU sixteen-
+     * byte vectors and kDotU group scales a lane. A column wave's are its first column's first kDotU
+     * steps, the second kDotU vectors the first again (cache hits, unused); a gains wave's are its
+     * first kLateGainU vectors of inject_w (a wave past hc reads stream 0's, a read without gains
+     * `h`), the scales column 0's, unused. A column wave with no column reads the block's first.
+     * Two branches here let the compiler merge the two paths' waits, and the gains block then
+     * stalled inside its prologue on registers only the column path loads into. */
+    const long kp = pub ? 0 : ((kf < k0 + ta && kf < lr) ? kf : k0);
+    const unsigned char* cwr = (const unsigned char*)downv + kp * dld;
+    const float* __restrict__ csr = (const float*)(cwr + HN);
+    const unsigned short* gwr = injw ? injw + (long)(wave < hc ? wave : 0) * HN : hp;
+    uint4 pv[kLateGainU];
+    float ps[kDotU];
 #pragma unroll
-        for (int u = 0; u < kLateGainU; ++u)
-            pv[u] = *(const uint4*)(wr + (long)(u < nsub ? u : 0) * (kWave * 8) + lane * 8);
-        late_prologue(hp, w, n, hc, wadd, sN, s_part);
-        __syncthreads();
-        const float scs = late_scale(s_part, lane, hc, n, eps);
+    for (int u = 0; u < kLateGainU; ++u) {
+        const int  uc = u % kDotU;
+        const long ec = (long)(uc < ns ? uc : 0) * kHc8Step + lane * 16;
+        const long eg = (long)(u < nsub ? u : 0) * (kWave * 8) + lane * 8;
+        pv[u] = *(pub ? (const uint4*)(gwr + eg) : (const uint4*)(cwr + ec));
+        if (u < kDotU) ps[u] = csr[ec / r4d_hc8::kDownGroup];
+    }
+    late_prologue(hp, w, n, hc, wadd, sN, s_part);
+    __syncthreads();
+    const float scs = late_scale(s_part, lane, hc, n, eps);
+    if (pub) {
+        /* The gains block: publishes the scales, then a wave a stream. */
         if (scaleout && wave == 0 && lane < hc) scaleout[r * kHcMax + lane] = scs;
         if (injw && inj && wave < hc) {
-            float acc = late_dot_lds<kLateGainU>(sN, wr, HN, n, scs, lane, s_stage[wave], pv);
+            float acc = late_dot_lds<kLateGainU>(sN, gwr, HN, n, scs, lane, s_stage[wave], pv);
             acc = wave_sum(acc);
             if (lane == 0) inj[r * irow + wave] = f2bf(2.0f * sigmoidf_(acc * inv_hc));
         }
         return;
     }
-    /* A column block: each wave's first column's first kDotU steps asked for first (a wave with
-     * no column reads the block's first, unused). */
-    const long k0 = bx * ta;
-    const long kf = k0 + wave;
-    const long ns = HN / kHc8Step;
+    /* A column block: one wave a column; a later column's first steps are loaded at its turn. */
     uint4 pc[kDotU];
-    float ps[kDotU];
-    auto first = [&](long k) {
-        const unsigned char* wr = (const unsigned char*)downv + k * dld;
-        const float* __restrict__ sr = (const float*)(wr + HN);
 #pragma unroll
-        for (int u = 0; u < kDotU; ++u) {
-            const long e = (long)(u < ns ? u : 0) * kHc8Step + lane * 16;
-            pc[u] = *(const uint4*)(wr + e);
-            ps[u] = sr[e / r4d_hc8::kDownGroup];
-        }
-    };
-    first((kf < k0 + ta && kf < lr) ? kf : k0);
-    late_prologue(hp, w, n, hc, wadd, sN, s_part);
-    __syncthreads();
-    const float scs = late_scale(s_part, lane, hc, n, eps);
+    for (int u = 0; u < kDotU; ++u) pc[u] = pv[u];
     for (long k = kf; k < k0 + ta && k < lr; k += kWaves) {
-        if (k != kf) first(k);
-        float acc = late_dot_down<kDotU>(sN, (const unsigned char*)downv + k * dld, HN, n, scs,
-                                         lane, pc, ps);
+        const unsigned char* wr = (const unsigned char*)downv + k * dld;
+        if (k != kf) {
+            const float* __restrict__ sr = (const float*)(wr + HN);
+#pragma unroll
+            for (int u = 0; u < kDotU; ++u) {
+                const long e = (long)(u < ns ? u : 0) * kHc8Step + lane * 16;
+                pc[u] = *(const uint4*)(wr + e);
+                ps[u] = sr[e / r4d_hc8::kDownGroup];
+            }
+        }
+        float acc = late_dot_down<kDotU>(sN, wr, HN, n, scs, lane, pc, ps);
         acc = wave_sum(acc);
         if (lane == 0) dout[r * lr + k] = f2bf(siluf_(acc * inv_hc));
     }

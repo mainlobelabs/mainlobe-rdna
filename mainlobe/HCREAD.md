@@ -567,13 +567,13 @@ a copy tag (`template <int C = 0>`): the late kernels take them at C = 1. Withou
 changed the register allocation of the existing one-launch kernels (10 functions: equivalent code,
 different instructions), whose speed the AUTO table rests on.
 
-| Kernel | VGPRs | Waves a SIMD | LDS (bytes) | default counterpart |
+| Kernel | VGPRs | Waves a SIMD | LDS (bytes) | Default counterpart: VGPRs, waves |
 |---|---|---|---|---|
-| `hc_read_a_late_kernel` | 122 | 9 | 4352 + HN·2 | kernel A: 9 waves |
-| `hc_one_row_late_kernel<1, 2, 4>` | 122 / 122 / 132 | 9 | 5392-8464 + dyn | `hc_one_row_kernel`: 9 |
-| `hc_down_late_kernel<32, 64>` | 81 / 112 | 16 / 12 | 13312 / 17664 | `hc_down_tiled` |
-| `hc_down_reduce_late_kernel` | 44 | 16 | 0 | |
-| `hc_one_tile_late_kernel<32, 64>` | 111 / 152 | 12 / 9 | 13320 / 17672 | `hc_one_tile_kernel`: 111 / 133, 12 / 10 |
+| `hc_read_a_late_kernel` | 133 | 9 | 4352 + HN·2 | `hc_read_a_kernel<true>`: 166, 9 |
+| `hc_one_row_late_kernel<1, 2, 4>` | 133 | 9 | 5392-8464 + dyn | `hc_one_row_kernel`: 166, 9 |
+| `hc_down_late_kernel<32>` / `<64>` | 81 / 112 | 16 / 12 | 13312 / 17664 | `hc_down_tiled_kernel<.., true>`: 59 / 81, 16 / 14 |
+| `hc_down_reduce_late_kernel` | 44 | 16 | 0 | `hc_down_reduce_kernel`: 16, 16 |
+| `hc_one_tile_late_kernel<32>` / `<64>` | 111 / 152 | 12 / 9 | 13320 / 17672 | `hc_one_tile_kernel`: 111 / 133, 12 / 10 |
 
 ### 10.3 Numerical bound and evidence
 
@@ -730,7 +730,12 @@ A passthrough for gates.sh, for its owner (not applied here: `$ML_DATA/` is not 
 - **Loads land in order:** the late prologue's first use waits for the weight batch asked for before
   it. If that DRAM round trip under load outlasts the old prologue's L2 chain, the per-row gain
   shrinks (the dot then starts with its first batch in registers, so it is not lost entirely).
-- **`hc_one_tile_late_kernel<64>`** (33-64 rows, AUTO): 152 VGPRs, 9 waves a SIMD against the
-  default's 133 and 10. The decode verify is 32 rows at 8 users; 33-64 are rare.
+- **The 64-row tiles' occupancy** (33-64 rows): `hc_one_tile_late_kernel<64>` 152 VGPRs, 9 waves a
+  SIMD (the default's 133, 10), `hc_down_late_kernel<64>` 12 (14). The decode verify is 32 rows at 8
+  users, where the late tiles match the default's occupancy; 33-64 are rare in decode, but the KL
+  gate's 64-row steps run them (speed does not matter there).
+- **Element 0 is loaded last:** the compiler issues each thread's first `h` / norm-weight pair near
+  the end of the prologue's batch, so the processing starts when the batch has landed rather than
+  as it lands (~0.1 µs; the batch is one round trip either way).
 - **The split tiles' scale workgroups** share the down product's grid (at its end); if the grid
   outgrows residency they wait for slots the tiles leave, which only the reduce waits on.
