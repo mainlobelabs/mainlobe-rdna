@@ -9325,6 +9325,200 @@ TEST(flashnext_moe_persist_two_runs_the_experts_in_one_launch_at_decode) {
     }
 }
 
+/* MAINLOBE RADIANCE_MOE_PROT=1 (mainlobe/MOE2.md, round 2): with RADIANCE_MOE_FUSED, a block with
+ * protected experts also declares moe_prot_one over the three ops' weights (gate_up's table, then
+ * the down's) and geometry, its buffers out of the sharing pool; a decode or verify pass the pair
+ * takes issues it ahead of moe_dec_up (moe_dec_one under RADIANCE_MOE_PERSIST=2) in place of the
+ * three, and every other op as before. Blocks without protected experts and wide steps are
+ * unchanged; undeclared, refused and an unknown value keep the three ops. */
+TEST(flashnext_moe_prot_one_runs_the_protected_experts_ahead_of_the_routed_launches) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    RadEncoding cb;
+    rad_enc_clear(&cb);
+    rad_enc_copy_str(cb.scheme, "affine");
+    rad_enc_copy_str(cb.transform, "fwht128");
+    rad_enc_add_plane(&cb, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&cb, "scale", RAD_F8E4M3, 1, 64);
+    rad_enc_add_plane(&cb, "scale.1", RAD_F32, 0, 0);
+    rad_enc_add_table(&cb, "table", RAD_F32, 1, 16);
+    REQUIRE(rad_enc_valid(&cb));
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    auto encs = [&](RadBuilder& b) {
+        b.encs = { { "draft_head", u2_head() }, { "qsa_qk", plain },
+                   { "blk.1.ffn_gate_up_exps.3.weight", plain },
+                   { "blk.1.ffn_down_exps.3.weight", plain },
+                   { "blk.1.ffn_gate_up_exps.10.weight", plain },
+                   { "blk.1.ffn_down_exps.10.weight", plain } };
+        for (const char* t : { "attn_qg.weight", "attn_k.weight", "attn_v.weight",
+                               "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                               "ffn_gate_up_shexp.weight", "ffn_down_shexp.weight" })
+            b.encs.push_back({ t, i8 });
+        b.encs.push_back({ "ffn_gate_up_exps", cb });
+        b.encs.push_back({ "ffn_down_exps", cb });
+    };
+    auto n_op = [](const RadBuilder& b, const char* name) {
+        int n = 0;
+        for (const RecOp& o : b.ops) n += o.op == name;
+        return n;
+    };
+    auto has = [](const std::vector<rad_buf>& v, rad_buf x) {
+        return std::find(v.begin(), v.end(), x) != v.end();
+    };
+    /* The pair's pass with every protected chain (the ops between a moe_dec_up and its
+     * moe_dec_down, or ahead of a moe_dec_one) folded into one moe_prot_one ahead of the routed
+     * launch. */
+    auto folded = [](const std::vector<std::string>& ref, bool one) {
+        std::vector<std::string> out;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            if (!one && ref[i] == "moe_dec_up") {
+                size_t j = i + 1;
+                while (j < ref.size() && ref[j] != "moe_dec_down") ++j;
+                if (j > i + 1) out.push_back("moe_prot_one");
+                out.push_back(ref[i]);
+                i = j - 1;
+                continue;
+            }
+            if (one && ref[i] == "moe_gemm") {
+                size_t j = i;
+                while (j < ref.size() && ref[j] != "moe_dec_one") ++j;
+                out.push_back("moe_prot_one");
+                i = j - 1;
+                continue;
+            }
+            out.push_back(ref[i]);
+        }
+        return out;
+    };
+    const int L = (int)meta.n_layers;
+    for (int persist : { 0, 2 })
+        for (int world : { 1, 2 })
+            for (int rank = 0; rank < world; ++rank) {
+                RadBuildCtx ctx = q4_ctx(rank, world);
+                ctx.tp_wire_lossy = 1;
+                ctx.tp_wire_min_bytes = 128 << 10;
+                const char* pv = persist ? "2" : nullptr;
+                RadBuilder off;
+                encs(off);
+                {
+                    ScopedEnv e("RADIANCE_MOE_FUSED", "1");
+                    ScopedEnv e2("RADIANCE_MOE_PERSIST", pv);
+                    ScopedEnv e3("RADIANCE_MOE_PROT", nullptr);
+                    REQUIRE_EQ(qwen4exp_fp8::declare(&off, &meta, &ctx), RAD_OK);
+                }
+                CHECK_EQ(n_op(off, "moe_prot_one"), 0);
+                /* A plain decode, an eight-sequence verify, a wide prompt chunk, a mixed step: the
+                 * reference's op lists, taken before the next declare replaces the model. */
+                auto kits = [&](RadBuilder& x) {
+                    std::vector<std::unique_ptr<Kit>> ks;
+                    ks.push_back(kit(x, { 1, 1, 1, 1 }, {}));
+                    ks.push_back(kit(x, std::vector<int>(8, 4), {}));
+                    ks.push_back(kit(x, {}, { 64 }, 300));
+                    ks.push_back(kit(x, { 1, 4 }, { 40 }, 300));
+                    return ks;
+                };
+                std::vector<std::vector<std::vector<std::string>>> want_ops;
+                {
+                    const auto ko = kits(off);
+                    for (const auto& k : ko) {
+                        const auto ref = run_passes(off, qwen4exp_fp8::step, { k.get() }, rank, world);
+                        std::vector<std::vector<std::string>> v;
+                        for (const auto& c : ref) v.push_back(issued_ops(off, *c));
+                        want_ops.push_back(v);
+                    }
+                }
+                RadBuilder b;
+                encs(b);
+                {
+                    ScopedEnv e("RADIANCE_MOE_FUSED", "1");
+                    ScopedEnv e2("RADIANCE_MOE_PERSIST", pv);
+                    ScopedEnv e3("RADIANCE_MOE_PROT", "1");
+                    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+                }
+                const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+                CHECK_EQ(m.moecfg.prot, 1);
+                int with = 0;
+                auto prot_of = [&](const rad::arch::MoeFP8& mlp) {
+                    if (!mlp.op_pgu) {
+                        CHECK(mlp.op_prot_one == 0);
+                        return;
+                    }
+                    ++with;
+                    const RecOp* gu = b.op_of(mlp.op_pgu);
+                    const RecOp* dn = b.op_of(mlp.op_pdn);
+                    const RecOp* po = b.op_of(mlp.op_prot_one);
+                    REQUIRE(gu && dn && po);
+                    CHECK(po->op == "moe_prot_one");
+                    std::vector<rad_weight> w = gu->w;
+                    w.insert(w.end(), dn->w.begin(), dn->w.end());
+                    CHECK(po->w == w);
+                    CHECK_EQ(pint(po, "N"), pint(gu, "N"));
+                    CHECK_EQ(pint(po, "K"), pint(gu, "K"));
+                    CHECK_EQ(pint(po, "N_dn"), pint(dn, "N"));
+                    CHECK_EQ(pint(po, "K_dn"), pint(dn, "K"));
+                    CHECK_EQ(pint(po, "n_expert"), pint(gu, "n_expert"));
+                    CHECK_EQ(pint(po, "top_k"), pint(gu, "top_k"));
+                    CHECK_EQ(pint(po, "N"), 2 * pint(po, "K_dn"));
+                    CHECK_EQ(param(po, "M")->ihi, (long long)32);
+                    CHECK_EQ(param(po, "dtype")->sval, std::string("bf16"));
+                    for (rad_buf x : { mlp.b_pgu, mlp.pff.x, mlp.w.edn }) {
+                        CHECK(has(po->writes, x));
+                        CHECK(has(b.concurrent, x));
+                    }
+                    /* Nothing the routed gate_up reads or writes is written by it. */
+                    const RecOp* up = b.op_of(mlp.op_dec_up);
+                    REQUIRE(up);
+                    for (rad_buf x : po->writes) {
+                        CHECK(!has(up->reads, x));
+                        CHECK(!has(up->writes, x));
+                    }
+                };
+                for (int l = 0; l < L; ++l) prot_of(m.layers[(size_t)l].mlp);
+                prot_of(m.mtp.mlp);
+                CHECK(with >= 1);
+                CHECK_EQ(n_op(b, "moe_prot_one"), with);
+
+                const auto kb = kits(b);
+                for (size_t s = 0; s < kb.size(); ++s) {
+                    const auto got = run_passes(b, qwen4exp_fp8::step, { kb[s].get() }, rank, world);
+                    REQUIRE_EQ(got.size(), want_ops[s].size());
+                    CHECK_PASSES(b, got);
+                    for (size_t p = 0; p < got.size(); ++p) {
+                        const std::vector<std::string> ops = issued_ops(b, *got[p]);
+                        const std::vector<std::string>& want = want_ops[s][p];
+                        if (s >= 2) {           /* wide steps: as before */
+                            CHECK(ops == want);
+                            CHECK(issues_of(b, *got[p], "moe_prot_one").empty());
+                            continue;
+                        }
+                        CHECK(ops == folded(want, persist == 2));
+                        /* layer 1's, the one trunk block with protected experts */
+                        CHECK_EQ(issues_of(b, *got[p], "moe_prot_one").size(), (size_t)1);
+                    }
+                }
+            }
+
+    /* Without a library serving moe_prot_one, with it refused, and an unknown value: the three
+     * ops. */
+    for (int how = 0; how < 3; ++how) {
+        RadBuilder b;
+        encs(b);
+        if (how == 0) b.undeclared.insert("moe_prot_one");
+        if (how == 1) b.refuse.insert("moe_prot_one");
+        RadBuildCtx ctx = q4_ctx(0, 2);
+        ScopedEnv e("RADIANCE_MOE_FUSED", "1");
+        ScopedEnv e3("RADIANCE_MOE_PROT", how == 2 ? "2" : "1");
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK(qwen4exp_fp8::g_model[0].layers[1].mlp.op_prot_one == 0);
+        const auto k = kit(b, std::vector<int>(4, 4), {});
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        CHECK(issues_of(b, *v[0], "moe_prot_one").empty());
+        CHECK(!issues_of(b, *v[0], "moe_gemm").empty());
+    }
+}
+
 /* Sparse attention issues one row per query, chunked by the split-KV scratch it declared, never
  * by `max_seqs`: with four sequences allowed, a 1024-token chunk after a long history is one
  * launch of the gated form, or four of 256 rows where only the plain form resolves. Rows of four

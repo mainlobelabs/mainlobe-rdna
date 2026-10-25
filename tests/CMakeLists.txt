@@ -421,8 +421,10 @@ set(R4D_EMU_HOST ${R4D_DIR}/r4d_layout.cpp ${R4D_DIR}/r4d_fp8_layout.cpp)
 # moedec: MAINLOBE RADIANCE_MOE_FUSED's two launches (r4d_moe_dec.hip) against the routed and
 # shared experts' separate GEMMs, gated quantisers (r4d_fused_quant_fp8.hip, built here for them)
 # and the gather, byte for byte; `moedec sweep` every row count 1 to 32 (`slow`).
+# protone: MAINLOBE RADIANCE_MOE_PROT's one launch for a layer's protected experts against
+# moe_gemm_bf16 (each form), silu_mul and moe_gemm_bf16 down, byte for byte.
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec argemm
-                  cliff hcread prefetch i6a8 draft moedec)
+                  cliff hcread prefetch i6a8 draft moedec protone)
 set(R4D_EMU_BUILT OFF)
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   # No fiber switch for this ISA.
@@ -463,7 +465,8 @@ else()
                 ${R4D_EMU}/test_f32.cpp ${R4D_EMU}/test_mhc.cpp ${R4D_EMU}/test_fp8f32.cpp
                 ${R4D_EMU}/test_kda.cpp ${R4D_EMU}/test_moemx.cpp ${R4D_EMU}/test_mla.cpp
                 ${R4D_EMU}/test_moefuse.cpp ${R4D_EMU}/test_spec.cpp ${R4D_EMU}/test_argemm.cpp
-                ${R4D_EMU}/test_cliff.cpp ${R4D_EMU}/test_hcread.cpp ${R4D_EMU}/test_prefetch.cpp ${R4D_EMU}/test_i6a8.cpp ${R4D_EMU}/test_draft.cpp ${R4D_EMU}/test_moedec.cpp)
+                ${R4D_EMU}/test_cliff.cpp ${R4D_EMU}/test_hcread.cpp ${R4D_EMU}/test_prefetch.cpp ${R4D_EMU}/test_i6a8.cpp ${R4D_EMU}/test_draft.cpp ${R4D_EMU}/test_moedec.cpp
+                ${R4D_EMU}/test_protone.cpp)
       get_filename_component(stem ${src} NAME_WE)
       set(lang "")
       if(src MATCHES "\\.hip$")
@@ -501,7 +504,7 @@ else()
   endif()
 endif()
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec argemm cliff hcread prefetch i6a8 draft moedec)
+  foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec argemm cliff hcread prefetch i6a8 draft moedec protone)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The attention cases take about 11 s, 7 of them in the two long prefills on the WMMA kernel,
@@ -513,6 +516,7 @@ if(R4D_EMU_BUILT)
   set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
                        r4d_emu_spec r4d_emu_argemm r4d_emu_cliff r4d_emu_hcread r4d_emu_prefetch r4d_emu_i6a8 r4d_emu_draft r4d_emu_moedec
+                       r4d_emu_protone
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can
   # load one -- expand bit for bit, shrink to its bound. kda_update is held to libref's within
@@ -538,8 +542,9 @@ if(R4D_EMU_BUILT)
   # took 113 and 119 s of its 120 s budget in two test stages of the capped builder without moe2
   # (branch ar2, 2026-10-25) and timed out beside moe2's entries and a second build: room for a
   # loaded builder, as r4d_emu_moedec's.
-  set_tests_properties(r4d_emu_hcread r4d_emu_moedec r4d_emu_moedec_sweep PROPERTIES
+  set_tests_properties(r4d_emu_hcread r4d_emu_moedec r4d_emu_moedec_sweep r4d_emu_protone PROPERTIES
                        RESOURCE_LOCK r4d_emu_resident_threads)
+  set_tests_properties(r4d_emu_protone PROPERTIES TIMEOUT 600)
   set_tests_properties(r4d_emu_hcread PROPERTIES TIMEOUT 300)
 endif()
 
@@ -571,6 +576,13 @@ if(RAD_HIP_FOUND AND TARGET libr4d)
       LABELS "r4d_isa"
       TIMEOUT ${RAD_TEST_TIMEOUT}
       ENVIRONMENT "BUILD=${R4D_SPIN_BUILD};ROCM=${R4D_SPIN_ROCM};ISA_OUT=${CMAKE_CURRENT_BINARY_DIR}/r4d_isa_moe")
+    # MAINLOBE RADIANCE_MOE_PROT=1: moe_prot_one's waits (its down items on their tiles' silu_mul).
+    add_test(NAME r4d_isa_spin_moe_prot
+             COMMAND sh ${CMAKE_SOURCE_DIR}/libr4d/isa/spin.sh r4d_moe_persist moe_prot_one)
+    set_tests_properties(r4d_isa_spin_moe_prot PROPERTIES
+      LABELS "r4d_isa"
+      TIMEOUT ${RAD_TEST_TIMEOUT}
+      ENVIRONMENT "BUILD=${R4D_SPIN_BUILD};ROCM=${R4D_SPIN_ROCM};ISA_OUT=${CMAKE_CURRENT_BINARY_DIR}/r4d_isa_prot")
   endif()
 endif()
 
