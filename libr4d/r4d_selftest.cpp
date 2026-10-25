@@ -149,6 +149,9 @@ struct Plugin {
     void (*pin_hc_late)(int) = nullptr;           /* MAINLOBE hcnorm; optional */
     void (*pin_hc_late_spec)(const char*) = nullptr;   /* its row range; optional */
     void (*pin_persist)(int, int, int) = nullptr;     /* MAINLOBE moe2; optional */
+    void (*pin_prot)(int) = nullptr;                  /* MAINLOBE moe2 round 2; optional */
+    int (*prot_counters)(void*, const unsigned int**, uint32_t*) = nullptr;
+    int (*code_flush)(void*, int) = nullptr;
     void (*pin_qsel)(int) = nullptr;
     void (*pin_mla)(int) = nullptr;
     void (*mla_stats)(unsigned long long*) = nullptr;
@@ -199,6 +202,11 @@ static bool load(Plugin* pl, const char* path) {
         std::memcpy(&pl->pin_hc_late_spec, &f, sizeof f);
     /* MAINLOBE moe2's RADIANCE_MOE_PERSIST pin, likewise optional. */
     if (void* f = dlsym(pl->h, "r4d_moe_persist_pin")) std::memcpy(&pl->pin_persist, &f, sizeof f);
+    /* ...and round 2's: moe_prot_one's grid and counters, the code-cache flush. */
+    if (void* f = dlsym(pl->h, "r4d_moe_prot_pin")) std::memcpy(&pl->pin_prot, &f, sizeof f);
+    if (void* f = dlsym(pl->h, "r4d_moe_prot_counters"))
+        std::memcpy(&pl->prot_counters, &f, sizeof f);
+    if (void* f = dlsym(pl->h, "r4d_moe_code_flush")) std::memcpy(&pl->code_flush, &f, sizeof f);
     dlerror();
     return okall;
 }
@@ -2311,6 +2319,17 @@ struct MdBlock {
     void *d_off = nullptr, *d_ew = nullptr, *d_sg = nullptr, *d_prot = nullptr;
     void *d_gt[2] = {}, *d_gs[2] = {}, *d_dt[2] = {}, *d_ds[2] = {};   /* tables: codes, scales */
     void *d_swu = nullptr, *d_swus = nullptr, *d_swd = nullptr, *d_swds = nullptr;
+    /* MAINLOBE moe2 round 2 (set before make): `route` 1 draws the engine's routing -- an expert's
+     * popularity 2.5 N(0, 1), a user's (four rows) preference 1.5 N(0, 1) on top, which gives
+     * Qwen3.8-Flash-Next's ~25 / 70 / 100 distinct experts at 4 / 16 / 32 rows (the moe2 window's
+     * /stats) where the default gives ~38 / 124 / 207 -- with the protected experts at popularity
+     * `gprot`; `planes` adds the block input in bf16 and the protected experts' bf16 planes
+     * ([2 fp, n] and [n, fp], pointer tables), so their own launches run instead of a copy. */
+    int route = 0;
+    double gprot = 2.5;
+    bool planes = false;
+    int64_t fp = 320;
+    void *d_x = nullptr, *d_pgu = nullptr, *d_pdn = nullptr;
 
     bool make(int64_t M_, int rank, int64_t nprot_, bool distinct, int pool_pct, uint64_t seed) {
         M = M_; nprot = nprot_;
@@ -2323,12 +2342,21 @@ struct MdBlock {
         auto unif = [&]() { return ((double)(rnd() >> 11) + 0.5) * (1.0 / 9007199254740992.0); };
         /* Routing by place: places nreg.. are the protected experts, sorted last. */
         std::vector<double> logp((size_t)ne);
-        for (auto& v : logp) v = 0.8 * std::sqrt(-2.0 * std::log(unif())) * std::cos(6.283185307 * unif());
+        auto normal = [&]() { return std::sqrt(-2.0 * std::log(unif())) * std::cos(6.283185307 * unif()); };
+        for (auto& v : logp) v = 0.8 * normal();
+        std::vector<double> pref((size_t)ne, 0.0);
+        if (route == 1) {
+            for (auto& v : logp) v = 2.5 * normal();
+            for (int64_t e = nreg; e < ne; ++e) logp[(size_t)e] = gprot;
+        }
         std::vector<std::vector<int32_t>> by_e((size_t)ne);
         std::vector<std::pair<double, int>> sc((size_t)ne);
         for (int64_t t = 0; t < M; ++t) {
+            if (route == 1 && t % 4 == 0)
+                for (auto& v : pref) v = 1.5 * normal();
             for (int64_t e = 0; e < ne; ++e)
-                sc[(size_t)e] = { logp[(size_t)e] - std::log(-std::log(unif())), (int)e };
+                sc[(size_t)e] = { logp[(size_t)e] + pref[(size_t)e] - std::log(-std::log(unif())),
+                                  (int)e };
             std::partial_sort(sc.begin(), sc.begin() + k, sc.end(),
                               [](const std::pair<double, int>& x, const std::pair<double, int>& y) {
                                   return x.first > y.first;
@@ -2435,9 +2463,33 @@ struct MdBlock {
                 dts = up(ts.size() * sizeof(void*), ts.data());
             }
         }
+        if (planes) {
+            /* The block input in bf16 and the protected experts' planes, as their GEMMs read them. */
+            std::vector<uint16_t> hx((size_t)(M * n));
+            for (auto& v : hx) v = h_to_bf16(-1.0f + 2.0f * (float)unif());
+            d_x = up(hx.size() * 2, hx.data());
+            if (nprot > 0) {
+                std::vector<const void*> tg((size_t)nprot), td((size_t)nprot);
+                for (int64_t j = 0; j < nprot; ++j) {
+                    hx.assign((size_t)(2 * fp * n), 0);
+                    for (auto& v : hx) v = h_to_bf16(-0.03f + 0.06f * (float)unif());
+                    tg[(size_t)j] = up(hx.size() * 2, hx.data());
+                    hx.assign((size_t)(n * fp), 0);
+                    for (auto& v : hx) v = h_to_bf16(-0.1f + 0.2f * (float)unif());
+                    td[(size_t)j] = up(hx.size() * 2, hx.data());
+                    if (!tg[(size_t)j] || !td[(size_t)j]) return false;
+                }
+                d_pgu = up(tg.size() * sizeof(void*), tg.data());
+                d_pdn = up(td.size() * sizeof(void*), td.data());
+                if (!d_pgu || !d_pdn) return false;
+            }
+            if (!d_x) return false;
+        }
         return d_aq && d_sa && d_as && d_sas && d_sorted && d_off && d_ew && d_sg && d_swu &&
                d_swd && d_swus && d_swds && d_gt[0] && d_gt[1] && d_dt[0] && d_dt[1];
     }
+    /* The protected experts' offsets: the sort's last nprot + 1, the live count last. */
+    RadTensor poff() const { return T((char*)d_off + (size_t)nreg * 4, RAD_I32, { nprot + 1 }); }
     /* A class's table operands: pointer arrays, a zero leading stride. */
     RadTensor tab(void* d, uint32_t dt, int64_t cnt, int64_t N, int64_t K) const {
         RadTensor t = T(d, dt, { cnt, N, K });
@@ -2638,6 +2690,64 @@ struct MdChains {
     }
 };
 
+/* MAINLOBE moe2 round 2: a block's protected experts as the engine runs them today --
+ * moe_gemm_bf16 gate_up, silu_mul_bf16, moe_gemm_bf16 down into `edn`'s protected rows (`chain`) --
+ * or as moe_prot_one (`run_one`), over B's bf16 input and planes (MdBlock::planes). */
+struct MdProt {
+    MdLaunch gu, silu, dn, one;
+    const RadKernelInfo* orow = nullptr;
+    void* inst = nullptr;
+    void *pgu = nullptr, *pff = nullptr;     /* [nt, 2 fp] and [nt, fp] */
+    bool have_one = false;
+    bool make(const Plugin& pl, const MdBlock& B, void* edn) {
+        const RadKernelInfo* mg = find(pl, "moe_gemm_bf16");
+        const RadKernelInfo* sm = find(pl, "silu_mul_bf16");
+        orow = find(pl, "moe_prot_one_bf16");
+        if (!mg || !sm || !B.d_x || !B.d_pgu || !B.d_pdn || B.nprot < 1) return false;
+        const int64_t R = B.nt, fp = B.fp, n = B.n, np = B.nprot;
+        pgu = dalloc((size_t)(R * 2 * fp * 2));
+        pff = dalloc((size_t)(R * fp * 2));
+        if (!pgu || !pff) return false;
+        const RadTensor x = T(B.d_x, RAD_BF16, { B.M, n });
+        const RadTensor wg = B.tab(B.d_pgu, RAD_BF16, np, 2 * fp, n);
+        const RadTensor wd = B.tab(B.d_pdn, RAD_BF16, np, n, fp);
+        const RadTensor so = T(B.d_sorted, RAD_I32, { R });
+        const RadTensor tgu = T(pgu, RAD_BF16, { R, 2 * fp }), tff = T(pff, RAD_BF16, { R, fp });
+        const RadTensor ty = T(edn, RAD_BF16, { R, n });
+        bool good = gu.init(mg, { x, wg, so, B.poff(), tgu },
+                            { PI("M", B.M), PI("N", 2 * fp), PI("K", n), PI("n_expert", np),
+                              PI("top_k", B.k), PS("a_order", "token"), PS("dtype", "bf16") });
+        good = good && silu.init(sm, { tgu, tff }, { PI("M", R), PI("n", fp), PS("dtype", "bf16") });
+        good = good && dn.init(mg, { tff, wd, so, B.poff(), ty },
+                               { PI("M", B.M), PI("N", n), PI("K", fp), PI("n_expert", np),
+                                 PI("top_k", B.k), PS("a_order", "sorted"), PS("dtype", "bf16") });
+        if (good && orow && orow->init) {
+            std::vector<RadParam> ip = { PI("M", 32), PI("N", 2 * fp), PI("K", n), PI("N_dn", n),
+                                         PI("K_dn", fp), PI("n_expert", np), PI("top_k", B.k),
+                                         PS("dtype", "bf16") };
+            if (orow->init(ip.data(), (int)ip.size(), 0, 1, &inst) != RAD_OK) inst = nullptr;
+            if (inst)
+                have_one = one.init(orow, { x, wg, so, B.poff(), tgu, wd, tff, ty },
+                                    { PI("M", B.M), PI("N", 2 * fp), PI("K", n), PI("N_dn", n),
+                                      PI("K_dn", fp), PI("n_expert", np), PI("top_k", B.k),
+                                      PS("dtype", "bf16") },
+                                    inst);
+        }
+        return good;
+    }
+    int chain() const {
+        int rc = gu.run();
+        if (rc == RAD_OK) rc = silu.run();
+        if (rc == RAD_OK) rc = dn.run();
+        return rc;
+    }
+    int run_one(hipStream_t s) const { return one.r->launch(&one.a, (RadStream)s); }
+    void fini() {
+        if (inst && orow && orow->fini) orow->fini(inst);
+        inst = nullptr;
+    }
+};
+
 /* The instance either row's init takes, at the widths the block launches with. */
 static void* md_instance(const RadKernelInfo* r, const MdBlock& B, bool up) {
     std::vector<RadParam> ip = { PI("M", 32), PI("N", up ? 2 * B.ff[0] : B.n),
@@ -2771,6 +2881,88 @@ static void moe_dec_case(const Plugin& pl) {
         if (dn->fini) dn->fini(idn);
         if (io && on->fini) on->fini(io);
     }
+}
+
+/* MAINLOBE moe2 round 2: moe_prot_one_bf16 against the protected experts' three launches
+ * (moe_gemm_bf16 gate_up, silu_mul_bf16, moe_gemm_bf16 down), byte for byte, on a card: both
+ * ranks' routings at Qwen3.8-Flash-Next's shapes (K and N_dn 2560, 320 a protected expert's
+ * width), M 1-32 tokens, two and four protected experts at the engine's routing, at the rule's
+ * grid and at 1 and 7 workgroups, twice each; every counter word back at zero after each. */
+static void moe_prot_case(const Plugin& pl) {
+    const RadKernelInfo* on = find(pl, "moe_prot_one_bf16");
+    if (!on || !pl.pin_prot || !pl.prot_counters) {
+        skip("moe_prot_one_bf16", "row or its test hooks absent");
+        return;
+    }
+    for (int rank = 0; rank < 2; ++rank)
+        for (int64_t np : { 2, 4 })
+            for (int64_t M : { 1, 2, 4, 8, 16, 32 }) {
+                MdBlock B;
+                B.route = 1;
+                B.planes = true;
+                B.gprot = 3.0;   /* routed more often than the engine's, for the comparison's sake */
+                if (!B.make(M, rank, np, false, 0, 0x51ED2700ull + (uint64_t)(M * 31 + np * 7 + rank))) {
+                    ok("moe_prot_one", false, "allocation failed");
+                    return;
+                }
+                void* es = dalloc((size_t)(B.nt * B.n * 2));
+                void* ef = dalloc((size_t)(B.nt * B.n * 2));
+                MdProt S, F;
+                if (!es || !ef || !S.make(pl, B, es) || !F.make(pl, B, ef) || !F.have_one) {
+                    ok("moe_prot_one", false, "a row, an instance or a launch's scratch");
+                    dfree_all();
+                    return;
+                }
+                const int64_t p0 = B.off[(size_t)B.nreg], p1 = B.off[(size_t)B.ne];
+                const size_t ngu = (size_t)(B.nt * 2 * B.fp * 2), nff = (size_t)(B.nt * B.fp * 2),
+                             ny = (size_t)(B.nt * B.n * 2);
+                st_memset(S.pgu, 0xFF, ngu);
+                st_memset(S.pff, 0xFF, nff);
+                st_memset(es, 0xFF, ny);
+                const int rs = S.chain();
+                const std::string at0 = fmt(" (rank %d, M=%lld, %lld protected experts, %lld of their "
+                                            "rows)", rank, (long long)M, (long long)np,
+                                            (long long)(p1 - p0));
+                ok(("the protected experts' three launches" + at0).c_str(),
+                   rs == RAD_OK && st_stream_sync(nullptr) == hipSuccess, "rc=" + std::to_string(rs));
+                std::vector<uint8_t> gu_s(ngu), ff_s(nff), y_s(ny), gu_f(ngu), ff_f(nff), y_f(ny);
+                st_memcpy(gu_s.data(), S.pgu, ngu, hipMemcpyDeviceToHost);
+                st_memcpy(ff_s.data(), S.pff, nff, hipMemcpyDeviceToHost);
+                st_memcpy(y_s.data(), es, ny, hipMemcpyDeviceToHost);
+                for (int wgs : { 0, 1, 7 })
+                    for (int rep = 0; rep < 2; ++rep) {
+                        st_memset(F.pgu, 0xFF, ngu);
+                        st_memset(F.pff, 0xFF, nff);
+                        st_memset(ef, 0xFF, ny);
+                        pl.pin_prot(wgs);
+                        const int rf = F.run_one(nullptr);
+                        const bool synced = st_stream_sync(nullptr) == hipSuccess;
+                        pl.pin_prot(0);
+                        const std::string at = at0 + fmt(" [%s workgroups%s]",
+                                                         wgs ? std::to_string(wgs).c_str() : "rule",
+                                                         rep ? ", second launch" : "");
+                        ok(("moe_prot_one launch" + at).c_str(), rf == RAD_OK && synced,
+                           "rc=" + std::to_string(rf));
+                        st_memcpy(gu_f.data(), F.pgu, ngu, hipMemcpyDeviceToHost);
+                        st_memcpy(ff_f.data(), F.pff, nff, hipMemcpyDeviceToHost);
+                        st_memcpy(y_f.data(), ef, ny, hipMemcpyDeviceToHost);
+                        const size_t r0 = (size_t)(p0 * B.fp * 2), r1 = (size_t)(p1 * B.fp * 2);
+                        ok(("moe_prot_one gate_up == moe_gemm_bf16's" + at).c_str(), gu_f == gu_s);
+                        ok(("moe_prot_one ff == silu_mul's on the protected rows" + at).c_str(),
+                           std::memcmp(ff_f.data() + r0, ff_s.data() + r0, r1 - r0) == 0);
+                        ok(("moe_prot_one down rows == moe_gemm_bf16's" + at).c_str(), y_f == y_s);
+                        const unsigned int* c = nullptr;
+                        uint32_t w = 0;
+                        bool zero = pl.prot_counters(F.inst, &c, &w) == RAD_OK && c;
+                        std::vector<unsigned int> hc(zero ? w : 0);
+                        if (zero) st_memcpy(hc.data(), c, (size_t)w * 4, hipMemcpyDeviceToHost);
+                        for (unsigned int x : hc) zero = zero && x == 0u;
+                        ok(("moe_prot_one counters back at zero" + at).c_str(), zero);
+                    }
+                S.fini();
+                F.fini();
+                dfree_all();
+            }
 }
 
 /* --perfmoedec M [iters] [pooled%] [rank]: one routed block of a decode step at M tokens, the
@@ -2928,6 +3120,182 @@ static void moe2_perf(const Plugin& pl, int64_t M, int iters, int pool_pct, int 
                         us[arm] - us[1], 100.0 * (us[arm] - us[1]) / us[1],
                         48.0 * (us[arm] - us[1]) * 1e-3, same ? "identical" : "DIFFERS");
     }
+    if (up->fini) up->fini(iu);
+    if (dn->fini) dn->fini(idn);
+    if (io && on->fini) on->fini(io);
+}
+
+/* --perfmoe2 M [iters] [pooled%] [rank] [layers] [wgs] [g] with --route engine, --prot N or
+ * --cold-code (MAINLOBE moe2 round 2, mainlobe/MOE2.md): the routed block as the engine sees it.
+ * `--route engine` draws the engine's routing (MdBlock::route: ~25 / 70 / 100 distinct experts at
+ * 4 / 16 / 32 tokens, against ~38 / 124 / 207 uniform). `--prot N` gives every layer N protected
+ * experts with bf16 planes, run by their three launches between the routed ones (what the engine
+ * runs today), by moe_prot_one beside the routed gate_up (on a second stream forked before it and
+ * joined before the down: RADIANCE_MOE_PROT=1's overlap, which the engine gets on one queue from a
+ * recorded pass), or ahead of moe_dec_one. `--cold-code` runs a code-heavy kernel (96 KiB of
+ * straight-line code a workgroup, every WGP) before each layer, so each layer's launches fetch
+ * their code cold, as the engine's do behind a layer's other kernels, where a pass of back-to-back
+ * layers runs them warm. Each layer is timed alone (events around its launches, the flush outside
+ * them); the arms are moe_dec's pair, the persistent pair and moe_dec_one, each with each
+ * protected form, every output checked against the first arm's. */
+static void moe2_perf_engine(const Plugin& pl, int64_t M, int iters, int pool_pct, int rank,
+                             int layers, int wgs, int g, int route, int nprot, bool code) {
+    if (iters <= 0) iters = 20;
+    if (layers <= 0) layers = 8;
+    const RadKernelInfo* up = find(pl, "moe_dec_up_w4nl64");
+    const RadKernelInfo* dn = find(pl, "moe_dec_down_w4nl64");
+    const RadKernelInfo* on = find(pl, "moe_dec_one_w4nl64");
+    if (!up || !dn || !pl.pin_persist || (code && !pl.code_flush) || (nprot > 0 && !pl.pin_prot)) {
+        std::printf("--perfmoe2: rows moe_dec_*_w4nl64, the RADIANCE_MOE_PERSIST pin or round 2's "
+                    "hooks absent\n");
+        return;
+    }
+    std::vector<MdBlock> B((size_t)layers);
+    for (int l = 0; l < layers; ++l) {
+        MdBlock& b = B[(size_t)l];
+        b.route = route;
+        b.planes = nprot > 0;
+        if (!b.make(M, rank, nprot, true, pool_pct, 0x9E3779B97F4A7C15ull + 7919ull * (uint64_t)l)) {
+            std::printf("--perfmoe2: allocation failed at layer %d\n", l);
+            return;
+        }
+    }
+    void* iu = md_instance(up, B[0], true);
+    void* idn = md_instance(dn, B[0], false);
+    void* io = on ? md_instance_one(on, B[0]) : nullptr;
+    MdOut S, F;
+    S.make(B[0]);
+    F.make(B[0]);
+    std::vector<MdChains> C((size_t)layers);
+    std::vector<MdProt> P((size_t)(nprot > 0 ? layers : 0));
+    for (int l = 0; l < layers; ++l) {
+        if (!iu || !idn || !C[(size_t)l].make(pl, B[(size_t)l], S, F, iu, idn, io) ||
+            (nprot > 0 && (!P[(size_t)l].make(pl, B[(size_t)l], F.edn) || !P[(size_t)l].have_one))) {
+            std::printf("--perfmoe2: a row, an instance or a launch's scratch is missing\n");
+            return;
+        }
+    }
+    const bool one = io && C[0].have_one;
+    double wb = 0.0, used_all = 0.0, prows = 0.0, prot_used = 0.0;
+    for (const MdBlock& b : B) {
+        int64_t used[2] = { 0, 0 };
+        for (int64_t e = 0; e < b.nreg; ++e) used[e & 1] += b.off[(size_t)e + 1] > b.off[(size_t)e];
+        for (int q = 0; q < 2; ++q)
+            wb += (double)used[q] * (double)(2 * b.ff[q] * b.n + b.n * b.ff[q]) * (0.5 + 1.0 / 64.0);
+        wb += (double)(2 * b.nsh * b.n + b.n * b.nsh) * (1.0 + 2.0 / 128.0);
+        used_all += (double)(used[0] + used[1]);
+        for (int64_t e = b.nreg; e < b.ne; ++e) {
+            const int64_t r = b.off[(size_t)e + 1] - b.off[(size_t)e];
+            prows += (double)r;
+            if (r > 0) {
+                prot_used += 1.0;
+                wb += (double)(2 * b.fp * b.n + b.n * b.fp) * 2.0;
+            }
+        }
+    }
+    std::printf("moe2 engine-like at M=%lld (rank %d's widths), %d layers, routing %s: %.1f distinct a "
+                "layer; %d protected experts a layer, %.2f routed (%.1f rows); %.1f MB a pass; %s; "
+                "each layer timed alone, %d passes; persistent workgroups %s, column tiles %s\n",
+                (long long)M, rank, layers, route ? "the engine's" : "uniform", used_all / layers,
+                nprot, prot_used / layers, prows / layers, wb * 1e-6,
+                code ? "code cache flushed before each layer" : "code cache warm",
+                iters, wgs ? std::to_string(wgs).c_str() : "the rule",
+                g ? std::to_string(g).c_str() : "the rule");
+    struct Arm { const char* name; int mode, prot; };
+    std::vector<Arm> arms;
+    if (nprot == 0) {
+        arms = { { "moe_dec (2 launches)", 0, 0 }, { "persistent pair (mode 1)", 1, 0 } };
+        if (one) arms.push_back({ "moe_dec_one (mode 2)", 2, 0 });
+    } else {
+        arms = { { "moe_dec + 3 protected", 0, 1 }, { "moe_dec + prot_one beside", 0, 2 },
+                 { "persistent + 3 protected", 1, 1 }, { "persistent + prot_one beside", 1, 2 } };
+        if (one) {
+            arms.push_back({ "moe_dec_one + 3 protected", 2, 1 });
+            arms.push_back({ "moe_dec_one + prot_one", 2, 2 });
+        }
+    }
+    hipStream_t s2 = nullptr;
+    hipEvent_t fork = nullptr, join = nullptr;
+    hip_ck(hipStreamCreateWithFlags(&s2, hipStreamNonBlocking), "hipStreamCreateWithFlags", __LINE__);
+    hip_ck(hipEventCreateWithFlags(&fork, hipEventDisableTiming), "hipEventCreateWithFlags", __LINE__);
+    hip_ck(hipEventCreateWithFlags(&join, hipEventDisableTiming), "hipEventCreateWithFlags", __LINE__);
+    auto layer = [&](size_t l, const Arm& a) -> int {
+        const MdChains& c = C[l];
+        int rc = RAD_OK;
+        if (a.mode == 2) {
+            if (a.prot == 1) rc = P[l].chain();
+            else if (a.prot == 2) rc = P[l].run_one(nullptr);
+            return rc == RAD_OK ? c.one.run() : rc;
+        }
+        if (a.prot == 2) {
+            hip_ck(hipEventRecord(fork, nullptr), "hipEventRecord", __LINE__);
+            hip_ck(hipStreamWaitEvent(s2, fork, 0), "hipStreamWaitEvent", __LINE__);
+            rc = P[l].run_one(s2);
+            hip_ck(hipEventRecord(join, s2), "hipEventRecord", __LINE__);
+        }
+        if (rc == RAD_OK) rc = c.fused[0].run();
+        if (rc == RAD_OK && a.prot == 1) rc = P[l].chain();
+        if (a.prot == 2) hip_ck(hipStreamWaitEvent(nullptr, join, 0), "hipStreamWaitEvent", __LINE__);
+        if (rc == RAD_OK) rc = c.fused[1].run();
+        return rc;
+    };
+    std::vector<uint16_t> y0((size_t)(M * B[0].n)), yf((size_t)(M * B[0].n));
+    std::vector<hipEvent_t> ev(2 * (size_t)iters * (size_t)layers);
+    for (hipEvent_t& e : ev) st_ev_create(&e);
+    static void* csrc = nullptr;
+    static void* cdst = nullptr;
+    if (g_cold > 0 && !csrc && (hipMalloc(&csrc, (size_t)g_cold) != hipSuccess ||
+                                hipMalloc(&cdst, (size_t)std::min(g_cold, kColdChunk)) != hipSuccess)) {
+        std::printf("--cold: no %lld MiB of device memory for the flush\n", (long long)(g_cold >> 20));
+        return;
+    }
+    double base = 0.0;
+    for (size_t ai = 0; ai < arms.size(); ++ai) {
+        const Arm& a = arms[ai];
+        pl.pin_persist(a.mode, wgs, g);
+        int rc = RAD_OK;
+        for (size_t l = 0; l < (size_t)layers && rc == RAD_OK; ++l) rc = layer(l, a);
+        if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+            std::printf("  %-30s a launch failed (rc=%d)\n", a.name, rc);
+            pl.pin_persist(0, 0, 0);
+            continue;
+        }
+        st_memcpy(yf.data(), F.y, yf.size() * 2, hipMemcpyDeviceToHost);
+        if (ai == 0) y0 = yf;
+        const bool same = yf == y0;
+        for (int it = 0; it < iters; ++it)
+            for (size_t l = 0; l < (size_t)layers; ++l) {
+                if (code) (void)pl.code_flush(nullptr, 0);
+                for (int64_t off = 0; off < g_cold; off += kColdChunk)
+                    hip_ck(hipMemcpyAsync(cdst, (const char*)csrc + off,
+                                          (size_t)std::min(kColdChunk, g_cold - off),
+                                          hipMemcpyDeviceToDevice, nullptr), "hipMemcpyAsync", __LINE__);
+                const size_t k = 2 * ((size_t)it * (size_t)layers + l);
+                st_ev_record(ev[k], nullptr);
+                (void)layer(l, a);
+                st_ev_record(ev[k + 1], nullptr);
+            }
+        st_ev_sync(ev.back());
+        std::vector<float> t(ev.size() / 2);
+        for (size_t i = 0; i < t.size(); ++i) st_ev_elapsed(&t[i], ev[2 * i], ev[2 * i + 1]);
+        pl.pin_persist(0, 0, 0);
+        double sum = 0.0;
+        for (float x : t) sum += x;
+        const double us = sum * 1000.0 / (double)t.size();
+        std::sort(t.begin(), t.end());
+        const double med = (double)t[t.size() / 2] * 1000.0;
+        if (ai == 0) base = us;
+        const double gbs = wb / layers / us * 1e-3;
+        std::printf("  %-30s %8.2f us a layer (median %.2f)  %6.1f GB/s  %+6.2f us (%+.1f%%) against "
+                    "the first, %+.3f ms a 48-layer step   output %s\n", a.name, us, med, gbs,
+                    us - base, 100.0 * (us - base) / base, 48.0 * (us - base) * 1e-3,
+                    same ? "identical" : "DIFFERS");
+    }
+    for (hipEvent_t e : ev) st_ev_destroy(e);
+    (void)hipEventDestroy(fork);
+    (void)hipEventDestroy(join);
+    (void)hipStreamDestroy(s2);
+    for (MdProt& x : P) x.fini();
     if (up->fini) up->fini(iu);
     if (dn->fini) dn->fini(idn);
     if (io && on->fini) on->fini(io);
@@ -27010,6 +27378,8 @@ static void device_phase(const Plugin& pl) {
             const bool want_one = sel("moe_dec_one_w4nl64");
             if (want_up || want_dn || want_one) moe_dec_case(pl);
         }
+        /* MAINLOBE moe2 round 2: RADIANCE_MOE_PROT's one launch for the protected experts. */
+        if (sel("moe_prot_one_bf16")) moe_prot_case(pl);
         scatter_protect_case(pl);
         moe_gather_case(pl);
         if (sel("rowtopk_bf16")) {
@@ -28026,7 +28396,11 @@ static void usage(void) {
                                 "  --perfmoe2 M [iters] [pooled%%] [rank] [layers] [wgs] [g]:  MAINLOBE\n"
                 "             RADIANCE_MOE_PERSIST: `layers` (8) routed blocks of M tokens, each over\n"
                 "             its own experts, as the separate launches, moe_dec's pair, the persistent\n"
-                "             pair and moe_dec_one; wgs/g pin the persistent workgroups and column tiles\n"
+                "             pair and moe_dec_one; wgs/g pin the persistent workgroups and column tiles.\n"
+                "             With --route engine (the engine's routing), --prot N (N protected experts a\n"
+                "             layer: their three launches, moe_prot_one beside the gate_up on a second\n"
+                "             stream, or ahead of moe_dec_one) or --cold-code (a code-heavy kernel before\n"
+                "             each layer): each layer timed alone, the engine's conditions\n"
 "  --perfmoe16 M [iters] [experts] [top_k] [distinct]:  the bf16 expert GEMM at\n"
                 "             Qwen3.8-Flash-Next's whole-expert widths (256 experts, top 10 by\n"
                 "             default), every form compared with the first; `distinct` weight\n"
@@ -28123,6 +28497,8 @@ int main(int argc, char** argv) {
     int md_it = 50, md_pool = 0, md_rank = 0;
     long long m2_m = 0;          /* MAINLOBE --perfmoe2 */
     int m2_it = 20, m2_pool = 0, m2_rank = 0, m2_layers = 8, m2_wgs = 0, m2_g = 0;
+    int m2_route = 0, m2_prot = 0;   /* MAINLOBE moe2 round 2: --route engine, --prot N */
+    bool m2_code = false;            /* --cold-code */
     int moe_it = 20;
     long long m16_m = 0, m16_e = 256, m16_k = 10, m16_d = 0;
     int m16_it = 20;
@@ -28224,6 +28600,19 @@ int main(int argc, char** argv) {
             auto digits = [](const char* t) { return *t && std::strspn(t, "0123456789") == std::strlen(t); };
             if (i + 1 < argc && digits(argv[i + 1])) mla_it = (int)std::strtol(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d && !digits(argv[i + 1])) mla_fill = argv[++i];
+        } else if (!std::strcmp(argv[i], "--route")) {
+            /* MAINLOBE moe2 round 2: --perfmoe2's routing, "engine" or "uniform". */
+            if (i + 1 >= argc) { usage(); return 2; }
+            ++i;
+            if (!std::strcmp(argv[i], "engine")) m2_route = 1;
+            else if (!std::strcmp(argv[i], "uniform")) m2_route = 0;
+            else { usage(); return 2; }
+        } else if (!std::strcmp(argv[i], "--prot")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            m2_prot = (int)std::strtol(argv[++i], nullptr, 0);
+            if (m2_prot < 0 || m2_prot > 8) { usage(); return 2; }
+        } else if (!std::strcmp(argv[i], "--cold-code")) {
+            m2_code = true;
         } else if (!std::strcmp(argv[i], "--cold")) {
             if (i + 1 >= argc) { usage(); return 2; }
             g_cold = std::strtoll(argv[++i], nullptr, 0) << 20;
@@ -28492,7 +28881,11 @@ int main(int argc, char** argv) {
     if (m2_m) {
         if (!load(&pl, path)) return 1;
 #ifdef RAD_HAVE_HIP
-        moe2_perf(pl, m2_m, m2_it, m2_pool, m2_rank, m2_layers, m2_wgs, m2_g);
+        if (m2_route || m2_prot || m2_code)
+            moe2_perf_engine(pl, m2_m, m2_it, m2_pool, m2_rank, m2_layers, m2_wgs, m2_g, m2_route,
+                             m2_prot, m2_code);
+        else
+            moe2_perf(pl, m2_m, m2_it, m2_pool, m2_rank, m2_layers, m2_wgs, m2_g);
         dfree_all();
 #else
         skip("persistent routed block timing", "built without HIP");
