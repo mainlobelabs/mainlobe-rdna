@@ -4193,23 +4193,26 @@ constexpr long kOneRowStaticLds = (long)(kWaves * kHcMax + kHcMax) * (long)sizeo
  *       A's dot per row: decode a step's codes once, then each row's sixteen products and its
  *       fmaf into the row's accumulator.
  *   U   hc_up_mix_kernel's body over P 64-row passes (default 2: 80 workgroups at n 2560, so SG,
- *       D and U, 121-127 workgroups, are resident together at nine waves a SIMD): every pass's
- *       quarter of mix_up and the mix's `h` and norm weight loaded before the wait for D.
+ *       D and U, 121-127 workgroups, are resident together at eight waves a SIMD, four workgroups
+ *       a WGP): the mix's `h` and norm weight loaded first, every pass's quarter of mix_up behind
+ *       the weight gate (each D wave's first half landed, so mix_down streams first), then the
+ *       wait for D.
  *
  * Bit-identical to the split launches (hc_read_a_kernel<true>, hc_up_mix_kernel<rows, true, I8>):
  *   - the scales: each stream's sum over a thread's elements t + 256 j ascending, wave_sum, the
  *     waves in order, __frsqrt_rn; N = f2bf(h * scale * (w + wadd)), as kernel A narrows it;
  *   - d: a lane's chain over the column's 512-code steps in order, each step's sixteen fmaf
  *     products from zero, then fmaf(p, scale, acc); wave_sum; silu; f2bf. N is staged in LDS as
- *     the f32 values the kernel A's dot widens it to, lane-transposed (a lane's sixteen in four
+ *     the f32 values kernel A's dot widens it to, lane-transposed (a lane's sixteen in four
  *     16-byte slots 512 bytes apart), which moves addresses only;
  *   - the gains: one_dot_lds's lane chains (ascending, loads batched kFastGainU deep instead of
  *     kDotU, which only moves when a load issues);
  *   - u, x and the codes: hc_up_mix_kernel's, as role B already restates them.
- * The tickets and waits are role B's: a role waits only on smaller tickets (SG on nothing, D on
- * SG, U on D), so residency matters for speed only. Every poll is one_wait's (relaxed, bounded by
- * R4D_ONE_SPIN_MAX, one acquire after), and the kernel's name holds `hc_one_`, so libr4d/isa/spin.sh
- * checks it. The counter block is the one launch's, and its header is reset the same way.
+ * The tickets and waits are the one launch's: a role waits only on smaller tickets (SG on nothing,
+ * D on SG, U on D's gate counts and on D), so residency matters for speed only. Every poll is
+ * one_wait's (relaxed, bounded by R4D_ONE_SPIN_MAX, one acquire after), and the kernel's name holds
+ * `hc_one_`, so libr4d/isa/spin.sh checks it. The counter block is the one launch's, and its header
+ * is reset the same way.
  *
  * Every helper with a loop is this form's own copy, so the existing kernels' instantiations keep
  * their callers (see one_dot16). */
@@ -4587,10 +4590,10 @@ __device__ __forceinline__ void fast_d_role(const HcFastArgs& a, unsigned d,
 }
 
 /* Role U for channel block `b`: hc_up_mix_kernel<rg, true, I8>'s body over P passes, as role B,
- * with every pass's quarter and the mix's first `h` and norm-weight values loaded before the wait
- * for D. The rows are one row group (rg = rows). P is a template parameter so that every load
- * before the wait is unconditional: a guarded one ends a block, and the join after it can wait on
- * the load. */
+ * with the mix's first `h` and norm-weight values loaded at once and every pass's quarter loaded
+ * behind the weight gate, all before the wait for D. The rows are one row group (rg = rows). P
+ * and RG are template parameters so that every load before the wait is unconditional: a guarded
+ * one ends a block, and the join after it can wait on the load. */
 template <int P, int RG>
 __device__ __forceinline__ void fast_u_role(const HcFastArgs& a, unsigned b,
                                             float* __restrict__ sd,
