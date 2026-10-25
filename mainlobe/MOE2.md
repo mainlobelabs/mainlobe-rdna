@@ -246,3 +246,170 @@ column-tile or grid rule faster, it is a constant in `mp_chunk` / `mp_resident`.
   (MOEDEC.md §2's proposal).
 - moe_dec_one needs an even expert count a layer (a table operand takes an equal share of the
   tables' weights); Flash-Next's layers hold 512, 510 or 508.
+
+## 9. Round 2, after the moe2 window (`port/moe2`, 2026-10-26)
+
+The window ran `1` and `2` on the card: `--case moe_dec_up_w4nl64` identical (104 + 104), T=0 texts
+identical in every pair, `--perfmoe2` -2 to -7 %, but in the engine `1` +0.6 to +2.2 % and `2` -1.9 to
++0.5 % (fixed-prompt T=0 cells against MP). `mainlobe/moeblock.py` (new) measures what the block holds
+the step for: router end to the end of its last expert launch, from the window's timelines (rank 0,
+trunk passes):
+
+| the routed blocks, ms a step | 1 user | 4 users | 8 users |
+|---|---|---|---|
+| MP (moe_dec) | 4.226 | 9.269 | 12.743 |
+| MP1 (`1`) | 4.368 (+3.4 %) | 9.822 (+6.0 %) | 12.752 (0 %) |
+| MP2 (`2`) | 4.147 (-1.9 %) | 9.347 (+0.8 %) | 12.294 (-3.5 %) |
+
+### 9.1 The causes, corrected from the timelines and the code
+
+- **The protected experts' GEMM is not starved, and it is on the same queue.** The timeline has one
+  compute queue (36, lane 0; 30 the mover, 38 the expert prefetch). Layers with protected experts (9
+  of 48 keep 2 in bf16, 2 keep 4) run five kernels between moe_dec_up and moe_dec_down: moe_gemm's
+  block map and GEMM (gate_up), silu_mul, moe_gemm's block map and GEMM (down). The first block map
+  reads nothing moe_dec_up writes, so the recorded pass leaves it unordered and the command
+  processor dispatches it once moe_dec_up's workgroups are all dispatched: in moe_dec's long grid
+  that is the up's tail (block map 18.8 µs from dispatch to end at 8 users), in the persistent grid
+  of 288 that is the up's start, and the block map waits for a free slot until the grid drains (153
+  µs). Its interval is dispatch to end, so "own time" reads 5x; critpath.py splits that interval
+  with moe_dec_up's, so attribution moved ~0.8 ms a step from the experts to `moe_gemm` at 8 users.
+  The GEMMs themselves did not slow (gate_up 1.1 µs when no row is routed to the experts, 22-26 µs
+  when one is, in both arms), and the protected layers' up-end to down-start window is the same (8
+  users 46.8 against 45.8 µs, 4 users 42.3 against 42.0, 1 user 31.4 against 32.1).
+- **What that window is: the protected chain, serial in every form.** Each of the four kernels after
+  the first block map carries the barrier bit (an op's second dispatch depends on its first, and each
+  op reads the one before), and a barrier waits for everything ahead on the queue, moe_dec_up
+  included. So the chain runs after the up and before the down, 27-35 µs a 510-expert layer and
+  46-78 a 508-expert layer over a 512-expert layer's 4 µs: 0.34 / 0.45 / 0.47 ms a step at 1 / 4 / 8
+  users, mostly launch gaps (five kernels, ~4 µs each), and at one user the experts get no row five
+  times in six. Under `2` the chain runs ahead of the one launch, as long.
+- **The plain layers' persistent kernels: the down regressed, from its chunk rule.** Per call (512-expert
+  layers, rank 0): moe_dec_down 26.3 / 61.6 / 87.2 µs at 1 / 4 / 8 users, the persistent down 29.2 /
+  69.8 / 90.5 (+11 / +13 / +4 %), a uniform shift (medians +2.3 / +8.6 / +4.2), not a tail of
+  outliers. Up to 16 tokens a down item was four column tiles (33-50 KB): at the engine's 25-75
+  distinct experts the list is 2-3 rounds of 288 workgroups, and its last partial round is a long item
+  with most of the card idle; the window's `--perfmoe2` sweep had one tile best at 4 tokens (-0.3 %
+  against +1.7 % at four) and one or two equal at 32. The persistent up is neutral (46.7 / 117.4 / 157.1
+  against 46.6 / 114.0 / 158.3). `2`'s one launch is -2.8 / +0.7 / -4.1 % a plain layer.
+- **Code size: possible, not shown.** The window's `--perfmoe2` ran each kernel back to back with a
+  warm instruction cache; the engine runs nine other kernels between two moe_dec_up launches. The hot
+  loops are small (moe_dec_up's K loop 271 instructions a wave a pass, 1,784 B; the persistent up's two
+  passes 531 on the hot path, the loop with its tile epilogue 830 instructions, 5,284 B; moe_dec_down's
+  375, 2,284 B; the persistent down's 419, 2,580 B), the kernels not (moe_dec_up 19,308 B, moe_dec_down
+  14,208, persistent up 39,320, down 46,272, one 64,788, against what is likely a 32 KiB instruction
+  cache a WGP as on RDNA3). The new `--perfmoe2 --cold-code` measures the cold fetch.
+
+### 9.2 What to build, by expected engine gain
+
+- **The protected experts in one launch, beside moe_dec_up** (`RADIANCE_MOE_PROT=1`, chosen). The
+  chain is the largest cost the timelines show that no form touches, it is on the critical path at
+  every user count, and taking it off needs nothing from the persistent kernels: production's pair
+  keeps running. Expected -0.29 / -0.35 / -0.38 ms a step (-2.1 / -1.6 / -1.4 %; section 9.6).
+- Folding the plain experts into the persistent work list (the first option) would also take the chain
+  off, but only under `2`, and moe_dec_one cannot name them: the declaration divides a table op's
+  weights equally among its table operands (core/build/rad_builder.cpp), and the protected tables hold
+  2 or 4 against the quantised tables' 254-256. A launch of their own, ahead of the routed experts,
+  reaches the same overlap through the recorded pass's unordered dispatch (Ctx::haz_mark).
+- Capping the grid gains nothing: there is no starvation to undo (the chain waits on barriers, not on
+  slots), and fewer workgroups only lower the persistent kernels' bytes in flight (the window's sweep:
+  192-320 within 0.3 % of each other at 32 tokens, within 1.7 % at 4).
+- Smaller code: not done. The hot loops already fit; the earlier attempt at sharing code (noinline
+  items) cost 248 VGPRs and scratch. `--cold-code` says whether the window should ask again.
+- The persistent forms where they win: `2` at 8 users (-3.5 % of the block). With the one-tile chunk
+  rule below and `RADIANCE_MOE_PROT=1` ahead of it, `2` is the second arm (MQ2); a per-row choice can
+  follow from its cells.
+
+### 9.3 Implementation
+
+- **`moe_prot_one` (libr4d/r4d_moe_persist.hip, row `moe_prot_one_bf16`).** One launch of 32
+  workgroups (one a WGP; the experts are a few MB), a ticket-ordered list: every (16-row tile, half,
+  64-column tile) of the [gate | up] product, then every (tile, 64-column tile) of the down. A tile's
+  gate and up halves count on a pair counter; the second applies silu_mul to the pair's 16 x 64 and
+  counts on the tile's readiness word, which the tile's down items wait for (mp_wait: relaxed poll,
+  `s_sleep`, 2^24 bound, one acquire; only smaller tickets). bf16 K passes of 64 staged in LDS, three
+  ahead in three register sets with every load unconditional (`s_wait_loadcnt` 14 / 13 / 12 / 11 / 10
+  while staging a set's five loads, the other two sets in flight). Byte-identical: each output element
+  is moe_gemm_bf16_kernel's (the same bf16 WMMA over the same fragments, one f32 accumulator over all
+  of K in 16-deep steps from 0.0f, one bf16 rounding) and silu_mul's f32 expression over the stored
+  gate and up; rows past the live count are zeroed as the GEMMs' block maps zero them. gfx1201: 148
+  VGPRs, 13.5 KiB LDS, no scratch, no spills. Its counters are the instance's (init), zero at rest.
+- **The block (arch/common/rad_block_moe_fp8.h, `RADIANCE_MOE_PROT`, rad_arch.h: moe_prot_mode).**
+  With `RADIANCE_MOE_FUSED`, a block with protected experts also declares `moe_prot_one` over the three
+  ops' weights (gate_up's table, then the down's) and geometry, and takes `b_pgu`, `pff.x` and `edn`
+  out of the sharing pool (`rad_buf_concurrent`: the planner places transients by declared order,
+  and the launch now runs beside the gate_up half, whose transients `edn` could otherwise share bytes
+  with). A decode or verify pass the pair takes issues it ahead of moe_dec_up (or moe_dec_one) in
+  place of the three; the recorded pass leaves moe_dec_up (or the persistent gate_up) unordered behind
+  it, and orders the down behind both. Undeclared or refused: the three ops, a note once. qwen4exp
+  reports `RADIANCE_MOE_PROT=1: n of the m of those with protected experts run them in one launch`.
+- **The chunk rule.** A persistent down item is one 64-column tile up to 16 tokens (moe_dec_down's
+  item), two above.
+- **`r4d_selftest`.** `--case moe_prot_one_bf16`: moe_prot_one against moe_gemm_bf16, silu_mul_bf16 and
+  moe_gemm_bf16 on a card (both ranks, M 1-32, two and four experts at the engine's routing, three grids,
+  twice, every counter word back at zero). `--perfmoe2 ... --route engine` (MdBlock::route: an
+  expert's popularity 2.5 N(0, 1) plus a user's four-row preference 1.5 N(0, 1), which gives ~25 / 70 /
+  100 distinct experts at 4 / 16 / 32 tokens, the engine's, against ~38 / 124 / 207 uniform), `--prot
+  N` (N protected experts a layer with bf16 planes: their three launches between the routed ones, or
+  moe_prot_one beside the gate_up on a second stream forked before it and joined before the down, or
+  ahead of moe_dec_one), `--cold-code` (a 96 KiB straight-line kernel on every WGP before each
+  layer: hook `r4d_moe_code_flush`); each layer timed alone, every output checked against the first
+  arm's.
+- **`mainlobe/moeblock.py`**: the block's critical path by layer kind from a timeline, as above.
+
+### 9.4 Tests (no GPU)
+
+| Test | Result |
+|---|---|
+| `r4d_emu_protone` (new) | **PASS, 364 checks**: moe_prot_one against moe_gemm_bf16 (each of its three forms, which agree) + silu_mul + moe_gemm_bf16 down, byte for byte over every row, padding and guard: runs empty, one tile, two tiles, five experts, slots with no token, dropped slots, Flash-Next's shapes; at the rule's grid and 1 / 3 / 5 / 7 / 9 workgroups, 16 at once jittered; every counter back at zero; refusals. A case of two long gate_up items behind sixteen down items makes the down items wait (a zero poll bound traps there) |
+| `r4d_emu_moedec` / `sweep` | PASS 1,501 / 2,691 under the one-tile chunk rule |
+| `arch_test` | 155/155: `flashnext_moe_prot_one_runs_the_protected_experts_ahead_of_the_routed_launches` (new): the declaration over the three ops' weights and geometry, its buffers concurrent and disjoint from moe_dec_up's, a decode or verify pass issues it ahead of moe_dec_up (moe_dec_one under `2`) in place of the three, wide steps unchanged, fallbacks; every pass lints clean |
+| gfx1201 | 97 of 97 existing libr4d code objects byte-identical to hcnorm2-build's; moe_prot_one 148 VGPRs, no scratch; `r4d_isa_spin_moe_prot` (new): 2 spin loops, clean |
+| HIP tree | ops_doc (moe_prot_one documented), runtime_test, the r4d_isa and r4d_emu tests; `r4d_selftest` without a card 0 failures, 447 skipped |
+| `gpu-tests.sh moe3`, dry | docker and curl stubbed: every phase's shell path, the gates (144; 104 / 104), the arms' switches, the summary, moeblock.py on a copied timeline |
+
+### 9.5 The window (`mainlobe/gpu-tests.sh moe3`)
+
+Images (capped builder): `mainlobe/build-image.sh -r mainlobe/moe2 -T moe3` and `-T moe3-build --target
+build`. Production's flags, container and seven switches in every arm.
+1. **m3-selftest:** `--case moe_prot_one_bf16` (144 identical down lines), then `--case moe_dec_up_w4nl64`
+   (104 + 104), then `--perfmoe2` at M 4 16 32 with `--route engine --prot 2`, warm and `--cold-code`,
+   and `--route engine --cold-code` without protected experts; rank 1 at 16, four protected experts at
+   16, `--cold 256` at 4. No engine arm turns a form on unless both cases passed.
+2. **m3-ab:** MP MQ MQ2 MQ2b MQb MPb (MQ = `RADIANCE_MOE_PROT=1`, MQ2 = + `RADIANCE_MOE_PERSIST=2`;
+   optional MQ1 = + `RADIANCE_MOE_PERSIST=1`, P = production's image): T=0 texts alone IDENTICAL in every
+   pair; fixed-prompt T=0 cells code/story 1/4/8u with `/stats` routing.
+3. **m3-tl:** timelines of MP, MQ, MQ2 at 1, 4, 8 users with critpath.py and moeblock.py (both ranks).
+
+Pass: identical texts; ms/step below MP. moeblock.py's protected layers (510, 508) should fall to about
+a plain layer's block plus their experts' bytes.
+
+### 9.6 Estimate (a model; the window decides)
+
+Per protected layer today the chain holds the down back by the up-end to down-start window less a
+plain layer's 4 µs. Beside the up, moe_prot_one costs a dispatch (~2 µs later start of the up) and its
+experts' bytes inside the up (~4.9 MB an expert when routed, at ~550 GB/s: ~1 µs at 1 user where
+they are rarely routed, ~6-9 µs at 4-8 users); if the experts take longer than the up (a routed
+one at one user: ~40 µs under load against a 46 µs up), the down waits the difference.
+
+| | 1 user | 4 users | 8 users |
+|---|---|---|---|
+| the chain today, a step (510 + 508 layers) | 0.34 ms | 0.45 | 0.47 |
+| MQ (`RADIANCE_MOE_PROT=1`) | -0.29 ms (-2.1 %) | -0.35 (-1.6 %) | -0.38 (-1.4 %) |
+| MQ2 (+ `2`) | ~-0.3 (-2.2 %) | ~-0.2 to -0.3 (-1 to -1.4 %) | ~-0.6 (-2.2 %) |
+
+MQ2: the chain as one launch ahead of moe_dec_one (serial, ~20-25 µs saved a 510 layer) plus `2`'s
+measured plain-layer effect (-2.3 / +1.2 / -9.9 µs a layer) and whatever the one-tile rule takes off its
+down half at 1-4 users.
+
+### 9.7 Risks
+
+- moe_prot_one runs beside moe_dec_up only if the recorded pass leaves the up unordered; the hazard
+  check is by address at record time, so it is safe either way, but if anything orders the two (an
+  aliasing the planner was not told about, a table refresh) the gain falls to the separate launch's
+  (~0.2 ms). m3-tl's moeblock.py shows which.
+- Its 32 workgroups take slots from the up while they run; at one user a routed expert's items are
+  long (40 passes of 8 KB weights), which the three-ahead pipeline and `--perfmoe2 --prot 2` price.
+- The emulator checks the arithmetic, list, claims and waits with real concurrency, not the memory
+  model (the release/acquire pairs are moe_dec's and hc_read's).
+- `2`'s one launch keeps the risks of section 8; the one-tile chunk rule is chosen from the sweep and
+  the engine's per-call data, not from an engine A/B.
