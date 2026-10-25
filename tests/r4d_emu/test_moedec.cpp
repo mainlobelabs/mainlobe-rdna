@@ -26,7 +26,13 @@
  * narrow tile would split, a dtype the kernels do not read.
  *
  * `r4d_emu_moedec sweep` runs every row count from 1 to 32 at Flash-Next's 512 experts and top-10
- * (label `slow`). */
+ * (label `slow`).
+ *
+ * MAINLOBE RADIANCE_MTP_TOPK (the MTP head routed at a top-k below the trunk's ten): every case's
+ * routing is also held to a model of the router (softmax, the top-k, renormalised over it), the
+ * cases include the head's top-4, 6 and 8 at 512 experts and its rows at 1, 4 and 8 users, and
+ * router_gemm_topk_scatter, the decode router, is held to router_topk_scatter over the logits it
+ * writes and to the model at top-4 to 10. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
 #include "r4d_plugin.h"
@@ -34,6 +40,7 @@
 #include "ref_host.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -220,6 +227,34 @@ std::string tag_of(const Case& c) {
     return b;
 }
 
+/* MAINLOBE RADIANCE_MTP_TOPK: the routing against a model of the router (softmax over every
+ * expert, the k largest logits with ties to the lower id, the kept weights renormalised to sum to
+ * one), at any top-k: the ids exactly, each weight within a bf16 step (2^-7) of
+ * exp(l_i - max) / the kept sum, and the kept weights summing to one within k half-steps. */
+void check_routing(const std::string& tag, const uint16_t* lg, int M, int ne, int k,
+                   const int32_t* ids, const uint16_t* ew) {
+    size_t bad_id = 0, bad_w = 0, bad_sum = 0;
+    for (int m = 0; m < M; ++m) {
+        std::vector<std::pair<float, int>> ord;   /* (-logit, id): ascending is the router's order */
+        for (int e = 0; e < ne; ++e) ord.push_back({ -b2f(lg[(size_t)m * ne + e]), e });
+        std::sort(ord.begin(), ord.end());
+        double z = 0.0, sum = 0.0;
+        for (int r = 0; r < k; ++r) z += std::exp((double)ord[0].first - ord[(size_t)r].first);
+        for (int r = 0; r < k; ++r) {
+            const double want = std::exp((double)ord[0].first - ord[(size_t)r].first) / z;
+            const double got = b2f(ew[(size_t)m * k + r]);
+            bad_id += ids[(size_t)m * k + r] != ord[(size_t)r].second;
+            bad_w += std::fabs(got - want) > want / 128.0;
+            sum += got;
+        }
+        bad_sum += std::fabs(sum - 1.0) > k / 256.0;
+    }
+    check(bad_id == 0 && bad_w == 0 && bad_sum == 0,
+          tag + ": the routing == softmax, the top-" + std::to_string(k) + ", renormalised (" +
+              std::to_string(bad_id) + " ids, " + std::to_string(bad_w) + " weights and " +
+              std::to_string(bad_sum) + " row sums differ)");
+}
+
 void run_case(const Case& c, Insts& inst) {
     const std::string tag = tag_of(c);
     const int M = c.M, n = c.n, ne = c.ne, k = c.k, T = M * k;
@@ -258,6 +293,7 @@ void run_case(const Case& c, Insts& inst) {
         check(rc == RAD_OK, tag + ": the router");
         if (rc != RAD_OK) return;
     }
+    check_routing(tag, lg.data(), M, ne, k, ids.data(), ew.data());
     int nprot = 0;
     if (c.protect)
         for (const char* q = c.protect; *q; ++q) nprot += *q == ',';
@@ -515,6 +551,62 @@ void run_case(const Case& c, Insts& inst) {
                 fails ? "(failures so far)" : "ok");
 }
 
+/* MAINLOBE RADIANCE_MTP_TOPK: router_gemm_topk_scatter, the router a decode step and the MTP
+ * head's draft passes launch, at Flash-Next's K 2560 and 512 experts, with its shared gate: its
+ * routing over the logits it writes is router_topk_scatter's over them, byte for byte (ids,
+ * weights, the sort, offsets and counts), and the model's (check_routing). One instance serves
+ * every call, as one op's does every step. */
+void router_gemm_case(int M, int k, int mode, void* inst) {
+    const int K = 2560, ne = 512, T = M * k;
+    char b[96];
+    std::snprintf(b, sizeof b, "router_gemm_topk_scatter M=%d top_k=%d %s", M, k,
+                  mode == 0 ? "random" : "skewed");
+    const std::string tag = b;
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    std::vector<uint16_t> x((size_t)M * K), w((size_t)ne * K), wg((size_t)K);
+    for (auto& v : x) v = f2b(u(rng));
+    for (int e = 0; e < ne; ++e)
+        for (int j = 0; j < K; ++j)   /* skewed: a few experts every token prefers */
+            w[(size_t)e * K + j] = f2b(u(rng) * 0.05f + (mode == 1 && e % 61 == 5 ? 0.02f : 0.0f));
+    for (auto& v : wg) v = f2b(u(rng) * 0.05f);
+    std::vector<uint16_t> lg((size_t)M * ne, kSent16), ew((size_t)T, kSent16), gate((size_t)M, kSent16);
+    std::vector<int32_t> ids((size_t)T, -7), sorted((size_t)T, -7), off((size_t)ne + 1, -7),
+                         cnt((size_t)ne, -7);
+    Call g;
+    g.t = { ten(x.data(), RAD_BF16, { M, K }, { K, 1 }), ten(w.data(), RAD_BF16, { ne, K }, { K, 1 }),
+            ten(wg.data(), RAD_BF16, { 1, K }, { K, 1 }),
+            ten(lg.data(), RAD_BF16, { M, ne }, { ne, 1 }),
+            ten(ids.data(), RAD_I32, { M, k }, { k, 1 }), ten(ew.data(), RAD_BF16, { M, k }, { k, 1 }),
+            ten(sorted.data(), RAD_I32, { T }, { 1 }), ten(off.data(), RAD_I32, { ne + 1 }, { 1 }),
+            ten(cnt.data(), RAD_I32, { ne }, { 1 }), ten(gate.data(), RAD_BF16, { M, 1 }, { 1, 1 }) };
+    g.p = { pint("M", M), pint("K", K), pint("n_expert", ne), pint("n_local", ne),
+            pint("top_k", k), pint("norm", 1), pstr("dtype", "bf16"), pint("expert_base", 0) };
+    g.instance = inst;
+    const int rc = g.run(r4d_rad_router_gemm_topk_scatter);
+    check(rc == RAD_OK, tag + ": launches");
+    if (rc != RAD_OK) return;
+
+    std::vector<uint16_t> ew2((size_t)T, kSent16);
+    std::vector<int32_t> ids2((size_t)T, -9), sorted2((size_t)T, -9), off2((size_t)ne + 1, -9),
+                         cnt2((size_t)ne, -9);
+    Call r;
+    r.t = { ten(lg.data(), RAD_BF16, { M, ne }, { ne, 1 }),
+            ten(ids2.data(), RAD_I32, { M, k }, { k, 1 }), ten(ew2.data(), RAD_BF16, { M, k }, { k, 1 }),
+            ten(sorted2.data(), RAD_I32, { T }, { 1 }), ten(off2.data(), RAD_I32, { ne + 1 }, { 1 }),
+            ten(cnt2.data(), RAD_I32, { ne }, { 1 }) };
+    r.p = { pint("n_expert", ne), pint("n_local", ne), pint("top_k", k), pint("norm", 1),
+            pint("expert_base", 0) };
+    check(r.run(r4d_rad_router_topk_scatter) == RAD_OK, tag + ": router_topk_scatter launches");
+    check(ids == ids2 && ew == ew2 && sorted == sorted2 && off == off2 && cnt == cnt2,
+          tag + ": == router_topk_scatter over the logits it wrote");
+    check(off[(size_t)ne] == T, tag + ": the sort covers every slot");
+    size_t gates = 0;
+    for (uint16_t v : gate) gates += v != kSent16;
+    check(gates == (size_t)M, tag + ": the shared gate is written for every token");
+    check_routing(tag, lg.data(), M, ne, k, ids.data(), ew.data());
+    std::printf("  %-90s %s\n", tag.c_str(), fails ? "(failures so far)" : "ok");
+}
+
 /* ---- the refusals: each launch is otherwise valid, so the named check is what refuses. */
 void refusals(Insts& inst) {
     const int M = 2, n = 256, ne = 8, k = 2, T = M * k, ff = 128, nsh = 128;
@@ -640,9 +732,27 @@ int main(int argc, char** argv) {
             { 32, 256,  32,     4,    384, 256, 384,   2,   nullptr },          /* 32-row runs */
             { 31, 256,  512,    10,   256, 384, 256,   1,   nullptr },
             { 32, 256,  512,    10,   384, 256, 384,   2,   "0,7,8,100,101,200,300,511" },
+            /* MAINLOBE RADIANCE_MTP_TOPK: the MTP head's lowered top-k, at its rows for 1, 4 and
+             * 8 users, Flash-Next's 512 experts, both TP2 slices. */
+            { 1,  2560, 512,    6,    384, 256, 384,   0,   nullptr },
+            { 4,  256,  512,    6,    256, 384, 256,   1,   "3,90,200,511" },
+            { 8,  2560, 512,    6,    384, 256, 384,   2,   nullptr },
+            { 1,  256,  512,    8,    256, 384, 256,   2,   "17,300" },
+            { 4,  2560, 512,    8,    384, 256, 384,   0,   nullptr },
+            { 8,  256,  512,    8,    256, 384, 256,   1,   nullptr },
+            { 1,  256,  512,    4,    384, 256, 384,   1,   nullptr },
+            { 4,  256,  512,    4,    256, 384, 256,   2,   "5,40" },
+            { 8,  2560, 512,    4,    384, 256, 384,   0,   nullptr },
         };
         for (const Case& c : cases) run_case(c, inst);
         refusals(inst);
+        /* MAINLOBE RADIANCE_MTP_TOPK: the decode router at the head's rows and top-k. */
+        void* rg = nullptr;
+        check(r4d_rad_router_gemm_topk_scatter_init(nullptr, 0, 0, 1, &rg) == RAD_OK && rg,
+              "router_gemm_topk_scatter's instance");
+        for (int k : { 10, 8, 6, 4 })
+            for (int M : { 1, 4, 8 }) router_gemm_case(M, k, M == 4 ? 1 : 0, rg);
+        r4d_rad_router_gemm_topk_scatter_fini(rg);
     }
     inst.close();
     std::printf("%s: %d of %d checks failed\n", fails ? "FAIL" : "PASS", fails, checks);

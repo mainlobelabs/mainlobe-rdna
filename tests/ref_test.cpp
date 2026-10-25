@@ -3993,6 +3993,58 @@ TEST(op_router_topk) {
     CHECK_NEAR(w2.at(1), 0.26894142f, 1e-6);
 }
 
+/* MAINLOBE RADIANCE_MTP_TOPK routes the MTP head at a top-k below the trunk's ten. Renormalised,
+ * every top-k is the softmax over the logits it keeps: at Flash-Next's 512 experts and top-k 1 to
+ * 10, the ids are the k largest logits (ties to the lower id), a lower top-k's the first of a
+ * higher one's, and the weights exp(l_i) / sum over the kept exp(l_j) to f32's rounding, summing
+ * to one. In bf16, as the router runs, each weight is that within a bf16 step. */
+TEST(op_router_topk_renormalises_over_the_experts_any_top_k_keeps) {
+    const int64_t M = 3, ne = 512;
+    std::vector<float> lv((size_t)(M * ne));
+    uint32_t st = 20261025u;
+    for (auto& v : lv) {
+        st = st * 1664525u + 1013904223u;
+        v = (float)((int32_t)(st >> 8) % 8000) / 1000.0f;   /* [-8, 8) in steps of 0.001 */
+    }
+    /* Row 2: every seventh expert tied at the top (73 of them), the rest below, so the ties alone
+     * decide which ten, and each kept weight is 1 / k. */
+    for (int64_t e = 0; e < ne; ++e)
+        lv[(size_t)(2 * ne + e)] = (e % 7 == 3) ? 2.5f : -1.0f - 0.001f * (float)e;
+    T lg(RAD_F32, {M, ne}), lb(RAD_BF16, {M, ne});
+    lg.f(lv);
+    lb.f(lv);
+    std::vector<int64_t> top10;
+    for (int64_t k : { 10, 8, 6, 4, 2, 1 }) {
+        for (const bool bf : { false, true }) {
+            const T& in = bf ? lb : lg;
+            T ids(RAD_I32, {M, k}), w(bf ? RAD_BF16 : RAD_F32, {M, k});
+            A a;
+            a.t(in).t(ids).t(w).i("M", M).i("n_expert", ne).i("top_k", k).i("norm", 1)
+             .s("dtype", bf ? "bf16" : "f32");
+            CHECK_OK(run("router_topk", a));
+            for (int64_t m = 0; m < M; ++m) {
+                /* The model, from the logits as the op read them. */
+                std::vector<std::pair<double, int64_t>> ord;
+                for (int64_t e = 0; e < ne; ++e) ord.push_back({ -(double)in.at(m * ne + e), e });
+                std::sort(ord.begin(), ord.end());
+                double z = 0.0;
+                for (int64_t r = 0; r < k; ++r) z += std::exp(-ord[(size_t)r].first + ord[0].first);
+                double sum = 0.0;
+                for (int64_t r = 0; r < k; ++r) {
+                    CHECK_EQ(ids.iat(m * k + r), ord[(size_t)r].second);
+                    const double want = std::exp(-ord[(size_t)r].first + ord[0].first) / z;
+                    const double got = w.at(m * k + r);
+                    CHECK_NEAR(got, want, bf ? want / 128.0 : 1e-6);
+                    sum += got;
+                    if (!bf && k == 10) top10.push_back(ids.iat(m * k + r));
+                    if (!bf && k < 10) CHECK_EQ(ids.iat(m * k + r), top10[(size_t)(m * 10 + r)]);
+                }
+                CHECK_NEAR(sum, 1.0, bf ? 0.02 : 1e-5);
+            }
+        }
+    }
+}
+
 /* The four-class grouped GEMM: expert e is entry e / 4 of class e % 4, each class at its own
  * width, and a narrower class's columns past its width are zero. Ten experts, so classes 0 and 1
  * hold three and 2 and 3 hold two (the shape of a layer with 510 quantised experts), and class 1
