@@ -284,6 +284,16 @@ inline float __shfl_down(float v, unsigned delta, int width = 32) {
     const int lane = (int)threadIdx.x & 31, in_group = lane & (width - 1);
     return emu_shfl_from(v, in_group + (int)delta < width ? lane + (int)delta : lane);
 }
+/* HIP's integer __shfl_xor: the lane's bits, exactly. Without these an int or unsigned argument
+ * would take the float form above by conversion, losing every value past 2^24 (r4d_ar_seq.h's push
+ * check sums 32-bit hashes across the wave, MAINLOBE ar2). */
+inline int __shfl_xor(int v, int mask, int width = 32) {
+    const int lane = (int)threadIdx.x & 31;
+    return emu_bpermute(((lane & ~(width - 1)) | ((lane ^ mask) & (width - 1))) << 2, v);
+}
+inline unsigned __shfl_xor(unsigned v, int mask, int width = 32) {
+    return (unsigned)__shfl_xor((int)v, mask, width);
+}
 /* HIP declares the classification functions in the global namespace */
 using std::isfinite;
 inline int min(int a, int b) { return a < b ? a : b; }

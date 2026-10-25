@@ -53,6 +53,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -152,6 +153,9 @@ struct Plugin {
     void (*pin_prot)(int) = nullptr;                  /* MAINLOBE moe2 round 2; optional */
     int (*prot_counters)(void*, const unsigned int**, uint32_t*) = nullptr;
     int (*code_flush)(void*, int) = nullptr;
+    /* MAINLOBE ar2's RADIANCE_AR_ONEREAD pin for the calling thread and its launch count; optional */
+    void (*pin_ar1r_here)(int) = nullptr;
+    long (*ar1r_count)(void) = nullptr;
     void (*pin_qsel)(int) = nullptr;
     void (*pin_mla)(int) = nullptr;
     void (*mla_stats)(unsigned long long*) = nullptr;
@@ -207,6 +211,9 @@ static bool load(Plugin* pl, const char* path) {
     if (void* f = dlsym(pl->h, "r4d_moe_prot_counters"))
         std::memcpy(&pl->prot_counters, &f, sizeof f);
     if (void* f = dlsym(pl->h, "r4d_moe_code_flush")) std::memcpy(&pl->code_flush, &f, sizeof f);
+    /* MAINLOBE ar2's one-read ar_hc_write, likewise optional. */
+    if (void* f = dlsym(pl->h, "r4d_ar_pin_oneread_here")) std::memcpy(&pl->pin_ar1r_here, &f, sizeof f);
+    if (void* f = dlsym(pl->h, "r4d_ar_hc_write_1r_count")) std::memcpy(&pl->ar1r_count, &f, sizeof f);
     dlerror();
     return okall;
 }
@@ -24271,14 +24278,26 @@ struct ArHc {
     std::vector<uint16_t> ye, ew, sh, sg;      /* the gather's inputs */
     std::vector<int32_t> sorted;
     std::vector<uint16_t> y_out, h_out;        /* what it leaves behind */
+    /* MAINLOBE ar2: RADIANCE_AR_ONEREAD for this rank's thread (1 the one-read kernel, 0 the
+     * two-read one; -1 as the process has it), through `pin_here`. */
+    int pin1r = -1;
+    void (*pin_here)(int) = nullptr;
+    long (*count)(void) = nullptr;   /* the thread's one-read launches (r4d_ar_hc_write_1r_count) */
+    long ones = 0;                   /* ... that this rank's launch took */
+    int wire = 0;                    /* the plain write's wire: 0 exact, 6 rotated (MAINLOBE ar2) */
 };
 
 static void ar_hc_worker(ArHc* t) {
     if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
+    struct Pin {   /* the thread's pin, back to the process's when the worker returns */
+        void (*f)(int);
+        explicit Pin(void (*g)(int), int on) : f(on >= 0 ? g : nullptr) { if (f) f(on); }
+        ~Pin() { if (f) f(-1); }
+    } pin(t->pin_here, t->pin1r);
     const bool gather = t->top_k > 0;
     const int64_t Tn = t->M * t->top_k;   /* Tn, not T: T() is this file's RadTensor helper below */
     std::vector<RadParam> ps = { PI("world_size", t->world), PI("M", t->M), PI("n", t->n),
-                                 PI("hc", t->hc), PS("dtype", "bf16"), PI("wire", 0) };
+                                 PI("hc", t->hc), PS("dtype", "bf16"), PI("wire", t->wire) };
     if (gather) ps.push_back(PI("top_k", t->top_k));
     if (t->act) ps.push_back(PS("act", t->act));
     t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
@@ -24341,7 +24360,9 @@ static void ar_hc_worker(ArHc* t) {
             }
         }
         if (t->rc_launch == RAD_OK) {
+            const long c0 = t->count ? t->count() : 0;
             t->rc_launch = t->row->launch(&a, nullptr);
+            t->ones = t->count ? t->count() - c0 : 0;
             st_stream_sync(nullptr);
             t->y_out.resize((size_t)(t->M * t->n));
             t->h_out.resize((size_t)(t->M * t->hc * t->n));
@@ -24360,19 +24381,36 @@ static uint16_t h_bf16_away(float f) {
     return (uint16_t)((u + 0x8000u) >> 16);
 }
 
+/* `one_read` (MAINLOBE ar2, two ranks, the plain write): 0 as the process has it; 1 both ranks on
+ * RADIANCE_AR_ONEREAD's kernel, 2 rank 0 on it and rank 1 on the two-read kernel, 3 the reverse --
+ * the two kernels must agree with the oracle, with each other and across a pair of either mix,
+ * and the one-read kernel must have run on exactly the ranks pinned to it. */
 static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, const char* name,
-                             int world, bool want_gather) {
+                             int world, bool want_gather, int one_read = 0) {
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
     if ((int)devs.size() < world) {
         skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
         return;
     }
+    if (one_read && (world != 2 || want_gather || !pl.pin_ar1r_here || !pl.ar1r_count)) {
+        skip(name, "the one-read ar_hc_write is the two-rank plain write's, and this plugin has no pin");
+        return;
+    }
+    static const char* const kOneRead[] = { "", ", both ranks one-read",
+                                            ", rank 0 one-read beside rank 1 two-read",
+                                            ", rank 0 two-read beside rank 1 one-read" };
     struct Shape { int64_t M, n, hc, top_k; const char* act; bool scratch; };
     std::vector<Shape> shapes;
     if (!want_gather) {
         /* A decode step's rows and a chunk's, both under the one-shot bands. */
         shapes = { { 8, 1024, 4, 0, nullptr, false }, { 64, 2560, 2, 0, nullptr, false } };
+        /* With the one-read kernel, Flash-Next's writes too: one sequence's verify (4 rows), a
+         * draft round's (1), 13 rows (the first with two words a thread), 16 (four sequences),
+         * 25 (the exact wire's last at the 128 KiB floor) and 32. */
+        if (one_read)
+            for (int64_t M : { 1, 4, 13, 16, 25, 32 })
+                shapes.push_back({ M, 2560, 4, 0, nullptr, false });
     } else {
         /* The first two stay under the launcher's by_inv line (its own widening keeps the LDS
          * table at or below eight rows a block); the third is a prefill-sized message where only
@@ -24392,7 +24430,8 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
                                  (sh.act ? std::string(", shared ") + sh.act
                                          : std::string(", no shared arm"))
                                        : std::string()) +
-                               (gather && sh.scratch ? ", inverse table" : "");
+                               (gather && sh.scratch ? ", inverse table" : "") +
+                               kOneRead[one_read];
 
         /* The routing is replicated across ranks -- every rank sorts the same slots -- while the
          * routed rows, the weights and the streams are each rank's own. `sorted` is the stable
@@ -24428,6 +24467,11 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
             ArHc& x = t[(size_t)r];
             x.row = row; x.rank = r; x.dev = devs[(size_t)r]; x.world = world;
             x.M = M; x.n = n; x.hc = hc; x.top_k = k; x.act = sh.act; x.use_scratch = sh.scratch;
+            if (one_read) {
+                x.pin_here = pl.pin_ar1r_here;
+                x.count = pl.ar1r_count;
+                x.pin1r = one_read == 1 || (one_read == 2 && r == 0) || (one_read == 3 && r == 1);
+            }
             x.y_in.resize((size_t)(M * n));
             x.inj.resize((size_t)(M * hc));
             x.h0.resize((size_t)(M * hc * n));
@@ -24468,6 +24512,16 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
         if (!up) return;
         ok((nm + at + " launch").c_str(), ran, "init/launch rc " + rcs);
         if (!ran) { if (row->fini) for (ArHc& x : t) if (x.inst) row->fini(x.inst); continue; }
+        if (one_read) {
+            bool each = true;
+            std::string got;
+            for (const ArHc& x : t) {
+                each = each && x.ones == (long)x.pin1r;
+                got += fmt("%s rank %d %ld", got.empty() ? "" : ",", x.rank, x.ones);
+            }
+            ok((nm + at + ": the one-read kernel ran on the ranks pinned to it and no other").c_str(),
+               each, "one-read launches:" + got);
+        }
 
         /* The gather half, per rank, exactly as r4d_ar_gather_word folds it. */
         std::vector<std::vector<uint16_t>> ymsg((size_t)world, std::vector<uint16_t>((size_t)(M * n)));
@@ -24544,6 +24598,78 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
                skew == 0, std::to_string(skew) + " elements differ between ranks");
         }
         if (row->fini) for (ArHc& x : t) if (x.inst) row->fini(x.inst);
+    }
+}
+
+/* MAINLOBE ar2: the rotated wire's write (ar_hc_write at `wire` 6, r4d_ar_hc_write_wht6) with
+ * RADIANCE_AR_ONEREAD's form against today's kernel. The wire is lossy, so the reference is today's
+ * kernel itself: both ranks on it first, then the one-read form on both ranks, then on one rank
+ * beside today's on the other, each way, from the same inputs; every byte of y and h on both ranks
+ * must equal the reference's, and each rank's launch count must name its kernel. Shapes: eight
+ * sequences' verify (32 rows, two chunks a wave), 16 and 4 rows, hc 2 at 1024 wide, and 3 rows of
+ * 256 (a chunk's second group-iteration past the message). */
+static void ar_hc_write_wire6_1r(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    if (devs.size() < 2) { skip(name, "needs 2 gfx1201 cards"); return; }
+    if (!pl.pin_ar1r_here || !pl.ar1r_count) { skip(name, "this plugin has no one-read pin"); return; }
+    struct Shape { int64_t M, n, hc; };
+    const Shape shapes[] = { { 32, 2560, 4 }, { 16, 2560, 4 }, { 4, 2560, 4 }, { 8, 1024, 2 }, { 3, 256, 2 } };
+    const std::string nm(name);
+    for (const Shape& sh : shapes) {
+        const std::string at = fmt(" wire 6 M=%lld n=%lld hc=%lld", (long long)sh.M, (long long)sh.n,
+                                   (long long)sh.hc);
+        std::vector<uint16_t> y_in[2], inj, h0;
+        for (int r = 0; r < 2; ++r) {
+            y_in[r].resize((size_t)(sh.M * sh.n));
+            for (int64_t i = 0; i < sh.M * sh.n; ++i) y_in[r][(size_t)i] = h_to_bf16(ar_pattern_value(r, i));
+        }
+        inj.resize((size_t)(sh.M * sh.hc));
+        for (int64_t i = 0; i < sh.M * sh.hc; ++i) inj[(size_t)i] = h_to_bf16(ar_pattern_value(3, i));
+        h0.resize((size_t)(sh.M * sh.hc * sh.n));
+        for (int64_t i = 0; i < sh.M * sh.hc * sh.n; ++i)
+            h0[(size_t)i] = h_to_bf16(((int64_t)((i * 2654435761ll) % 4001) - 2000) / 512.0f);
+        struct Mix { int pin[2]; const char* what; };
+        const Mix mixes[] = { { { 0, 0 }, "today's kernel on both ranks" },
+                              { { 1, 1 }, "both ranks one-read" },
+                              { { 1, 0 }, "rank 0 one-read beside rank 1 today's" },
+                              { { 0, 1 }, "rank 0 today's beside rank 1 one-read" } };
+        std::vector<uint16_t> yref[2], href[2];
+        for (const Mix& mx : mixes) {
+            std::vector<ArHc> t(2);
+            std::vector<std::thread> th;
+            for (int r = 0; r < 2; ++r) {
+                ArHc& x = t[(size_t)r];
+                x.row = row; x.rank = r; x.dev = devs[(size_t)r]; x.world = 2;
+                x.M = sh.M; x.n = sh.n; x.hc = sh.hc; x.wire = 6;
+                x.y_in = y_in[r]; x.inj = inj; x.h0 = h0;
+                x.pin_here = pl.pin_ar1r_here; x.count = pl.ar1r_count; x.pin1r = mx.pin[r];
+                th.emplace_back(ar_hc_worker, &x);
+            }
+            for (std::thread& x : th) x.join();
+            const std::string what = nm + at + ", " + mx.what;
+            const bool up = t[0].rc_init == RAD_OK && t[1].rc_init == RAD_OK;
+            const bool ran = up && t[0].rc_launch == RAD_OK && t[1].rc_launch == RAD_OK;
+            ok((what + ": init and launch").c_str(), ran,
+               fmt("init/launch rc %d/%d %d/%d", t[0].rc_init, t[0].rc_launch, t[1].rc_init, t[1].rc_launch));
+            if (row->fini) for (ArHc& x : t) if (x.inst) row->fini(x.inst);
+            if (!ran) break;
+            ok((what + ": each rank ran the kernel it was pinned to").c_str(),
+               t[0].ones == mx.pin[0] && t[1].ones == mx.pin[1],
+               fmt("one-read launches rank 0 %ld, rank 1 %ld", t[0].ones, t[1].ones));
+            if (mx.pin[0] == 0 && mx.pin[1] == 0) {
+                for (int r = 0; r < 2; ++r) { yref[r] = t[(size_t)r].y_out; href[r] = t[(size_t)r].h_out; }
+                ok((what + ": both ranks the same bytes").c_str(), yref[0] == yref[1] && href[0] == href[1]);
+                continue;
+            }
+            int64_t by = 0, bh = 0;
+            for (int r = 0; r < 2; ++r) {
+                for (size_t i = 0; i < yref[r].size(); ++i) by += t[(size_t)r].y_out[i] != yref[r][i];
+                for (size_t i = 0; i < href[r].size(); ++i) bh += t[(size_t)r].h_out[i] != href[r][i];
+            }
+            ok((what + ": y and h on both ranks byte-identical to today's kernel's").c_str(), by == 0 && bh == 0,
+               fmt("%lld y and %lld h elements differ", (long long)by, (long long)bh));
+        }
     }
 }
 
@@ -24964,6 +25090,335 @@ static void arpf_perf(const Plugin& pl, const arpf::Opts& o) {
     std::printf("  RESULT arpf %s\n", pct(kL1Read) > 10.0 ? "REPRODUCED: the lane-1 reads slow the "
                 "chain; see which other arms do" : "not reproduced at this size: the lane-1 reads "
                 "cost under 10 %");
+}
+
+/* ------------------------------------------------------------------ MAINLOBE ar2: --perfar1r
+ *
+ * RADIANCE_AR_ONEREAD's ar_hc_write (r4d_ar_1r.hip) against the two-read kernel on two cards: the
+ * decode write through pinned host memory (ar_hc_write_host, --p2p off) at Flash-Next's shape
+ * (n 2560, hc 4) and M rows, nothing else on the cards. Each rank is a thread on its own card and
+ * stream, and picks its kernel with the per-thread pin (r4d_ar_pin_oneread_here). Per M:
+ *
+ *   bytes      both forms once from the same y, inj and h (each rank its own y): every byte of y
+ *              and h must agree between the forms, and between the ranks;
+ *   together   `iters` iterations on both ranks of a short kernel (a 256 KiB read, a layer's
+ *              small op) then the write: the ranks arrive within a few microseconds of each other
+ *              as the engine's do. The iteration's time (the slower rank's) is the write's cost on
+ *              the critical path plus the short kernel's; the bracketed run (an event pair around
+ *              each write) gives each rank's time in the kernel;
+ *   late1      the same with rank 1 reading `delay` MB (8) more before each write, so it arrives
+ *              tens of microseconds late: rank 1's bracketed time is the write with nothing to wait
+ *              for (launch, push, flag, the peer's bytes, the reduce and the write), rank 0's adds
+ *              the wait. The peer's push has landed before the late rank asks, so this is the
+ *              floor the one read moves; `together` is what the engine sees.
+ *
+ * Bracketing adds the events' own packets, so read its times against each other, not as the
+ * unbracketed iteration's. Run with GPU_MAX_HW_QUEUES=8, as --perfarpf. */
+namespace ar1rp {
+
+constexpr int64_t kN = 2560, kHc = 4;
+constexpr int64_t kSmall = 256ll << 10;
+
+/* `ms` on the exact wire, `ms6` on the rotated one (eight sequences' verify: 32 rows). */
+struct Opts {
+    int iters = 2000;
+    std::vector<int64_t> ms = { 1, 4, 8, 16, 25, 32 };
+    std::vector<int64_t> ms6 = { 32 };
+    double delay_mb = 8.0;
+    int nblocks = 0;   /* the rows' tunable `nblocks` (0: the block rule), as RADIANCE_TUNE=ar_hc_write:nblocks=N */
+};
+struct Cell { int wire; int64_t M; };
+std::vector<Cell> cells(const Opts& o) {
+    std::vector<Cell> c;
+    for (int64_t m : o.ms) c.push_back({ 0, m });
+    for (int64_t m : o.ms6) c.push_back({ 6, m });
+    return c;
+}
+
+/* What a rank measured for one (M, form). */
+struct Res {
+    int rc = RAD_OK;
+    double iter_us = -1.0, ar_us = -1.0;          /* together */
+    double late_iter_us = -1.0, late_ar_us = -1.0;  /* late1 */
+    long ones = 0;                                 /* one-read launches taken */
+};
+
+struct Rank {
+    const RadKernelInfo* ar = nullptr;
+    const RadKernelInfo* pf = nullptr;
+    void (*pin_here)(int) = nullptr;
+    long (*count)(void) = nullptr;
+    int rank = 0, dev = 0;
+    Opts o;
+    StBarrier* bar = nullptr;
+    std::atomic<int>* failed = nullptr;
+    std::vector<std::array<Res, 2>> res;           /* per M, per form (0 two-read, 1 one-read) */
+    std::vector<std::array<std::vector<uint16_t>, 2>> y_out, h_out;   /* per M, per form */
+    int rc_init = RAD_OK;
+};
+
+int read(const Rank& t, void* w, int64_t cap, int64_t bytes, int nb, hipStream_t s) {
+    RadTensor ts[1] = { T(w, RAD_U8, { cap }) };
+    RadParam ps[2] = { PI("bytes", bytes), PI("nb", nb) };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts; a.n_t = 1;
+    a.p = ps; a.n_p = 2;
+    return t.pf->launch(&a, (RadStream)s);
+}
+
+uint16_t pattern(int rank, int64_t i, int salt) {
+    uint64_t v = (uint64_t)(rank + 1) * 0x9E3779B97F4A7C15ull ^ ((uint64_t)i * 0xC2B2AE3D27D4EB4Full) ^
+                 ((uint64_t)salt << 40);
+    v ^= v >> 29; v *= 0xBF58476D1CE4E5B9ull; v ^= v >> 32;
+    const int e = (int)(v % 9) - 5;   /* magnitudes 2^-5 .. 2^3, either sign */
+    return h_to_bf16(((v >> 8) & 1 ? -1.0f : 1.0f) * std::ldexp(1.0f + (float)((v >> 16) % 64) / 64.0f, e));
+}
+
+void worker(Rank* t) {
+    const std::vector<Cell> cl = cells(t->o);
+    const size_t nm = cl.size();
+    t->res.assign(nm, std::array<Res, 2>{});
+    t->y_out.assign(nm, {});
+    t->h_out.assign(nm, {});
+    if (st_set_device(t->dev) != hipSuccess) t->rc_init = RAD_E_DEVICE;
+    int64_t mmax = 0;
+    for (const Cell& c : cl) mmax = std::max(mmax, c.M);
+    const int64_t dbytes = std::max<int64_t>(kSmall, (int64_t)(t->o.delay_mb * 1048576.0) & ~15ll);
+    void *y = nullptr, *inj = nullptr, *h = nullptr, *small = nullptr, *pool = nullptr;
+    if (t->rc_init == RAD_OK &&
+        (hipMalloc(&y, (size_t)(mmax * kN * 2)) != hipSuccess ||
+         hipMalloc(&inj, (size_t)(mmax * kHc * 2)) != hipSuccess ||
+         hipMalloc(&h, (size_t)(mmax * kHc * kN * 2)) != hipSuccess ||
+         hipMalloc(&small, (size_t)kSmall) != hipSuccess ||
+         hipMalloc(&pool, (size_t)dbytes) != hipSuccess))
+        t->rc_init = RAD_E_NOMEM;
+    hipStream_t s = nullptr;
+    if (t->rc_init == RAD_OK &&
+        hip_ck(hipStreamCreateWithFlags(&s, hipStreamNonBlocking), "hipStreamCreateWithFlags", __LINE__))
+        t->rc_init = RAD_E_DEVICE;
+    if (t->rc_init == RAD_OK) {
+        st_memset(small, 0x3c, (size_t)kSmall);
+        st_memset(pool, 0x3c, (size_t)dbytes);
+    }
+    if (t->rc_init != RAD_OK) t->failed->store(1);
+    t->bar->wait();
+
+    for (size_t mi = 0; mi < nm; ++mi) {
+        const int64_t M = cl[mi].M;
+        std::vector<RadParam> ip = { PI("world_size", 2), PI("M", M), PI("n", kN), PI("hc", kHc),
+                                     PS("dtype", "bf16"), PI("wire", cl[mi].wire) };
+        if (t->o.nblocks > 0) ip.push_back(PI("nblocks", t->o.nblocks));
+        void* inst = nullptr;
+        int rc = t->failed->load() ? RAD_E_STATE : t->ar->init(ip.data(), (int)ip.size(), t->rank, 2, &inst);
+        if (rc != RAD_OK) t->failed->store(1);
+        RadTensor at[3] = { T(y, RAD_BF16, { M, kN }), T(inj, RAD_BF16, { M, kHc }),
+                            T(h, RAD_BF16, { M, kHc * kN }) };
+        RadArgs aa;
+        std::memset(&aa, 0, sizeof(aa));
+        aa.t = at; aa.n_t = 3;
+        aa.p = ip.data(); aa.n_p = (int)ip.size();
+        aa.instance = inst;
+        aa.rank = t->rank;
+        aa.world_size = 2;
+        const size_t yb = (size_t)(M * kN * 2), ib = (size_t)(M * kHc * 2), hb = (size_t)(M * kHc * kN * 2);
+        auto fill = [&](int salt) {   /* this rank's y; inj and h replicated, as the engine's */
+            std::vector<uint16_t> hy((size_t)(M * kN)), hi((size_t)(M * kHc)), hh((size_t)(M * kHc * kN));
+            for (int64_t i = 0; i < M * kN; ++i) hy[(size_t)i] = pattern(t->rank, i, salt);
+            for (int64_t i = 0; i < M * kHc; ++i)
+                hi[(size_t)i] = h_to_bf16(0.25f + (float)((uint64_t)(i * 2654435761ull) % 1000) / 1000.0f);
+            for (int64_t i = 0; i < M * kHc * kN; ++i) hh[(size_t)i] = pattern(7, i, salt);
+            st_memcpy(y, hy.data(), yb, hipMemcpyHostToDevice);
+            st_memcpy(inj, hi.data(), ib, hipMemcpyHostToDevice);
+            st_memcpy(h, hh.data(), hb, hipMemcpyHostToDevice);
+        };
+        for (int form = 0; form < 2; ++form) {
+            Res& r = t->res[mi][(size_t)form];
+            if (t->pin_here) t->pin_here(form);
+            const long c0 = t->count ? t->count() : 0;
+            /* bytes: one write from the same inputs in each form */
+            t->bar->wait();
+            if (!t->failed->load()) {
+                fill(1);
+                r.rc = t->ar->launch(&aa, (RadStream)s);
+                if (r.rc != RAD_OK) t->failed->store(1);
+                st_stream_sync(s);
+                t->y_out[mi][(size_t)form].resize((size_t)(M * kN));
+                t->h_out[mi][(size_t)form].resize((size_t)(M * kHc * kN));
+                st_memcpy(t->y_out[mi][(size_t)form].data(), y, yb, hipMemcpyDeviceToHost);
+                st_memcpy(t->h_out[mi][(size_t)form].data(), h, hb, hipMemcpyDeviceToHost);
+                /* small values again for the timing, so repeated sums stay finite a while */
+                std::vector<uint16_t> hy((size_t)(M * kN), h_to_bf16(1e-3f));
+                st_memcpy(y, hy.data(), yb, hipMemcpyHostToDevice);
+            }
+            for (int late = 0; late < 2; ++late) {
+                auto iter = [&](hipEvent_t* ev) -> int {
+                    int q = read(*t, small, kSmall, kSmall, 8, s);
+                    if (q == RAD_OK && late && t->rank == 1) q = read(*t, pool, dbytes, dbytes, 64, s);
+                    if (ev) st_ev_record(ev[0], s);
+                    if (q == RAD_OK) q = t->ar->launch(&aa, (RadStream)s);
+                    if (ev) st_ev_record(ev[1], s);
+                    return q;
+                };
+                const int warm = std::max(50, t->o.iters / 10);
+                t->bar->wait();
+                for (int i = 0; i < warm && !t->failed->load(); ++i)
+                    if ((r.rc = iter(nullptr)) != RAD_OK) t->failed->store(1);
+                st_stream_sync(s);
+                t->bar->wait();
+                if (!t->failed->load()) {
+                    hipEvent_t e0, e1;
+                    st_ev_create(&e0); st_ev_create(&e1);
+                    st_ev_record(e0, s);
+                    for (int i = 0; i < t->o.iters && r.rc == RAD_OK; ++i) {
+                        if (t->failed->load()) { r.rc = RAD_E_STATE; break; }
+                        r.rc = iter(nullptr);
+                    }
+                    st_ev_record(e1, s);
+                    if (r.rc != RAD_OK) t->failed->store(1);
+                    st_stream_sync(s);
+                    float ms = 0.0f;
+                    st_ev_elapsed(&ms, e0, e1);
+                    (late ? r.late_iter_us : r.iter_us) = (double)ms * 1000.0 / t->o.iters;
+                    st_ev_destroy(e0); st_ev_destroy(e1);
+                }
+                t->bar->wait();
+                if (!t->failed->load()) {
+                    const int nbr = std::min(512, std::max(64, t->o.iters / 4));
+                    std::vector<hipEvent_t> be((size_t)nbr * 2);
+                    for (hipEvent_t& e : be) st_ev_create(&e);
+                    for (int i = 0; i < nbr && r.rc == RAD_OK; ++i) r.rc = iter(&be[(size_t)i * 2]);
+                    if (r.rc != RAD_OK) t->failed->store(1);
+                    st_stream_sync(s);
+                    double sum = 0.0;
+                    for (int i = 0; i < nbr; ++i) {
+                        float m = 0.0f;
+                        st_ev_elapsed(&m, be[(size_t)i * 2], be[(size_t)i * 2 + 1]);
+                        sum += (double)m * 1000.0;
+                    }
+                    (late ? r.late_ar_us : r.ar_us) = sum / nbr;
+                    for (hipEvent_t e : be) st_ev_destroy(e);
+                }
+            }
+            r.ones = t->count ? t->count() - c0 : 0;
+            if (t->pin_here) t->pin_here(-1);
+        }
+        t->bar->wait();
+        if (inst && t->ar->fini) t->ar->fini(inst);
+    }
+    if (s) hip_ck(hipStreamDestroy(s), "hipStreamDestroy", __LINE__);
+    for (void* p : { y, inj, h, small, pool }) if (p) st_free(p);
+}
+
+}  /* namespace ar1rp */
+
+static void ar1r_perf(const Plugin& pl, const ar1rp::Opts& o) {
+    using namespace ar1rp;
+    int nd = 0;
+    if (hipGetDeviceCount(&nd) != hipSuccess) nd = 0;
+    std::vector<int> devs;
+    for (int d = 0; d < nd; ++d) {
+        hipDeviceProp_t p;
+        if (hipGetDeviceProperties(&p, d) == hipSuccess && !std::strncmp(p.gcnArchName, "gfx1201", 7))
+            devs.push_back(d);
+    }
+    if (devs.size() < 2) { skip("--perfar1r", "needs two gfx1201 cards (HIP_VISIBLE_DEVICES=0,1)"); return; }
+    const RadKernelInfo* ar = find(pl, "ar_hc_write_host");
+    const RadKernelInfo* pf = find(pl, "prefetch");
+    if (!ar || !pf) { ok("--perfar1r: rows ar_hc_write_host and prefetch", false, "row absent"); return; }
+    if (!pl.pin_ar1r_here || !pl.ar1r_count) {
+        ok("--perfar1r: r4d_ar_pin_oneread_here in the plugin", false, "a plugin from before mainlobe/ar2");
+        return;
+    }
+    const char* hwq = std::getenv("GPU_MAX_HW_QUEUES");
+    const std::vector<Cell> cl = cells(o);
+    std::string ms, ms6;
+    for (int64_t m : o.ms) ms += (ms.empty() ? "" : ",") + std::to_string(m);
+    for (int64_t m : o.ms6) ms6 += (ms6.empty() ? "" : ",") + std::to_string(m);
+    std::printf("--perfar1r: ar_hc_write through pinned host memory (--p2p off) at n %lld hc %lld, M %s "
+                "on the exact wire and %s on the rotated one, on devices %d and %d; %d iterations an arm "
+                "of a 256 KiB read and the write; late1 delays rank 1 by a %.1f MB read; blocks %s; "
+                "GPU_MAX_HW_QUEUES=%s\n", (long long)kN, (long long)kHc, ms.c_str(),
+                ms6.empty() ? "none" : ms6.c_str(), devs[0], devs[1], o.iters, o.delay_mb,
+                o.nblocks > 0 ? fmt("%d (tuned)", o.nblocks).c_str() : "the rule", hwq ? hwq : "unset");
+    std::atomic<int> failed{0};
+    StBarrier bar(2);
+    Rank rk[2];
+    for (int r = 0; r < 2; ++r) {
+        Rank& x = rk[r];
+        x.ar = ar; x.pf = pf; x.pin_here = pl.pin_ar1r_here; x.count = pl.ar1r_count;
+        x.rank = r; x.dev = devs[(size_t)r]; x.o = o; x.bar = &bar; x.failed = &failed;
+    }
+    std::thread t0(worker, &rk[0]), t1(worker, &rk[1]);
+    t0.join();
+    t1.join();
+    if (rk[0].rc_init != RAD_OK || rk[1].rc_init != RAD_OK) {
+        ok("--perfar1r: buffers and streams on both cards", false,
+           fmt("rc %d / %d", rk[0].rc_init, rk[1].rc_init));
+        return;
+    }
+    std::printf("\n  %4s %4s %-9s %10s | %-29s | %-34s\n", "wire", "M", "form", "per thr", "together: iter us   AR us r0/r1",
+                "late1: AR us r0 (waits) / r1 (late)");
+    double gain_sum = 0.0;
+    int gain_n = 0;
+    for (size_t mi = 0; mi < cl.size(); ++mi) {
+        const int64_t M = cl[mi].M;
+        const int wire = cl[mi].wire;
+        bool run = true;
+        for (int r = 0; r < 2; ++r)
+            for (int f = 0; f < 2; ++f) run = run && rk[r].res[mi][(size_t)f].rc == RAD_OK &&
+                                              rk[r].res[mi][(size_t)f].iter_us >= 0.0;
+        if (!run) { std::printf("  %4d %4lld not run (a launch failed)\n", wire, (long long)M); continue; }
+        /* bytes: the forms agree on every rank, and the ranks with each other */
+        bool same = true;
+        for (int r = 0; r < 2; ++r)
+            same = same && rk[r].y_out[mi][0] == rk[r].y_out[mi][1] && rk[r].h_out[mi][0] == rk[r].h_out[mi][1];
+        same = same && rk[0].y_out[mi][1] == rk[1].y_out[mi][1] && rk[0].h_out[mi][1] == rk[1].h_out[mi][1];
+        ok(fmt("--perfar1r wire %d M=%lld: y and h byte-identical between the forms on both ranks, and "
+               "between the ranks", wire, (long long)M).c_str(), same);
+        /* the bytes run, then each arm's warm-up, timed and bracketed runs */
+        const long want = (long)(1 + 2 * (std::max(50, o.iters / 10) + o.iters +
+                                          std::min(512, std::max(64, o.iters / 4))));
+        for (int r = 0; r < 2; ++r)
+            ok(fmt("--perfar1r wire %d M=%lld rank %d: the forms took their kernels", wire, (long long)M, r).c_str(),
+               rk[r].res[mi][0].ones == 0 && rk[r].res[mi][1].ones == want,
+               fmt("one-read launches %ld / %ld, want 0 / %ld", rk[r].res[mi][0].ones,
+                   rk[r].res[mi][1].ones, want));
+        /* the engine's block rules (r4d_ar_entry.hip nb_for: the exact wire at 24 blocks and 1024
+         * threads, words a thread; the rotated wire at 48 and 512, 512-element chunks a wave) */
+        const int64_t n16 = M * kN / 8;
+        int words = 0;
+        if (wire == 0) {
+            int64_t nbk = o.nblocks > 0 ? o.nblocks : std::min<int64_t>(std::max<int64_t>(n16 / 1400, 4), 24);
+            nbk = std::min(nbk, n16);
+            words = (int)(((n16 + nbk - 1) / nbk + 1023) / 1024);
+        } else {
+            const int64_t chunks = (M * kN / 64 + 7) / 8;
+            int64_t nbk = o.nblocks > 0 ? o.nblocks : std::min<int64_t>(std::max<int64_t>(n16 / 1400, 4), 48);
+            nbk = std::min(nbk, chunks);
+            words = (int)((((chunks + nbk - 1) / nbk) + 15) / 16);
+        }
+        for (int f = 0; f < 2; ++f) {
+            const Res& a = rk[0].res[mi][(size_t)f];
+            const Res& b = rk[1].res[mi][(size_t)f];
+            const double it = std::max(a.iter_us, b.iter_us);
+            std::printf("  %4d %4lld %-9s %10s | %8.2f      %6.2f /%6.2f | %8.2f (%6.2f) / %6.2f\n",
+                        wire, (long long)M, f ? "one-read" : "two-read",
+                        f ? fmt(wire ? "%d chunks" : "%d words", words).c_str() : "-", it,
+                        a.ar_us, b.ar_us, a.late_ar_us, a.late_ar_us - b.late_ar_us, b.late_ar_us);
+        }
+        const double d_it = std::max(rk[0].res[mi][1].iter_us, rk[1].res[mi][1].iter_us) -
+                            std::max(rk[0].res[mi][0].iter_us, rk[1].res[mi][0].iter_us);
+        const double d_late = rk[1].res[mi][1].late_ar_us - rk[1].res[mi][0].late_ar_us;
+        std::printf("  %4d %4lld one-read - two-read: %+.2f us an iteration (%+.1f %%), the late rank's write "
+                    "%+.2f us\n", wire, (long long)M, d_it,
+                    100.0 * d_it / std::max(rk[0].res[mi][0].iter_us, rk[1].res[mi][0].iter_us), d_late);
+        gain_sum += d_it;
+        ++gain_n;
+    }
+    if (gain_n)
+        std::printf("\n  RESULT ar1r %s: one-read - two-read %+.2f us an iteration on average over %d cells\n",
+                    gain_sum < 0 ? "FASTER" : "NOT FASTER", gain_sum / gain_n, gain_n);
 }
 
 /* ------------------------------------------------------------------ the device sweep */
@@ -28242,6 +28697,13 @@ static void device_phase(const Plugin& pl) {
             std::printf("  %s\n", n.c_str());
             ar_hc_write_case(pl, devs, n.c_str(), std::strstr(base, "4rank") ? 4 : 2,
                              std::strstr(base, "gather") != nullptr);
+            /* MAINLOBE ar2: the same row with RADIANCE_AR_ONEREAD's kernel on both ranks, then on
+             * one rank beside the two-read kernel on the other, each way; then the rotated wire's
+             * one-read form against today's kernel. */
+            if (!std::strcmp(base, "ar_hc_write") && pl.pin_ar1r_here) {
+                for (int mode : { 1, 2, 3 }) ar_hc_write_case(pl, devs, n.c_str(), 2, false, mode);
+                ar_hc_write_wire6_1r(pl, devs, n.c_str());
+            }
         }
     }
     /* The wide rows at every width are dispatched above and skip themselves, naming the width
@@ -28374,6 +28836,15 @@ static void usage(void) {
                 "             workgroups, on lane 0 ordered and beside (any-order), and with `extra`\n"
                 "             (2) waiting streams; iteration and bracketed per-op times. Skips on one\n"
                 "             card. Run with GPU_MAX_HW_QUEUES=8.\n"
+                "  --perfar1r [iters] [M,M,..] [MB] [M6,..] [NB]:  MAINLOBE ar2, two cards:\n"
+                "             RADIANCE_AR_ONEREAD's ar_hc_write_host against the two-read kernel at\n"
+                "             n 2560, hc 4 and each M (1,4,8,16,25,32) on the exact wire and each M6\n"
+                "             (32) on the rotated one (\"-\": none): both forms' bytes from the same\n"
+                "             inputs, then the write behind a short kernel on both ranks at once\n"
+                "             (iteration and bracketed us) and with rank 1 late by an MB (8) read (the\n"
+                "             late rank's write: nothing to wait for), at the block rule or NB blocks\n"
+                "             (8, 16, 24: the rows' `nblocks`). Skips on one card. Run with\n"
+                "             GPU_MAX_HW_QUEUES=8.\n"
                 "  --perfhc M [iters]:  hc_read_e4m3 at Qwen3.8-Flash-Next's shape and M rows, every\n"
                 "             prefill-tile form (PF2 from M=512) compared byte for byte and timed\n"
                 "             as one op each;\n"
@@ -28532,6 +29003,12 @@ int main(int argc, char** argv) {
     bool arpf_on = false;                       /* MAINLOBE arpf2 --perfarpf */
     int arpf_it = 2000, arpf_small = 8, arpf_extra = 2;
     double arpf_mb = 6.7;
+    bool ar1r_on = false;                       /* MAINLOBE ar2 --perfar1r */
+    int ar1r_it = 2000;
+    const char* ar1r_ms = nullptr;
+    const char* ar1r_ms6 = nullptr;
+    double ar1r_mb = 8.0;
+    int ar1r_nb = 0;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--real")) {
             if (i + 5 >= argc) { usage(); return 2; }
@@ -28693,6 +29170,14 @@ int main(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) arpf_mb = std::strtod(argv[++i], nullptr);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) arpf_small = (int)std::strtol(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) arpf_extra = (int)std::strtol(argv[++i], nullptr, 0);
+        } else if (!std::strcmp(argv[i], "--perfar1r")) {
+            /* MAINLOBE ar2: the one-read ar_hc_write against the two-read one, two cards. */
+            ar1r_on = true;
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar1r_it = (int)std::strtol(argv[++i], nullptr, 0);
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar1r_ms = argv[++i];
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar1r_mb = std::strtod(argv[++i], nullptr);
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar1r_ms6 = argv[++i];
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar1r_nb = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--perfmhcpre")) {
             /* mhc_pre and mhc_post at GLM's shape, 16-byte rows against pitched ones. */
             if (i + 1 >= argc) { usage(); return 2; }
@@ -28924,6 +29409,43 @@ int main(int argc, char** argv) {
 #else
         (void)arpf_it; (void)arpf_mb; (void)arpf_small; (void)arpf_extra;
         skip("--perfarpf", "built without HIP");
+#endif
+        return g_fail ? 1 : 0;
+    }
+    if (ar1r_on) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        ar1rp::Opts o;
+        o.iters = ar1r_it > 0 ? ar1r_it : 2000;
+        /* "M,M,..." or "-" for none */
+        auto parse_ms = [](const char* v, std::vector<int64_t>* out) -> bool {
+            out->clear();
+            if (!std::strcmp(v, "-") || !std::strcmp(v, "none")) return true;
+            for (const char* p = v; *p;) {
+                char* e = nullptr;
+                const long long m = std::strtoll(p, &e, 10);
+                if (e == p || m < 1 || m > 64 || (*e && *e != ',')) return false;
+                out->push_back(m);
+                p = *e == ',' ? e + 1 : e;
+            }
+            return true;
+        };
+        if ((ar1r_ms && !parse_ms(ar1r_ms, &o.ms)) || (ar1r_ms6 && !parse_ms(ar1r_ms6, &o.ms6))) {
+            std::fprintf(stderr, "--perfar1r: M,M,... with M in 1..64, or none\n");
+            return 2;
+        }
+        for (int64_t m : o.ms6)
+            if (m * 2560 % 64) { std::fprintf(stderr, "--perfar1r: the rotated wire takes whole groups\n"); return 2; }
+        if (ar1r_nb != 0 && ar1r_nb != 8 && ar1r_nb != 16 && ar1r_nb != 24) {
+            std::fprintf(stderr, "--perfar1r: blocks 0 (the rule), 8, 16 or 24 (the tunable's values)\n");
+            return 2;
+        }
+        o.nblocks = ar1r_nb;
+        o.delay_mb = ar1r_mb > 0.0 && ar1r_mb <= 64.0 ? ar1r_mb : 8.0;
+        ar1r_perf(pl, o);
+#else
+        (void)ar1r_it; (void)ar1r_ms; (void)ar1r_ms6; (void)ar1r_mb; (void)ar1r_nb;
+        skip("--perfar1r", "built without HIP");
 #endif
         return g_fail ? 1 : 0;
     }

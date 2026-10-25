@@ -56,7 +56,11 @@ __device__ __forceinline__ unsigned int load_sys_acq(const unsigned int* p) {
 }
 __device__ __forceinline__ void do_drain(int drain) {
   if (drain == 1) __threadfence_system();
+#if defined(__HIP_DEVICE_COMPILE__)
   else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#else
+  else if (drain == 3) __threadfence_system();   // tests/r4d_emu: the host has no store counter
+#endif
 }
 
 __device__ __forceinline__ float rd_to_f(const __half& x) { return __half2float(x); }
@@ -374,7 +378,8 @@ static void r4d_ar_wht6_launch(int64_t peer_scratch, int64_t my_scratch, int64_t
   const int n_chunks = (n_groups + CHUNK_GROUPS - 1) / CHUNK_GROUPS;
   const int nb = clamp_blocks((int)nblocks, n_chunks);
   const int nt = clamp_threads((int)nthreads);
-#define LF(T) r4d_ar_oneshot_2rank_wht6_kernel<T><<<nb, nt, 0, st>>>( \
+/* hipLaunchKernelGGL, so tests/r4d_emu runs this unit too (MAINLOBE ar2); the same launch. */
+#define LF(T) hipLaunchKernelGGL((r4d_ar_oneshot_2rank_wht6_kernel<T>), dim3(nb), dim3(nt), 0, st, \
     (const T*)inp, (char*)peer_scratch, (const char*)my_scratch, (char*)loc_pack, (T*)out, \
     (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n_groups, n_chunks, \
     (long)slot_stride_bytes, (long)scale_off_bytes, (int)drain, (int)acq, \
