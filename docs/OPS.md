@@ -1834,6 +1834,7 @@ at every size.
 | `scale_rows` | `M`(range) `n` `act` `dtype` | `x`, `s`, `add`? → `y` |
 | `moe_dec_up` | `M`(range) `N` `K` `n_expert` `top_k` `group` `dtype` `N_odd`/opt `K_odd`/opt `parts`/opt `N_sh` `sh_dtype` | `a`, `a_scale`, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_odd`wt, `w_odd_scale`wt → `gate_up`, `q`, `q_scale`; `sh_a`, `sh_a_scale`, `sh_w`w, `sh_w_scale`w → `sh_q`, `sh_q_scale` |
 | `moe_dec_down` | `M`(range) `N` `K` `n_expert` `top_k` `group` `dtype` `N_odd`/opt `K_odd`/opt `K_sh` `sh_dtype` `act`:str/opt | `a`, `a_scale`, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_odd`wt, `w_odd_scale`wt, `expert_w`, `y_expert`:inout → `y`; `sh_a`, `sh_a_scale`, `sh_w`w, `sh_w_scale`w, `shared_gate` → `shared` |
+| `moe_dec_one` | `M`(range) `N` `K` `n_expert` `top_k` `group` `dtype` `N_odd`/opt `K_odd`/opt `parts`/opt `N_sh` `sh_dtype` `N_dn` `K_dn` `K_dn_odd`/opt `K_sh` `act`:str/opt | `a`, `a_scale`, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_odd`wt, `w_odd_scale`wt → `gate_up`, `q`, `q_scale`; `sh_a`, `sh_a_scale`, `sh_w`w, `sh_w_scale`w → `sh_q`, `sh_q_scale`; `d_w`wt, `d_w_scale`wt, `d_w_odd`wt, `d_w_odd_scale`wt, `expert_w`, `y_expert`:inout → `y`; `sh_dw`w, `sh_dw_scale`w, `shared_gate` → `shared` |
 
 The arithmetic is the same whether a kernel is handed the tables or the stacked form
 ([Weight operands and weight tables](#weight-operands-and-weight-tables)).
@@ -1926,6 +1927,16 @@ libr4d's `moe_dec_up_w4nl64` and `moe_dec_down_w4nl64` take two parity tables of
 and the shared down at `N` from 2048, where the narrow int8 tile never splits K. Both count their
 work items done on arrival counters an instance takes at init, so they serve concurrently like
 `router_gemm_topk_scatter`.
+
+**`moe_dec_one`** (MAINLOBE, device-only; `mainlobe/MOE2.md`, `RADIANCE_MOE_PERSIST=2`) is
+`moe_dec_up` and `moe_dec_down` in one launch: `moe_dec_up`'s parameters and operands, then the
+down's geometry (`N_dn` by `K_dn`, the odd class `K_dn_odd`, `K_sh`, `act`) and operands (its
+tables `d_w`.. `d_w_odd_scale`, `expert_w`, `y_expert`, `y`, the shared down's `sh_dw` and
+`sh_dw_scale`, `shared_gate`, `shared`). The down half reads the codes the gate_up half writes
+(`q`, `q_scale`, `sh_q`, `sh_q_scale`), so it names no activation of its own. Byte-identical to
+the pair. libr4d's `moe_dec_one_w4nl64` takes what the pair takes, with an even count of experts
+(two equal parity classes: a table operand takes an equal share of the tables' weights); its
+counters are an instance's, as the pair's.
 
 **`moe_gemm_q_mod4`** is the same GEMM over four classes by the expert's number mod 4. `w`/`w_scale`
 hold class 0 at `[N, K]` and `w_q`/`w_q_scale` class `q` at `[N_q, K_q]` (defaulting to `N`, `K`);

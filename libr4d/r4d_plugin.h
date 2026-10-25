@@ -473,6 +473,12 @@ void r4d_rad_moe_dec_fini(void*);
 int     r4d_rad_moe_dec_up         (const RadArgs*, RadStream);
 int64_t r4d_rad_moe_dec_up_scratch (const RadArgs*);
 int     r4d_rad_moe_dec_down       (const RadArgs*, RadStream);
+/* MAINLOBE RADIANCE_MOE_PERSIST=2 (r4d_moe_persist.hip): both of the above in one persistent
+ * launch, moe_dec_up's operands then the down's; its init takes the one launch's counters, its
+ * scratch is moe_dec_up's, its layout hooks answer each operand as the op that reads it would. */
+int     r4d_rad_moe_dec_one_init   (const RadParam*, int, int rank, int world, void** out);
+int     r4d_rad_moe_dec_one        (const RadArgs*, RadStream);
+int64_t r4d_rad_moe_dec_one_scratch(const RadArgs*);
 
 /* -- quantisation, norms and the fusions (r4d_*quant*.hip, r4d_qk_norm_rope_gate.hip) -- */
 int r4d_rad_quant_act_i8          (const RadArgs*, RadStream);
@@ -558,6 +564,7 @@ R4D_HOOKS(moe_w4)
 R4D_HOOKS(moe_w4_mod4)
 R4D_HOOKS(moe_dec_up)
 R4D_HOOKS(moe_dec_down)
+R4D_HOOKS(moe_dec_one)
 #undef R4D_HOOKS
 int r4d_rad_layout_fp8_rowmajor(const RadParam*, int, int, const RadEncoding*, const int*,
                                 const RadTensor*, int, RadLayout*);

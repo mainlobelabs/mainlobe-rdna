@@ -1027,6 +1027,48 @@ static const RadOperandSpec oMoeDecDown[] = {
     { "shared_gate",   RAD_OPD_IN,     0 },
     { "shared",        RAD_OPD_OUT,    0 },
 };
+/* MAINLOBE RADIANCE_MOE_PERSIST=2 (r4d_moe_persist.hip): `moe_dec_one`, moe_dec_up and moe_dec_down
+ * in one launch. moe_dec_up's parameters and seventeen operands (the gate_up tables where
+ * moe_gemm_q's layout hook expects them), then the down's: its geometry as N_dn by K_dn (the odd
+ * class K_dn_odd), K_sh and act; its tables, the routing weights, y_expert (inout), y, the shared
+ * down's weight and scale, the shared gate and output. The down half reads the codes the gate_up
+ * half writes, so it names no activation of its own. */
+static const RadParamSpec pMoeDecOne[] = {
+    P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"), P_INT("top_k"), P_INT("group"),
+    P_STR("dtype"), P_INTO("N_odd"), P_INTO("K_odd"), P_INTO("parts"), P_INT("N_sh"),
+    P_STR("sh_dtype"), P_INT("N_dn"), P_INT("K_dn"), P_INTO("K_dn_odd"), P_INT("K_sh"),
+    P_STRO("act"),
+};
+static const RadOperandSpec oMoeDecOne[] = {
+    { "a",             RAD_OPD_IN,     0 },
+    { "a_scale",       RAD_OPD_IN,     0 },
+    { "w",             RAD_OPD_WTAB,   0 },
+    { "w_scale",       RAD_OPD_WTAB,   0 },
+    { "sorted_tok",    RAD_OPD_IN,     0 },
+    { "expert_offset", RAD_OPD_IN,     0 },
+    { "w_odd",         RAD_OPD_WTAB,   0 },
+    { "w_odd_scale",   RAD_OPD_WTAB,   0 },
+    { "gate_up",       RAD_OPD_OUT,    0 },
+    { "q",             RAD_OPD_OUT,    0 },
+    { "q_scale",       RAD_OPD_OUT,    0 },
+    { "sh_a",          RAD_OPD_IN,     0 },
+    { "sh_a_scale",    RAD_OPD_IN,     0 },
+    { "sh_w",          RAD_OPD_WEIGHT, 0 },
+    { "sh_w_scale",    RAD_OPD_WEIGHT, 0 },
+    { "sh_q",          RAD_OPD_OUT,    0 },
+    { "sh_q_scale",    RAD_OPD_OUT,    0 },
+    { "d_w",           RAD_OPD_WTAB,   0 },
+    { "d_w_scale",     RAD_OPD_WTAB,   0 },
+    { "d_w_odd",       RAD_OPD_WTAB,   0 },
+    { "d_w_odd_scale", RAD_OPD_WTAB,   0 },
+    { "expert_w",      RAD_OPD_IN,     0 },
+    { "y_expert",      RAD_OPD_INOUT,  0 },
+    { "y",             RAD_OPD_OUT,    0 },
+    { "sh_dw",         RAD_OPD_WEIGHT, 0 },
+    { "sh_dw_scale",   RAD_OPD_WEIGHT, 0 },
+    { "shared_gate",   RAD_OPD_IN,     0 },
+    { "shared",        RAD_OPD_OUT,    0 },
+};
 static const RadParamSpec pMoeGather[] = {
     P_INT("M"), P_INT("n"), P_INT("top_k"), P_STR("dtype"),
     /* The shared arm's gate, present exactly when `shared` and `shared_gate` are: "sigmoid" or
@@ -3200,6 +3242,10 @@ static const RadOpSchema kSchemas[] = {
            "the shared expert's gemm_nt_q at i8a8 into `shared`, and moe_gather over `y_expert` "
            "with the shared arm folded under `act` into `y`, in one launch. Byte-identical to "
            "those three kernels."),
+    SCHEMA("moe_dec_one", pMoeDecOne, oMoeDecOne,
+           "MAINLOBE, decode only: moe_dec_up and moe_dec_down in one launch, the down half reading "
+           "the codes the gate_up half writes. Byte-identical to those two (and so to the kernels "
+           "they stand in for)."),
     SCHEMA("moe_gather", pMoeGather, oMoeGather,
            "scatters the sorted expert output back to token order and weights it. The sum over a "
            "token's slots runs in ASCENDING SLOT order, which is what makes it reproducible -- "
@@ -4388,6 +4434,14 @@ static const RadConstraint cMoeDecDown[] = {
     C_GE("M", 1), C_LE("M", 32), C_DIV("N", 128), C_GE("N", 2048), C_DIV("K", 128),
     C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
     C_EQ("group", 128), C_IN("dtype", "w4nl64a8h"), C_DIV("K_sh", 128), C_IN("sh_dtype", "i8a8"),
+};
+/* MAINLOBE moe_dec_one: both of the above (moe_dec_up's on the gate_up half, moe_dec_down's on
+ * N_dn, K_dn and K_sh). */
+static const RadConstraint cMoeDecOne[] = {
+    C_GE("M", 1), C_LE("M", 32), C_DIV("N", 256), C_DIV("K", 128), C_GE("n_expert", 2),
+    C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32), C_EQ("group", 128),
+    C_IN("dtype", "w4nl64a8h"), C_DIV("N_sh", 256), C_LE("N_sh", 4096), C_IN("sh_dtype", "i8a8"),
+    C_DIV("N_dn", 128), C_GE("N_dn", 2048), C_DIV("K_dn", 128), C_DIV("K_sh", 128),
 };
 /* The bf16 expert GEMM: 64-wide column tiles and 64-deep K passes, one table, no group. */
 static const RadConstraint cMoeGemmBf16[] = {
@@ -7548,6 +7602,20 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   r4d_rad_moe_dec_init, r4d_rad_moe_dec_fini, r4d_rad_moe_dec_down, nullptr,
   r4d_rad_layout_moe_dec_down, r4d_rad_relayout_moe_dec_down, nullptr,
   r4d_rad_unrelayout_moe_dec_down },
+
+/* MAINLOBE RADIANCE_MOE_PERSIST=2: the pair in one persistent launch (r4d_moe_persist.hip). Its
+ * counters are the instance's, so the row is concurrent as the pair's are. */
+{ "moe_dec_one_w4nl64", "moe_dec_one", "moe",
+  "MAINLOBE: moe_dec_up's and moe_dec_down's items as one packed list in one persistent grid, "
+  "claimed in ticket order; a down item waits only for the gate_up groups of its tile (a smaller "
+  "ticket), the last arriver of a column chunk combines it",
+  "as moe_dec_up and moe_dec_down; two parity tables of an even count of experts",
+  "as moe_dec_up and moe_dec_down",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cMoeDecOne), NOTUNE,
+  r4d_rad_moe_dec_one_init, r4d_rad_moe_dec_fini, r4d_rad_moe_dec_one, r4d_rad_moe_dec_one_scratch,
+  r4d_rad_layout_moe_dec_one, r4d_rad_relayout_moe_dec_one, nullptr,
+  r4d_rad_unrelayout_moe_dec_one },
 
 { "moe_gemm_bf16", "moe_gemm", "moe",
   "the grouped GEMM with unquantised experts: one run of expert-sorted rows a block, bf16 WMMA over "

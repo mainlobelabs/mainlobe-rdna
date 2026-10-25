@@ -190,6 +190,9 @@ set(R4D_UNITS
   # MAINLOBE RADIANCE_MOE_FUSED: a decode step's routed and shared experts in two launches
   # (moe_dec_up, moe_dec_down; mainlobe/MOEDEC.md).
   "r4d_moe_dec|"
+  # MAINLOBE RADIANCE_MOE_PERSIST: the same two launches as packed work lists in persistent grids,
+  # and moe_dec_one, both in one (mainlobe/MOE2.md).
+  "r4d_moe_persist|"
 )
 
 set(R4D_SRC "")

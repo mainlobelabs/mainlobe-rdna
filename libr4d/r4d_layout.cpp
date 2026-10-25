@@ -1301,6 +1301,88 @@ extern "C" int r4d_rad_unrelayout_moe_dec_down(const RadParam* p, int n_p, int o
     return md_unrelayout(p, n_p, operand, enc, sel, src, src_bytes, pl, n, false);
 }
 
+/* ---- MAINLOBE moe_dec_one (r4d_moe_persist.hip): moe_dec_up's operands 0-16 answered as its hooks
+ * answer them; the down tables (17-20) as moe_gemm_q's 2, 3, 6 and 7 at the down's geometry (N_dn
+ * by K_dn, the odd class N_dn by K_dn_odd); the shared down's weight and scale (24, 25) as
+ * gemm_nt_q's at i8a8, [N_dn, K_sh]. Every weight is wanted in the bytes its separate op wants. */
+namespace {
+enum { MO_DW0 = 17, MO_DW3 = 20, MO_SDW = 24, MO_SDWS = 25 };
+
+struct MoView {
+    RadParam p[32];
+    int  n = 0;
+    int  operand = 0;
+    bool i8 = false;
+};
+int mo_view(const RadParam* p, int n_p, int operand, MoView* v) {
+    static const int kTab[4] = { 2, 3, 6, 7 };
+    if (n_p < 0 || n_p > 32 || (n_p > 0 && !p)) return RAD_E_INVAL;
+    const long long nd = r4d_pgeti_or(p, n_p, "N_dn", 0), kd = r4d_pgeti_or(p, n_p, "K_dn", 0);
+    const long long ko = r4d_pgeti_or(p, n_p, "K_dn_odd", kd), ks = r4d_pgeti_or(p, n_p, "K_sh", 0);
+    if (operand >= MO_DW0 && operand <= MO_DW3) {
+        if (nd <= 0 || kd <= 0) return RAD_E_SHAPE;
+        v->n = n_p;
+        for (int i = 0; i < n_p; ++i) {
+            v->p[i] = p[i];
+            if (!p[i].key) continue;
+            if (!std::strcmp(p[i].key, "N") || !std::strcmp(p[i].key, "N_odd")) v->p[i].ival = nd;
+            if (!std::strcmp(p[i].key, "K")) v->p[i].ival = kd;
+            if (!std::strcmp(p[i].key, "K_odd")) v->p[i].ival = ko;
+        }
+        v->operand = kTab[operand - MO_DW0];
+        v->i8 = false;
+        return RAD_OK;
+    }
+    if (operand == MO_SDW || operand == MO_SDWS) {
+        const char* dt = r4d_pgets(p, n_p, "sh_dtype");
+        if (nd <= 0 || ks <= 0 || !dt) return RAD_E_SHAPE;
+        v->p[0] = RadParam{}; v->p[0].key = "N";     v->p[0].kind = RAD_P_INT; v->p[0].ival = nd;
+        v->p[1] = RadParam{}; v->p[1].key = "K";     v->p[1].kind = RAD_P_INT; v->p[1].ival = ks;
+        v->p[2] = RadParam{}; v->p[2].key = "group"; v->p[2].kind = RAD_P_INT; v->p[2].ival = R4D_FP8_BLOCK;
+        v->p[3] = RadParam{}; v->p[3].key = "dtype"; v->p[3].kind = RAD_P_STR; v->p[3].sval = dt;
+        v->n = 4;
+        v->operand = operand - MO_SDW + 2;
+        v->i8 = true;
+        return RAD_OK;
+    }
+    return RAD_E_UNSUPPORTED;
+}
+}  /* namespace */
+
+extern "C" int r4d_rad_layout_moe_dec_one(const RadParam* p, int n_p, int operand,
+                                          const RadEncoding* enc, const int* sel,
+                                          const RadTensor* pl, int n, RadLayout* out) {
+    if (operand < MO_DW0) return md_layout(p, n_p, operand, enc, sel, pl, n, out, true);
+    MoView v;
+    const int rc = mo_view(p, n_p, operand, &v);
+    if (rc != RAD_OK) return rc;
+    return v.i8 ? r4d_rad_layout_i8_block(v.p, v.n, v.operand, enc, sel, pl, n, out)
+                : r4d_rad_layout_moe_w4(v.p, v.n, v.operand, enc, sel, pl, n, out);
+}
+extern "C" int r4d_rad_relayout_moe_dec_one(const RadParam* p, int n_p, int operand,
+                                            const RadEncoding* enc, const int* sel,
+                                            const RadTensor* pl, int n, void* dst,
+                                            int64_t dst_bytes) {
+    if (operand < MO_DW0) return md_relayout(p, n_p, operand, enc, sel, pl, n, dst, dst_bytes, true);
+    MoView v;
+    const int rc = mo_view(p, n_p, operand, &v);
+    if (rc != RAD_OK) return rc;
+    return v.i8 ? r4d_rad_relayout_i8_block(v.p, v.n, v.operand, enc, sel, pl, n, dst, dst_bytes)
+                : r4d_rad_relayout_moe_w4(v.p, v.n, v.operand, enc, sel, pl, n, dst, dst_bytes);
+}
+extern "C" int r4d_rad_unrelayout_moe_dec_one(const RadParam* p, int n_p, int operand,
+                                              const RadEncoding* enc, const int* sel,
+                                              const void* src, int64_t src_bytes,
+                                              const RadTensor* pl, int n) {
+    if (operand < MO_DW0)
+        return md_unrelayout(p, n_p, operand, enc, sel, src, src_bytes, pl, n, true);
+    MoView v;
+    const int rc = mo_view(p, n_p, operand, &v);
+    if (rc != RAD_OK) return rc;
+    return v.i8 ? r4d_rad_unrelayout_i8_block(v.p, v.n, v.operand, enc, sel, src, src_bytes, pl, n)
+                : r4d_rad_unrelayout_moe_w4(v.p, v.n, v.operand, enc, sel, src, src_bytes, pl, n);
+}
+
 extern "C" int r4d_rad_layout_moe_mxfp4(const RadParam* p, int n_p, int operand,
                                        const RadEncoding* enc, const int* sel,
                                        const RadTensor* pl, int n, RadLayout*) {

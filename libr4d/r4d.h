@@ -659,6 +659,14 @@ void r4d_hc_read_pin_late(int on);
 // Test hook (MAINLOBE hcnorm): RADIANCE_HC_LATE_NORM from a value as the environment would give it:
 // "1", "0" or "A-B" (the reads of A to B rows); a malformed one is off. Null: the environment again.
 void r4d_hc_read_pin_late_spec(const char* spec);
+// Test hook (MAINLOBE moe2): RADIANCE_MOE_PERSIST in place of the environment: `mode` 0 off, 1 the
+// two persistent launches, 2 the one launch where declared, -1 the environment again; `wgs` the
+// persistent workgroups and `g` the column tiles of a down chunk (0: the launchers' rules). Every
+// form writes moe_dec's bytes.
+void r4d_moe_persist_pin(int mode, int wgs, int g);
+// Test hook (MAINLOBE moe2): a moe_dec_up / moe_dec_down / moe_dec_one instance's counter block and
+// its word count (the persistent forms' claim line included), all zero between launches.
+int r4d_moe_dec_counters(void* inst, const unsigned int** ctr, uint32_t* words);
 // Test hook: pins the MLA matrix row's key load. 0 is the launcher's rule (sixteen-byte vectors
 // wherever the cache rows are aligned to them), 1 the element-wise load the rule falls back to.
 // Bit-identical; r4d_selftest compares them and --perfmla times both.

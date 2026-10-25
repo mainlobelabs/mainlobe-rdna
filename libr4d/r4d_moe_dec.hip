@@ -79,6 +79,7 @@
 #include "r4d_fwht.h"       // the routed quantiser's in-register rotation
 #include "r4d_q8.h"         // E4M3 and int8 codes
 #include "r4d_ar_hc.h"      // r4d_ar_gather_word: the combine, as the gathering write computes it
+#include "r4d_moe_dec.h"    // the argument blocks; RADIANCE_MOE_PERSIST's launches
 
 #include <algorithm>
 #include <cstdlib>
@@ -196,58 +197,8 @@ __device__ __forceinline__ float md_silu(uint16_t gate, uint16_t up) {
 
 }  // namespace
 
-/* ---- the kernels' arguments (no other unit sees them) */
-namespace r4d_md {
-
-/* One class of experts, as moe_gemm_q's MoeCls: expert e is entry e / 2 of class e % 2. */
-struct Cls {
-    const void* const* w;
-    const void* const* s;
-    uint32_t w_s0, s_s0;     // bytes an entry of a stacked plane; 0 marks a pointer table
-    uint32_t n, k, w_ld, s_ld;
-};
-
-struct UpArgs {
-    /* the routed experts: the rotated E4M3 codes of the block input and their scales */
-    const uint8_t* aq; const float* as;
-    const int32_t* sorted; const int32_t* off;
-    Cls c0, c1;
-    uint32_t tab[4];
-    uint16_t* gu;                            // [T, 2 ff] the bf16 gate_up, as moe_gemm_q stores it
-    uint8_t* q; float* s;                    // [T, ff] codes and [T, ff/128] scales out
-    uint32_t a_ld, as_ld, gu_ld, q_ld, s_ld;
-    uint32_t M, T, ff, n_expert, top_k, ng, X;   // X: run-tile slots, 16 a window
-    /* the shared expert: the int8 codes of the block input, its gate_up in fragment order with a
-     * tile-major scale plane, its codes out, and the K slices' partials in scratch */
-    const uint8_t* sa; const float* sas;
-    const uint8_t* sw; const uint16_t* sws;
-    uint8_t* sq; float* ss;
-    float* part;                             // [nz, M, 2 nsh] f32
-    uint32_t sa_ld, sas_ld, sq_ld, ss_ld;
-    uint32_t K, nsh, sck, nz, nsi;           // K, width, slice, slices, shared items
-    unsigned int* ctr;
-};
-
-struct DownArgs {
-    /* the routed experts: gate_up's codes, sorted order */
-    const uint8_t* aq; const float* as;
-    const int32_t* sorted; const int32_t* off;
-    Cls c0, c1;
-    uint32_t tab[4];
-    uint16_t* ye;                            // [T, n] each sorted row's output
-    const uint16_t* ew;                      // [M, top_k] routing weights
-    uint16_t* y;                             // [M, n] the block's output
-    uint32_t a_ld, as_ld, ye_ld, ew_ld, y_ld;
-    uint32_t M, T, n, n_expert, top_k, nst, G;   // nst: shared token tiles; G: tiles a group
-    /* the shared expert */
-    const uint8_t* sa; const float* sas;
-    const uint8_t* sw; const uint16_t* sws;
-    const uint16_t* sg; uint16_t* sh;        // its gate [M, 1] and output [M, n]
-    uint32_t sa_ld, sas_ld, sg_ld, sh_ld, nsh, sig;
-    unsigned int* ctr;                       // one arrival counter a column group
-};
-
-}  // namespace r4d_md
+/* ---- the kernels' arguments: r4d_moe_dec.h (RADIANCE_MOE_PERSIST's unit fills its kernels from
+ * them too) */
 
 namespace {
 
@@ -941,7 +892,12 @@ extern "C" int64_t r4d_rad_moe_dec_up_scratch(const RadArgs* a) {
     return need;
 }
 
-extern "C" int r4d_rad_moe_dec_up(const RadArgs* a, RadStream stream) {
+namespace {
+
+/* moe_dec_up's arguments into its block, checked as the launch checks them (the one launch,
+ * moe_dec_one, fills its gate_up half here too). `inst` is the op instance's counters. */
+int md_up_fill(const RadArgs* a, const MdInst* inst, UpArgs* pp) {
+    UpArgs& p = *pp;
     MdRouted r;
     int rc = md_routed(a, &r);
     if (rc != RAD_OK) return rc;
@@ -975,13 +931,11 @@ extern "C" int r4d_rad_moe_dec_up(const RadArgs* a, RadStream stream) {
     const int nz = md_up_split(r.M, K, nsh, &ck);
     if (nz < 1 || (nz > 1 && (ck <= 0 || ck % (int)kMdFK))) return R4D_NO(RAD_E_SHAPE);
     if (!a->scratch || a->scratch_bytes < (int64_t)nz * r.M * 2 * nsh * 4) return R4D_NO(RAD_E_NOMEM);
-    const MdInst* const inst = (const MdInst*)a->instance;
     if (!inst || !inst->ctr) return R4D_NO(RAD_E_STATE);
     const long long ng = ff / kBlock, X = kMdFM * ((r.T + kMdFM - 1) / kMdFM);
     if (nsh / kBlock > (long long)kMdShGroups || kMdShGroups + X * ng > (long long)inst->words)
         return R4D_NO(RAD_E_SHAPE);
 
-    UpArgs p;
     std::memset(&p, 0, sizeof p);           /* the padding is part of the argument bytes */
     p.aq = (const uint8_t*)r4d_opt(a, MU_A)->data;
     p.as = (const float*)r4d_opt(a, MU_AS)->data;
@@ -1012,6 +966,21 @@ extern "C" int r4d_rad_moe_dec_up(const RadArgs* a, RadStream stream) {
     p.nz = (uint32_t)nz;
     p.nsi = (uint32_t)(2 * nsh / kMdFN * nz);
     p.ctr = inst->ctr;
+    return RAD_OK;
+}
+
+}  // namespace
+
+extern "C" int r4d_rad_moe_dec_up(const RadArgs* a, RadStream stream) {
+    const MdInst* const inst = (const MdInst*)a->instance;
+    UpArgs p;
+    int rc = md_up_fill(a, inst, &p);
+    if (rc != RAD_OK) return rc;
+    const uint32_t ng = p.ng, X = p.X;
+
+    /* MAINLOBE RADIANCE_MOE_PERSIST: the same items as a packed work list in a persistent grid
+     * (r4d_moe_persist.hip), its claim counter the line init keeps past the instance's words. */
+    if (r4d_mp_mode() >= 1) return r4d_mp_up(p, inst->ctr + inst->words, inst->words, stream);
 
     /* The shared items, then (run-tile slot, group, quarter), slots fast. Stepped past the
      * full-card cliff (r4d_cliff_rows); a workgroup past the end finds no tile and leaves. */
@@ -1021,7 +990,12 @@ extern "C" int r4d_rad_moe_dec_up(const RadArgs* a, RadStream stream) {
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
-extern "C" int r4d_rad_moe_dec_down(const RadArgs* a, RadStream stream) {
+namespace {
+
+/* moe_dec_down's arguments into its block, as the launch checks them (moe_dec_one fills its down
+ * half here through a view of its operands). */
+int md_down_fill(const RadArgs* a, const MdInst* inst, DownArgs* pp) {
+    DownArgs& p = *pp;
     MdRouted r;
     int rc = md_routed(a, &r);
     if (rc != RAD_OK) return rc;
@@ -1059,11 +1033,9 @@ extern "C" int r4d_rad_moe_dec_down(const RadArgs* a, RadStream stream) {
     int ck = 0;
     if (r4d_gemm_fp8a8_nt_m16_split((int)r.M, (int)nsh, (int)n, &ck) != 1)
         return R4D_NO(RAD_E_SHAPE);
-    const MdInst* const inst = (const MdInst*)a->instance;
     if (!inst || !inst->ctr) return R4D_NO(RAD_E_STATE);
     if (n / (G * kMdFN) > (long long)inst->words) return R4D_NO(RAD_E_SHAPE);
 
-    DownArgs p;
     std::memset(&p, 0, sizeof p);
     p.aq = (const uint8_t*)r4d_opt(a, MD_A)->data;
     p.as = (const float*)r4d_opt(a, MD_AS)->data;
@@ -1091,15 +1063,111 @@ extern "C" int r4d_rad_moe_dec_down(const RadArgs* a, RadStream stream) {
     p.sh_ld = (uint32_t)sh_ld; p.nsh = (uint32_t)nsh;
     p.sig = (act && !std::strcmp(act, "none")) ? 0u : 1u;
     p.ctr = inst->ctr;
+    return RAD_OK;
+}
+
+}  // namespace
+
+extern "C" int r4d_rad_moe_dec_down(const RadArgs* a, RadStream stream) {
+    const MdInst* const inst = (const MdInst*)a->instance;
+    DownArgs p;
+    int rc = md_down_fill(a, inst, &p);
+    if (rc != RAD_OK) return rc;
+    const long long n = p.n, G = p.G;
+
+    /* MAINLOBE RADIANCE_MOE_PERSIST: as moe_dec_up's (above); the persistent form picks its own
+     * column tiles an item. */
+    if (r4d_mp_mode() >= 1) return r4d_mp_down(p, inst->ctr + inst->words, inst->words, stream);
 
     /* (item, column group): the shared tiles, then the run-tile slots (16 a window), along x, as
      * moe_down_dec_kernel's grid. Stepped past the full-card cliff. */
-    const long long X = kMdFM * ((r.T + kMdFM - 1) / kMdFM);
+    const long long X = kMdFM * ((p.T + kMdFM - 1) / kMdFM);
     const uint32_t gy = (uint32_t)(n / (G * kMdFN));
     const uint32_t gx = r4d_cliff_rows((uint32_t)(p.nst + X), gy, kMdWaves);
     rc = R4D_EMIT(stream, moe_dec_down_kernel, dim3(gx, gy), dim3(kMdThr), 0, p);
     if (rc != RAD_OK) return rc;
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* ==================================================================== moe_dec_one
+ *
+ * MAINLOBE RADIANCE_MOE_PERSIST=2 (mainlobe/MOE2.md): both launches in one persistent grid
+ * (r4d_moe_persist.hip, moe_persist_one_kernel). Its operands are moe_dec_up's seventeen, then the
+ * down's: the down tables (each class's codes and scales), the routing weights, y_expert (inout),
+ * y, the shared down's weight and scale, the shared gate and the shared output. The down half
+ * reads the codes the gate_up half writes (q, q_scale, sh_q, sh_q_scale). Its parameters are
+ * moe_dec_up's, then the down's N_dn, K_dn, K_dn_odd, K_sh and act. Each half is filled and checked
+ * as its own op's launch does it: the gate_up half from the operands as they stand, the down half
+ * through a view that puts them where moe_dec_down's are. */
+enum { MO_DW = 17, MO_DWS = 18, MO_DWO = 19, MO_DWOS = 20, MO_EW = 21, MO_YE = 22, MO_Y = 23,
+       MO_SDW = 24, MO_SDWS = 25, MO_SG = 26, MO_SH = 27, MO_N = 28 };
+
+namespace {
+
+struct MdDownView {
+    RadTensor t[17];
+    RadParam  p[12];
+    RadArgs   a;
+};
+int md_down_view(const RadArgs* a, MdDownView* v) {
+    if (!a || !a->t || a->n_t < MO_N) return R4D_NO(RAD_E_INVAL);
+    static const int map[17] = { MU_Q, MU_QS, MO_DW, MO_DWS, MU_SORTED, MU_OFF, MO_DWO, MO_DWOS,
+                                 MO_EW, MO_YE, MO_Y, MU_SQ, MU_SQS, MO_SDW, MO_SDWS, MO_SG, MO_SH };
+    for (int i = 0; i < 17; ++i) v->t[i] = a->t[map[i]];
+    const long long n = r4d_geti_or(a, "N_dn", 0), k = r4d_geti_or(a, "K_dn", 0);
+    const long long ko = r4d_geti_or(a, "K_dn_odd", k);
+    auto pi = [](const char* key, long long x) {
+        RadParam q{}; q.key = key; q.kind = RAD_P_INT; q.ival = x; return q;
+    };
+    auto ps = [](const char* key, const char* x) {
+        RadParam q{}; q.key = key; q.kind = RAD_P_STR; q.sval = x; return q;
+    };
+    const char* dt = r4d_gets(a, "dtype");
+    const char* sdt = r4d_gets(a, "sh_dtype");
+    const char* act = r4d_gets(a, "act");
+    int np = 0;
+    v->p[np++] = pi("M", r4d_geti_or(a, "M", 0));
+    v->p[np++] = pi("N", n);
+    v->p[np++] = pi("K", k);
+    v->p[np++] = pi("n_expert", r4d_geti_or(a, "n_expert", 0));
+    v->p[np++] = pi("top_k", r4d_geti_or(a, "top_k", 0));
+    v->p[np++] = pi("group", r4d_geti_or(a, "group", 0));
+    v->p[np++] = pi("N_odd", n);
+    v->p[np++] = pi("K_odd", ko);
+    v->p[np++] = pi("K_sh", r4d_geti_or(a, "K_sh", 0));
+    if (dt) v->p[np++] = ps("dtype", dt);
+    if (sdt) v->p[np++] = ps("sh_dtype", sdt);
+    if (act) v->p[np++] = ps("act", act);
+    std::memset(&v->a, 0, sizeof v->a);
+    v->a.t = v->t;
+    v->a.n_t = 17;
+    v->a.p = v->p;
+    v->a.n_p = np;
+    v->a.instance = a->instance;
+    v->a.rank = a->rank;
+    v->a.world_size = a->world_size;
+    return RAD_OK;
+}
+
+}  // namespace
+
+extern "C" int64_t r4d_rad_moe_dec_one_scratch(const RadArgs* a) {
+    return r4d_rad_moe_dec_up_scratch(a);
+}
+
+extern "C" int r4d_rad_moe_dec_one(const RadArgs* a, RadStream stream) {
+    const MdInst* const inst = (const MdInst*)a->instance;
+    if (a->n_t < MO_N) return R4D_NO(RAD_E_INVAL);
+    UpArgs u;
+    int rc = md_up_fill(a, inst, &u);
+    if (rc != RAD_OK) return rc;
+    MdDownView v;
+    rc = md_down_view(a, &v);
+    if (rc != RAD_OK) return rc;
+    DownArgs d;
+    rc = md_down_fill(&v.a, inst, &d);
+    if (rc != RAD_OK) return rc;
+    return r4d_mp_one(u, d, inst->ctr, inst->words, stream);
 }
 
 namespace {
@@ -1129,11 +1197,14 @@ uint32_t md_ctr_words(const RadParam* p, int n) {
 
 }  // namespace
 
-/* The instance's counters (see the arrival-counter note above), for either op. */
-extern "C" int r4d_rad_moe_dec_init(const RadParam* params, int n_params, int, int, void** out) {
+namespace {
+
+/* `need` counter words from the device's block, a whole number of lines plus one more line:
+ * RADIANCE_MOE_PERSIST's claim counter (r4d_moe_persist.hip), zero like the rest. The kernels of
+ * this unit read `words` only. */
+int md_take(uint32_t need, void** out) {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
-    const uint32_t need = md_ctr_words(params, n_params);
     if (need == 0) return RAD_E_SHAPE;
     const uint32_t words = (need + kMdLine - 1) / kMdLine * kMdLine;
     int dev = 0;
@@ -1153,14 +1224,45 @@ extern "C" int r4d_rad_moe_dec_init(const RadParam* params, int n_params, int, i
         pool.base = (unsigned int*)p;
         pool.next = 0;
     }
-    if (words > kMdPoolWords - pool.next) return RAD_E_FULL;
+    if (words + kMdLine > kMdPoolWords - pool.next) return RAD_E_FULL;
     MdInst* in = new MdInst;
     in->dev = dev;
     in->ctr = pool.base + pool.next;
     in->words = words;
-    pool.next += words;
+    pool.next += words + kMdLine;
     ++pool.live;
     *out = in;
+    return RAD_OK;
+}
+
+}  // namespace
+
+/* The instance's counters (see the arrival-counter note above), for either op. */
+extern "C" int r4d_rad_moe_dec_init(const RadParam* params, int n_params, int, int, void** out) {
+    return md_take(md_ctr_words(params, n_params), out);
+}
+
+/* moe_dec_one's counters: r4d_mp_one_words at its widest step (kMdTok tokens). */
+extern "C" int r4d_rad_moe_dec_one_init(const RadParam* params, int n_params, int, int,
+                                        void** out) {
+    RadArgs a{};
+    a.p = params;
+    a.n_p = n_params;
+    const long long top_k = r4d_geti_or(&a, "top_k", 0), n = r4d_geti_or(&a, "N_dn", 0);
+    const long long N = std::max(r4d_geti_or(&a, "N", 0), r4d_geti_or(&a, "N_odd", 0));
+    const long long ng = (N / 2 + kBlock - 1) / kBlock;
+    if (top_k < 1 || top_k > (long long)kWave || ng < 1 || n < (long long)kMdFN)
+        return md_take(0, out);
+    return md_take(r4d_mp_one_words((uint32_t)(kMdTok * top_k), (uint32_t)ng, (uint32_t)n), out);
+}
+
+/* Test hook (MAINLOBE moe2): an instance's counter block and its words, the claim line
+ * RADIANCE_MOE_PERSIST takes past them included, so a test can see every word back at zero. */
+extern "C" int r4d_moe_dec_counters(void* inst, const unsigned int** ctr, uint32_t* words) {
+    const MdInst* in = (const MdInst*)inst;
+    if (!in || !in->ctr || !ctr || !words) return RAD_E_INVAL;
+    *ctr = in->ctr;
+    *words = in->words + kMdLine;
     return RAD_OK;
 }
 

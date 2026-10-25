@@ -148,6 +148,7 @@ struct Plugin {
     void (*pin_hc_auto)(const char*) = nullptr;   /* MAINLOBE hcfast; optional */
     void (*pin_hc_late)(int) = nullptr;           /* MAINLOBE hcnorm; optional */
     void (*pin_hc_late_spec)(const char*) = nullptr;   /* its row range; optional */
+    void (*pin_persist)(int, int, int) = nullptr;     /* MAINLOBE moe2; optional */
     void (*pin_qsel)(int) = nullptr;
     void (*pin_mla)(int) = nullptr;
     void (*mla_stats)(unsigned long long*) = nullptr;
@@ -196,6 +197,8 @@ static bool load(Plugin* pl, const char* path) {
     if (void* f = dlsym(pl->h, "r4d_hc_read_pin_late")) std::memcpy(&pl->pin_hc_late, &f, sizeof f);
     if (void* f = dlsym(pl->h, "r4d_hc_read_pin_late_spec"))
         std::memcpy(&pl->pin_hc_late_spec, &f, sizeof f);
+    /* MAINLOBE moe2's RADIANCE_MOE_PERSIST pin, likewise optional. */
+    if (void* f = dlsym(pl->h, "r4d_moe_persist_pin")) std::memcpy(&pl->pin_persist, &f, sizeof f);
     dlerror();
     return okall;
 }
@@ -2515,11 +2518,13 @@ struct MdOut {
     }
 };
 
-/* The seven separate launches and the two fused ones over B, set up once. */
+/* The seven separate launches and the two fused ones over B, set up once; with an instance for it,
+ * moe_dec_one (RADIANCE_MOE_PERSIST=2) over the fused outputs too. */
 struct MdChains {
-    MdLaunch sep[7], fused[2];
+    MdLaunch sep[7], fused[2], one;
+    bool have_one = false;
     bool make(const Plugin& pl, const MdBlock& B, const MdOut& S, const MdOut& F, void* iu,
-              void* idn) {
+              void* idn, void* ione = nullptr) {
         const RadKernelInfo* up = find(pl, "moe_dec_up_w4nl64");
         const RadKernelInfo* dn = find(pl, "moe_dec_down_w4nl64");
         const RadKernelInfo* mg = find(pl, "moe_gemm_w4a8");
@@ -2586,7 +2591,30 @@ struct MdChains {
         dp.push_back(PS("sh_dtype", "i8a8"));
         dp.push_back(PS("act", "sigmoid"));
         good = good && fused[1].init(dn, fd, dp, idn);
+        /* moe_dec_one: moe_dec_up's operands and parameters, then the down's (mainlobe/MOE2.md). */
+        const RadKernelInfo* on = find(pl, "moe_dec_one_w4nl64");
+        if (good && on && ione) {
+            auto fo = fu;
+            fo.insert(fo.end(), { B.tab(B.d_dt[0], R4D_DT_MOEW4, (B.nreg + 1) / 2, n, B.ff[0]),
+                                  B.tab(B.d_ds[0], RAD_F8E4M3, (B.nreg + 1) / 2, n, B.ff[0] / 64),
+                                  B.tab(B.d_dt[1], R4D_DT_MOEW4, B.nreg / 2, n, B.ff[1]),
+                                  B.tab(B.d_ds[1], RAD_F8E4M3, B.nreg / 2, n, B.ff[1] / 64),
+                                  T(B.d_ew, RAD_BF16, { M, B.k }), T(F.edn, RAD_BF16, { R, n }),
+                                  T(F.y, RAD_BF16, { M, n }), T(B.d_swd, RAD_I8, { n, nsh }),
+                                  T(B.d_swds, RAD_BF16, { n, nsh / 128 }),
+                                  T(B.d_sg, RAD_BF16, { M, 1 }), T(F.sout, RAD_BF16, { M, n }) });
+            auto op = fp;
+            op.insert(op.end(), { PI("N_dn", n), PI("K_dn", B.ff[0]), PI("K_dn_odd", B.ff[1]),
+                                  PI("K_sh", nsh), PS("act", "sigmoid") });
+            have_one = one.init(on, fo, op, ione);
+            good = good && have_one;
+        }
         return good;
+    }
+    /* The protected rows first, as their GEMMs run ahead of the one launch in the block. */
+    int run_one(const MdBlock& B, const MdOut& F) const {
+        prot(B, F.edn);
+        return one.run();
     }
     /* The protected experts' rows: what their down GEMM writes, before the gather or the fused
      * down reads them. */
@@ -2616,6 +2644,16 @@ static void* md_instance(const RadKernelInfo* r, const MdBlock& B, bool up) {
                                  PI("N_odd", up ? 2 * B.ff[1] : B.n), PI("top_k", B.k),
                                  PS("dtype", "w4nl64a8h") };
     ip.push_back(up ? PI("N_sh", 2 * B.nsh) : PI("K_sh", B.nsh));
+    void* inst = nullptr;
+    if (!r || !r->init || r->init(ip.data(), (int)ip.size(), 0, 1, &inst) != RAD_OK) return nullptr;
+    return inst;
+}
+
+/* moe_dec_one's instance (its own counter block), at the rank's widths. */
+static void* md_instance_one(const RadKernelInfo* r, const MdBlock& B) {
+    std::vector<RadParam> ip = { PI("M", 32), PI("N", 2 * B.ff[0]), PI("N_odd", 2 * B.ff[1]),
+                                 PI("top_k", B.k), PS("dtype", "w4nl64a8h"),
+                                 PI("N_sh", 2 * B.nsh), PI("N_dn", B.n), PI("K_sh", B.nsh) };
     void* inst = nullptr;
     if (!r || !r->init || r->init(ip.data(), (int)ip.size(), 0, 1, &inst) != RAD_OK) return nullptr;
     return inst;
@@ -2662,13 +2700,16 @@ static void md_compare(const MdBlock& B, const MdOut& S, const MdOut& F, const s
 static void moe_dec_case(const Plugin& pl) {
     const RadKernelInfo* up = find(pl, "moe_dec_up_w4nl64");
     const RadKernelInfo* dn = find(pl, "moe_dec_down_w4nl64");
+    const RadKernelInfo* on = find(pl, "moe_dec_one_w4nl64");
     for (int rank = 0; rank < 2; ++rank) {
         MdBlock W;   /* the instances' widths: the rank's */
         W.make(1, rank, 0, false, 0, 1);
         void* iu = md_instance(up, W, true);
         void* idn = md_instance(dn, W, false);
+        void* io = on ? md_instance_one(on, W) : nullptr;
         ok(fmt("moe_dec_up and moe_dec_down init take instances (rank %d's widths)", rank).c_str(),
            iu && idn);
+        if (on) ok(fmt("moe_dec_one init takes an instance (rank %d's widths)", rank).c_str(), io);
         if (!iu || !idn) return;
         for (int64_t M : { 1, 2, 3, 4, 5, 8, 12, 16, 17, 20, 24, 31, 32 }) {
             MdBlock B;
@@ -2681,7 +2722,7 @@ static void moe_dec_case(const Plugin& pl) {
             S.make(B);
             F.make(B);
             MdChains C;
-            if (!C.make(pl, B, S, F, iu, idn)) { ok("moe_dec", false, "a row or a launch's scratch"); return; }
+            if (!C.make(pl, B, S, F, iu, idn, io)) { ok("moe_dec", false, "a row or a launch's scratch"); return; }
             S.poison(B);
             const int rs = C.run_sep(B, S);
             ok(fmt("the separate launches (rank %d, M=%lld)", rank, (long long)M).c_str(),
@@ -2697,10 +2738,38 @@ static void moe_dec_case(const Plugin& pl) {
                    rf == RAD_OK && st_stream_sync(nullptr) == hipSuccess, "rc=" + std::to_string(rf));
                 md_compare(B, S, F, at);
             }
+            /* MAINLOBE RADIANCE_MOE_PERSIST (mainlobe/MOE2.md): the persistent pair at the rule's
+             * grid and at 37 workgroups with one column tile a chunk (most items claimed), then
+             * moe_dec_one at the rule's grid and at 13 workgroups with two (its down items drawn
+             * while gate_up groups still run). Twice each, so the counters are shown to reset. */
+            struct PForm { int mode, wgs, g; const char* name; };
+            const PForm forms[] = { { 1, 0, 0, "persistent pair" },
+                                    { 1, 37, 1, "persistent pair, 37 workgroups, 1 column tile" },
+                                    { 2, 0, 0, "moe_dec_one" },
+                                    { 2, 13, 2, "moe_dec_one, 13 workgroups, 2 column tiles" } };
+            for (const PForm& f : forms) {
+                if (!pl.pin_persist || (f.mode == 2 && !C.have_one)) continue;
+                pl.pin_persist(f.mode, f.wgs, f.g);
+                for (int rep = 0; rep < 2; ++rep) {
+                    F.poison(B);
+                    const int rf = f.mode == 2 ? C.run_one(B, F) : C.run_fused(B, F);
+                    const std::string at = fmt(" [%s] (rank %d, M=%lld, %lld routed rows, longest run "
+                                               "%lld%s%s)", f.name, rank, (long long)M,
+                                               (long long)B.live, (long long)B.longest,
+                                               nprot ? ", 2 protected" : "",
+                                               rep ? ", second launch" : "");
+                    ok(("RADIANCE_MOE_PERSIST launch" + at).c_str(),
+                       rf == RAD_OK && st_stream_sync(nullptr) == hipSuccess,
+                       "rc=" + std::to_string(rf));
+                    md_compare(B, S, F, at);
+                }
+                pl.pin_persist(0, 0, 0);
+            }
             dfree_all();
         }
         if (up->fini) up->fini(iu);
         if (dn->fini) dn->fini(idn);
+        if (io && on->fini) on->fini(io);
     }
 }
 
@@ -2759,6 +2828,109 @@ static void moe_dec_perf(const Plugin& pl, int64_t M, int iters, int pool_pct, i
                 48.0 * (us_fu - us_sep) * 1e-3, ys == yf ? "identical" : "DIFFERS");
     if (up->fini) up->fini(iu);
     if (dn->fini) dn->fini(idn);
+}
+
+/* --perfmoe2 M [iters] [pooled%] [rank] [layers] [wgs] [g]: MAINLOBE RADIANCE_MOE_PERSIST
+ * (mainlobe/MOE2.md). `layers` routed blocks of a decode step at M tokens (8 by default), each over
+ * its own expert planes and routing, so a pass streams from memory as the engine's 48 do and no
+ * layer finds the last one's experts in the 64 MB cache; timed back to back as the seven separate
+ * launches, moe_dec's pair, the persistent pair (mode 1) and moe_dec_one (mode 2), each over every
+ * layer, then each output checked against the separate one. `wgs` and `g` pin the persistent
+ * workgroups and the column tiles of a down chunk (0: the launchers' rules). With --cold each pass
+ * of the layers is timed alone after a flush. */
+static void moe2_perf(const Plugin& pl, int64_t M, int iters, int pool_pct, int rank, int layers,
+                      int wgs, int g) {
+    if (iters <= 0) iters = 20;
+    if (layers <= 0) layers = 8;
+    const RadKernelInfo* up = find(pl, "moe_dec_up_w4nl64");
+    const RadKernelInfo* dn = find(pl, "moe_dec_down_w4nl64");
+    const RadKernelInfo* on = find(pl, "moe_dec_one_w4nl64");
+    if (!up || !dn || !pl.pin_persist) {
+        std::printf("--perfmoe2: rows moe_dec_*_w4nl64 or the RADIANCE_MOE_PERSIST pin absent\n");
+        return;
+    }
+    std::vector<MdBlock> B((size_t)layers);
+    for (int l = 0; l < layers; ++l)
+        if (!B[(size_t)l].make(M, rank, 0, true, pool_pct, 0x9E3779B97F4A7C15ull + 7919ull * (uint64_t)l)) {
+            std::printf("--perfmoe2: allocation failed at layer %d\n", l);
+            return;
+        }
+    void* iu = md_instance(up, B[0], true);
+    void* idn = md_instance(dn, B[0], false);
+    void* io = on ? md_instance_one(on, B[0]) : nullptr;
+    MdOut S, F;
+    S.make(B[0]);
+    F.make(B[0]);
+    std::vector<MdChains> C((size_t)layers);
+    for (int l = 0; l < layers; ++l)
+        if (!iu || !idn || !C[(size_t)l].make(pl, B[(size_t)l], S, F, iu, idn, io)) {
+            std::printf("--perfmoe2: a row, an instance or a launch's scratch is missing\n");
+            return;
+        }
+    const bool one = io && C[0].have_one;
+    /* The weight bytes a pass reads: each layer's routed experts' codes and scales, the shared
+     * linears; and the distinct experts a layer routes to. */
+    double wb = 0.0, used_all = 0.0;
+    for (const MdBlock& b : B) {
+        int64_t used[2] = { 0, 0 };
+        for (int64_t e = 0; e < b.nreg; ++e) used[e & 1] += b.off[(size_t)e + 1] > b.off[(size_t)e];
+        for (int q = 0; q < 2; ++q)
+            wb += (double)used[q] * (double)(2 * b.ff[q] * b.n + b.n * b.ff[q]) * (0.5 + 1.0 / 64.0);
+        wb += (double)(2 * b.nsh * b.n + b.n * b.nsh) * (1.0 + 2.0 / 128.0);
+        used_all += (double)(used[0] + used[1]);
+    }
+    std::printf("moe2 at M=%lld (rank %d's widths: classes %lld/%lld, shared %lld), %d layers of %lld "
+                "routed rows over %lld experts, %.1f distinct a layer, %lld pooled in layer 0, "
+                "%.1f MB a pass, %d passes each, %s, persistent workgroups %s, column tiles %s\n",
+                (long long)M, rank, (long long)B[0].ff[0], (long long)B[0].ff[1],
+                (long long)B[0].nsh, layers, (long long)B[0].live, (long long)B[0].ne,
+                used_all / layers, (long long)B[0].pooled, wb * 1e-6, iters,
+                g_cold > 0 ? fmt("cold (%lld MiB, median)", (long long)(g_cold >> 20)).c_str()
+                           : "back to back",
+                wgs ? std::to_string(wgs).c_str() : "the rule", g ? std::to_string(g).c_str() : "the rule");
+    auto pass = [&](int arm) {
+        int rc = RAD_OK;
+        for (int l = 0; l < layers && rc == RAD_OK; ++l) {
+            const MdChains& c = C[(size_t)l];
+            const MdBlock& b = B[(size_t)l];
+            rc = arm == 0 ? c.run_sep(b, S) : arm == 3 ? c.run_one(b, F) : c.run_fused(b, F);
+        }
+        return rc;
+    };
+    const char* names[4] = { "separate (7 launches)", "moe_dec (2 launches)",
+                             "persistent pair (mode 1)", "moe_dec_one (mode 2)" };
+    double us[4] = { 0, 0, 0, 0 };
+    std::vector<uint16_t> ys((size_t)(M * B[0].n)), yf((size_t)(M * B[0].n));
+    for (int arm = 0; arm < 4; ++arm) {
+        if (arm == 3 && !one) continue;
+        pl.pin_persist(arm >= 2 ? arm - 1 : 0, wgs, g);
+        if (pass(arm) != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+            std::printf("  %-26s a launch failed\n", names[arm]);
+            pl.pin_persist(0, 0, 0);
+            continue;
+        }
+        us[arm] = st_time_us([&](int) { (void)pass(arm); }, iters, nullptr) / layers;
+        bool same = true;
+        if (arm > 0) {
+            st_memcpy(yf.data(), F.y, yf.size() * 2, hipMemcpyDeviceToHost);
+            same = yf == ys;
+        } else {
+            st_memcpy(ys.data(), S.y, ys.size() * 2, hipMemcpyDeviceToHost);
+        }
+        pl.pin_persist(0, 0, 0);
+        const double gbs = wb / layers / us[arm] * 1e-3;
+        if (arm < 2)
+            std::printf("  %-26s %8.2f us a layer  %7.1f GB/s of weights%s\n", names[arm], us[arm],
+                        gbs, arm ? (same ? "   output identical" : "   output DIFFERS") : "");
+        else
+            std::printf("  %-26s %8.2f us a layer  %7.1f GB/s   %+6.2f us (%+.1f%%) against moe_dec, "
+                        "%+.3f ms a 48-layer step   output %s\n", names[arm], us[arm], gbs,
+                        us[arm] - us[1], 100.0 * (us[arm] - us[1]) / us[1],
+                        48.0 * (us[arm] - us[1]) * 1e-3, same ? "identical" : "DIFFERS");
+    }
+    if (up->fini) up->fini(iu);
+    if (dn->fini) dn->fini(idn);
+    if (io && on->fini) on->fini(io);
 }
 
 /* Protected experts are sorted last, checked against a host stable sort. Their rows must follow
@@ -26831,10 +27003,12 @@ static void device_phase(const Plugin& pl) {
         qsa_qprep_case(pl);
         topk_scatter_case(pl);
         router_gemm_fused_case(pl);
-        /* MAINLOBE RADIANCE_MOE_FUSED: both rows run the one comparison. */
+        /* MAINLOBE RADIANCE_MOE_FUSED: both rows run the one comparison, and with them
+         * RADIANCE_MOE_PERSIST's forms (moe2), moe_dec_one among them. */
         {
             const bool want_up = sel("moe_dec_up_w4nl64"), want_dn = sel("moe_dec_down_w4nl64");
-            if (want_up || want_dn) moe_dec_case(pl);
+            const bool want_one = sel("moe_dec_one_w4nl64");
+            if (want_up || want_dn || want_one) moe_dec_case(pl);
         }
         scatter_protect_case(pl);
         moe_gather_case(pl);
@@ -27849,7 +28023,11 @@ static void usage(void) {
                 "             widths on TP2 rank 0 or 1, the seven separate launches against\n"
                 "             moe_dec_up and moe_dec_down, over every expert's own planes, pooled%%\n"
                 "             of them in pinned host memory; the outputs compared.\n"
-                "  --perfmoe16 M [iters] [experts] [top_k] [distinct]:  the bf16 expert GEMM at\n"
+                                "  --perfmoe2 M [iters] [pooled%%] [rank] [layers] [wgs] [g]:  MAINLOBE\n"
+                "             RADIANCE_MOE_PERSIST: `layers` (8) routed blocks of M tokens, each over\n"
+                "             its own experts, as the separate launches, moe_dec's pair, the persistent\n"
+                "             pair and moe_dec_one; wgs/g pin the persistent workgroups and column tiles\n"
+"  --perfmoe16 M [iters] [experts] [top_k] [distinct]:  the bf16 expert GEMM at\n"
                 "             Qwen3.8-Flash-Next's whole-expert widths (256 experts, top 10 by\n"
                 "             default), every form compared with the first; `distinct` weight\n"
                 "             planes back the table, and fewer than the experts is a cache-resident\n"
@@ -27943,6 +28121,8 @@ int main(int argc, char** argv) {
     int moe_pool = 0;
     long long md_m = 0;          /* MAINLOBE --perfmoedec */
     int md_it = 50, md_pool = 0, md_rank = 0;
+    long long m2_m = 0;          /* MAINLOBE --perfmoe2 */
+    int m2_it = 20, m2_pool = 0, m2_rank = 0, m2_layers = 8, m2_wgs = 0, m2_g = 0;
     int moe_it = 20;
     long long m16_m = 0, m16_e = 256, m16_k = 10, m16_d = 0;
     int m16_it = 20;
@@ -28063,6 +28243,18 @@ int main(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) md_pool = (int)std::strtol(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) md_rank = (int)std::strtol(argv[++i], nullptr, 0);
             if (md_m < 1 || md_m > 32 || md_pool < 0 || md_pool > 100 || md_rank < 0 || md_rank > 1) {
+                usage();
+                return 2;
+            }
+        } else if (!std::strcmp(argv[i], "--perfmoe2")) {
+            /* MAINLOBE moe2: the persistent forms against moe_dec's pair, over several layers. */
+            if (i + 1 >= argc) { usage(); return 2; }
+            m2_m = std::strtoll(argv[++i], nullptr, 0);
+            int* const v[6] = { &m2_it, &m2_pool, &m2_rank, &m2_layers, &m2_wgs, &m2_g };
+            for (int k = 0; k < 6 && i + 1 < argc && argv[i + 1][0] != 0x2d; ++k)
+                *v[k] = (int)std::strtol(argv[++i], nullptr, 0);
+            if (m2_m < 1 || m2_m > 32 || m2_pool < 0 || m2_pool > 100 || m2_rank < 0 || m2_rank > 1 ||
+                m2_layers < 1 || m2_layers > 48 || m2_wgs < 0 || m2_g < 0 || m2_g > 8) {
                 usage();
                 return 2;
             }
@@ -28294,6 +28486,16 @@ int main(int argc, char** argv) {
         dfree_all();
 #else
         skip("fused routed block timing", "built without HIP");
+#endif
+        return 0;
+    }
+    if (m2_m) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        moe2_perf(pl, m2_m, m2_it, m2_pool, m2_rank, m2_layers, m2_wgs, m2_g);
+        dfree_all();
+#else
+        skip("persistent routed block timing", "built without HIP");
 #endif
         return 0;
     }
