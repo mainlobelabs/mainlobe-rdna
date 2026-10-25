@@ -41,6 +41,15 @@
 #include <vector>
 
 extern "C" int r4d_gemm_fp8a8_nt_m16_split(int M, int K, int N, int* ck);
+extern "C" void r4d_moe_persist_pin(int mode, int wgs, int g);
+extern "C" int r4d_moe_dec_counters(void* inst, const unsigned int** ctr, uint32_t* words);
+extern "C" int r4d_rad_moe_dec_one_init(const RadParam*, int, int, int, void**);
+extern "C" int r4d_rad_moe_dec_one(const RadArgs*, RadStream);
+extern "C" int64_t r4d_rad_moe_dec_one_scratch(const RadArgs*);
+extern int emu_resident;
+extern int emu_jitter_us;
+extern const char* emu_last_kernel;
+extern int emu_kernel_log_n;
 
 namespace {
 
@@ -193,6 +202,7 @@ struct Case {
 struct Insts {
     void* up = nullptr;
     void* down = nullptr;
+    void* one = nullptr;      /* moe_dec_one's (RADIANCE_MOE_PERSIST=2) */
     void open(int top_k, int ffmax, int nmax) {
         std::vector<RadParam> pu = { pint("M", 32), pint("N", 2 * ffmax), pint("N_odd", 2 * ffmax),
                                      pint("top_k", top_k), pint("N_sh", 2 * ffmax),
@@ -203,11 +213,29 @@ struct Insts {
               "moe_dec_up's instance");
         check(r4d_rad_moe_dec_init(pd.data(), (int)pd.size(), 0, 1, &down) == RAD_OK && down,
               "moe_dec_down's instance");
+        std::vector<RadParam> po = pu;
+        po.push_back(pint("N_dn", nmax));
+        po.push_back(pint("K_sh", ffmax));
+        check(r4d_rad_moe_dec_one_init(po.data(), (int)po.size(), 0, 1, &one) == RAD_OK && one,
+              "moe_dec_one's instance");
     }
     void close() {
         r4d_rad_moe_dec_fini(up);
         r4d_rad_moe_dec_fini(down);
-        up = down = nullptr;
+        r4d_rad_moe_dec_fini(one);
+        up = down = one = nullptr;
+    }
+    /* Every counter word of both instances, the persistent forms' claim line included, at zero:
+     * what the next launch on them needs. */
+    bool zero() const {
+        for (void* i : { up, down, one }) {
+            const unsigned int* c = nullptr;
+            uint32_t w = 0;
+            if (r4d_moe_dec_counters(i, &c, &w) != RAD_OK || !c) return false;
+            for (uint32_t x = 0; x < w; ++x)
+                if (c[x] != 0u) return false;
+        }
+        return true;
     }
 };
 
@@ -220,7 +248,23 @@ std::string tag_of(const Case& c) {
     return b;
 }
 
-void run_case(const Case& c, Insts& inst) {
+/* One form of the pair: RADIANCE_MOE_PERSIST's mode (0 moe_dec's kernels), its pinned persistent
+ * workgroups and column tiles a down chunk (0 the launchers' rules), and how many emulated blocks
+ * run at once (0 one at a time). */
+struct Form {
+    int mode, wgs, g, resident;
+};
+std::string form_tag(const Form& f) {
+    if (f.mode == 0) return "";
+    char b[96];
+    std::snprintf(b, sizeof b, " [persist %d%s, %s workgroups, %s column tiles%s]", f.mode,
+                  f.mode == 2 ? " (moe_dec_one)" : "",
+                  f.wgs ? std::to_string(f.wgs).c_str() : "rule", f.g ? std::to_string(f.g).c_str() : "rule",
+                  f.resident > 1 ? ", 16 at once" : "");
+    return b;
+}
+
+void run_case(const Case& c, Insts& inst, const std::vector<Form>& forms) {
     const std::string tag = tag_of(c);
     const int M = c.M, n = c.n, ne = c.ne, k = c.k, T = M * k;
     const int ff = std::max(c.ff0, c.ff1), nsh = c.nsh;
@@ -384,21 +428,27 @@ void run_case(const Case& c, Insts& inst) {
         check(ga.run(r4d_rad_moe_gather) == RAD_OK, tag + ": separate: the gather");
     }
 
-    /* ---- the two launches */
-    Plane<uint16_t> egu_f, edn_f, y_f, sout_f;
-    Plane<uint8_t> effq_f, sq_f;
-    Plane<float> effs_f, ss_f;
-    egu_f.init(T, 2 * ff, 2 * ff + 16, G, kSent16);
-    effq_f.init(T, ff, ff + 32, G, kSent8);
-    effs_f.init(T, ff / 128, ff / 128 + 2, G, kSentF);
-    edn_f.init(T, n, n + 8, G, kSent16);
-    sq_f.init(M, nsh, nsh + 32, G, kSent8);
-    ss_f.init(M, nsh / 128, nsh / 128 + 2, G, kSentF);
-    y_f.init(M, n, n + 8, G, kSent16);
-    sout_f.init(M, n, n + 8, G, kSent16);
+    /* ---- the two launches, in each form: moe_dec's own kernels, then RADIANCE_MOE_PERSIST's
+     * persistent ones (the grid the rule sizes, then narrow grids that claim most items, at one, two
+     * and four column tiles a down chunk, one block at a time and 16 at once with jittered starts) */
     int ck = 0;
     const int nz = r4d_gemm_fp8a8_nt_m16_split(M, n, 2 * nsh, &ck);
-    {
+    auto fused = [&](const Form& f) {
+        const std::string at = tag + form_tag(f);
+        Plane<uint16_t> egu_f, edn_f, y_f, sout_f;
+        Plane<uint8_t> effq_f, sq_f;
+        Plane<float> effs_f, ss_f;
+        egu_f.init(T, 2 * ff, 2 * ff + 16, G, kSent16);
+        effq_f.init(T, ff, ff + 32, G, kSent8);
+        effs_f.init(T, ff / 128, ff / 128 + 2, G, kSentF);
+        edn_f.init(T, n, n + 8, G, kSent16);
+        sq_f.init(M, nsh, nsh + 32, G, kSent8);
+        ss_f.init(M, nsh / 128, nsh / 128 + 2, G, kSentF);
+        y_f.init(M, n, n + 8, G, kSent16);
+        sout_f.init(M, n, n + 8, G, kSent16);
+        r4d_moe_persist_pin(f.mode, f.wgs, f.g);
+        emu_resident = f.resident;
+        emu_jitter_us = f.resident > 1 ? 40 : 0;
         Call up;
         up.t = { ten(aq.data(), RAD_F8E4M3, { M, n }, { n, 1 }),
                  ten(as.data(), RAD_F32, { M, n / 128 }, { n / 128, 1 }), gu[0].w(), gu[0].s(),
@@ -417,10 +467,35 @@ void run_case(const Case& c, Insts& inst) {
                  pint("N_sh", 2 * nsh), pstr("sh_dtype", "i8a8") };
         up.instance = inst.up;
         up.size_scratch(r4d_rad_moe_dec_up_scratch);
-        check(up.run(r4d_rad_moe_dec_up) == RAD_OK, tag + ": moe_dec_up");
-
-        for (int r = live; r < T; ++r)
-            std::memcpy(&edn_f.at(r, 0), &prot[(size_t)(r - live) * n], (size_t)n * 2);
+        emu_kernel_log_n = 0;
+        const char* kup = "";
+        if (f.mode == 2) {
+            /* the one launch: the protected rows are written before it, as their GEMMs run ahead
+             * of it in the block */
+            for (int r = live; r < T; ++r)
+                std::memcpy(&edn_f.at(r, 0), &prot[(size_t)(r - live) * n], (size_t)n * 2);
+            Call one;
+            one.t = up.t;
+            one.t.insert(one.t.end(),
+                         { dn[0].w(), dn[0].s(), dn[1].w(), dn[1].s(),
+                           ten(ew.data(), RAD_BF16, { M, k }, { k, 1 }),
+                           ten(edn_f.data(), RAD_BF16, { T, n }, { edn_f.ld, 1 }),
+                           ten(y_f.data(), RAD_BF16, { M, n }, { y_f.ld, 1 }), sdn_w.tw(), sdn_w.ts(),
+                           ten(sg.data(), RAD_BF16, { M, 1 }, { 1, 1 }),
+                           ten(sout_f.data(), RAD_BF16, { M, n }, { sout_f.ld, 1 }) });
+            one.p = up.p;
+            one.p.insert(one.p.end(), { pint("N_dn", n), pint("K_dn", c.ff0), pint("K_dn_odd", c.ff1),
+                                        pint("K_sh", nsh), pstr("act", "sigmoid") });
+            one.instance = inst.one;
+            one.size_scratch(r4d_rad_moe_dec_one_scratch);
+            check(one.run(r4d_rad_moe_dec_one) == RAD_OK, at + ": moe_dec_one");
+            kup = emu_last_kernel;
+        } else {
+            check(up.run(r4d_rad_moe_dec_up) == RAD_OK, at + ": moe_dec_up");
+            kup = emu_last_kernel;
+            for (int r = live; r < T; ++r)
+                std::memcpy(&edn_f.at(r, 0), &prot[(size_t)(r - live) * n], (size_t)n * 2);
+        }
 
         Call dw;
         dw.t = { ten(effq_f.data(), RAD_F8E4M3, { T, ff }, { effq_f.ld, 1 }),
@@ -439,80 +514,99 @@ void run_case(const Case& c, Insts& inst) {
                  pint("N_odd", n), pint("K_odd", c.ff1), pint("K_sh", nsh),
                  pstr("sh_dtype", "i8a8"), pstr("act", "sigmoid") };
         dw.instance = inst.down;
-        check(dw.run(r4d_rad_moe_dec_down) == RAD_OK, tag + ": moe_dec_down");
-    }
-
-    /* ---- compare */
-    auto in_class = [&](int r, int col, int width, int part) {
-        /* column `col` of a part `width` wide lies within row r's class */
-        const int q = cls[(size_t)r];
-        return q >= 0 && col - part * width < ffc[q] && col >= part * width;
-    };
-    size_t d_gu = 0, d_q = 0, d_s = 0;
-    for (int r = 0; r < live; ++r) {
-        const int q = cls[(size_t)r];
-        for (int part = 0; part < 2; ++part)
-            for (int j = 0; j < ffc[q]; ++j)
-                d_gu += egu_f.at(r, part * ff + j) != egu_u.at(r, part * ff + j);
-        for (int j = 0; j < ffc[q]; ++j) d_q += effq_f.at(r, j) != effq_u.at(r, j);
-        for (int g = 0; g < ffc[q] / 128; ++g) d_s += effs_f.at(r, g) != effs_u.at(r, g);
-    }
-    check(d_gu == 0, tag + ": gate_up == moe_gemm_w4a8's, " + std::to_string(d_gu) + " differ");
-    check(d_q == 0, tag + ": the routed codes == gated_had_quant_fp8's, " + std::to_string(d_q) +
-                        " differ");
-    check(d_s == 0, tag + ": the routed scales == gated_had_quant_fp8's, " + std::to_string(d_s) +
-                        " differ");
-    check(untouched(egu_f, kSent16,
-                    [&](int r, int col) { return r < live && (in_class(r, col, ff, 0) ||
-                                                              in_class(r, col, ff, 1)); }),
-          tag + ": gate_up past each row's class, the protected rows, the padding and the guard "
-                "rows are left alone");
-    check(untouched(effq_f, kSent8, [&](int r, int col) { return r < live && in_class(r, col, ff, 0); }),
-          tag + ": the routed codes: only the live rows' class widths written");
-    check(untouched(effs_f, kSentF,
-                    [&](int r, int g) { return r < live && g < ffc[cls[(size_t)r]] / 128; }),
-          tag + ": the routed scales: only the live rows' groups written");
-
-    size_t d_sq = 0, d_ss = 0;
-    for (int r = 0; r < M; ++r) {
-        for (int j = 0; j < nsh; ++j) d_sq += sq_f.at(r, j) != sq_u.at(r, j);
-        for (int g = 0; g < nsh / 128; ++g) d_ss += ss_f.at(r, g) != ss_u.at(r, g);
-    }
-    check(d_sq == 0 && d_ss == 0,
-          tag + ": the shared codes and scales == gemm_i8a8_nt_m16 (" + std::to_string(nz) +
-              " K slices) then gated_quant_fp8's, " + std::to_string(d_sq) + " codes and " +
-              std::to_string(d_ss) + " scales differ");
-    check(untouched(sq_f, kSent8) && untouched(ss_f, kSentF),
-          tag + ": the shared codes' padding and guard rows are left alone");
-
-    size_t d_dn = 0, d_pr = 0;
-    for (int r = 0; r < live; ++r)
-        for (int j = 0; j < n; ++j) d_dn += edn_f.at(r, j) != edn_u.at(r, j);
-    for (int r = live; r < T; ++r)
-        for (int j = 0; j < n; ++j) d_pr += edn_f.at(r, j) != prot[(size_t)(r - live) * n + j];
-    check(d_dn == 0, tag + ": the routed down rows == moe_gemm_w4a8's, " + std::to_string(d_dn) +
-                         " differ");
-    check(d_pr == 0, tag + ": the protected rows come back as written, " + std::to_string(d_pr) +
-                         " differ");
-    check(untouched(edn_f, kSent16), tag + ": the down rows' padding and guard rows are left alone");
-
-    size_t d_sh = 0, d_y = 0, nzy = 0;
-    for (int r = 0; r < M; ++r)
-        for (int j = 0; j < n; ++j) {
-            d_sh += sout_f.at(r, j) != sout_u[(size_t)r * n + j];
-            d_y += y_f.at(r, j) != y_u.at(r, j);
-            nzy += (y_f.at(r, j) & 0x7fffu) != 0;
+        const char* kdn = "";
+        if (f.mode != 2) {
+            check(dw.run(r4d_rad_moe_dec_down) == RAD_OK, at + ": moe_dec_down");
+            kdn = emu_last_kernel;
         }
-    check(d_sh == 0, tag + ": the shared down == gemm_i8a8_nt_m16's, " + std::to_string(d_sh) +
-                         " differ");
-    check(d_y == 0, tag + ": the block's output == moe_gather's, " + std::to_string(d_y) +
-                        " differ");
-    check(nzy > (size_t)M * n / 2, tag + ": the output is mostly nonzero");
-    check(untouched(sout_f, kSent16) && untouched(y_f, kSent16),
-          tag + ": the shared down's and the output's padding and guard rows are left alone");
+        emu_resident = 0;
+        emu_jitter_us = 0;
+        r4d_moe_persist_pin(0, 0, 0);
+        /* the form ran its own kernels */
+        const bool persist = f.mode >= 1;
+        if (f.mode == 2)
+            check(!std::strcmp(kup, "moe_persist_one_kernel") && emu_kernel_log_n == 1,
+                  at + ": the one launch ran " + kup);
+        else
+            check(!std::strcmp(kup, persist ? "moe_persist_up_kernel" : "moe_dec_up_kernel") &&
+                      !std::strcmp(kdn, persist ? "moe_persist_down_kernel" : "moe_dec_down_kernel"),
+                  at + ": the launches ran " + kup + " and " + kdn);
+        check(inst.zero(), at + ": every arrival and claim counter is back at zero");
+
+        /* ---- compare */
+        auto in_class = [&](int r, int col, int width, int part) {
+            /* column `col` of a part `width` wide lies within row r's class */
+            const int q = cls[(size_t)r];
+            return q >= 0 && col - part * width < ffc[q] && col >= part * width;
+        };
+        size_t d_gu = 0, d_q = 0, d_s = 0;
+        for (int r = 0; r < live; ++r) {
+            const int q = cls[(size_t)r];
+            for (int part = 0; part < 2; ++part)
+                for (int j = 0; j < ffc[q]; ++j)
+                    d_gu += egu_f.at(r, part * ff + j) != egu_u.at(r, part * ff + j);
+            for (int j = 0; j < ffc[q]; ++j) d_q += effq_f.at(r, j) != effq_u.at(r, j);
+            for (int g = 0; g < ffc[q] / 128; ++g) d_s += effs_f.at(r, g) != effs_u.at(r, g);
+        }
+        check(d_gu == 0, at + ": gate_up == moe_gemm_w4a8's, " + std::to_string(d_gu) + " differ");
+        check(d_q == 0, at + ": the routed codes == gated_had_quant_fp8's, " + std::to_string(d_q) +
+                            " differ");
+        check(d_s == 0, at + ": the routed scales == gated_had_quant_fp8's, " + std::to_string(d_s) +
+                            " differ");
+        check(untouched(egu_f, kSent16,
+                        [&](int r, int col) { return r < live && (in_class(r, col, ff, 0) ||
+                                                                  in_class(r, col, ff, 1)); }),
+              at + ": gate_up past each row's class, the protected rows, the padding and the guard "
+                   "rows are left alone");
+        check(untouched(effq_f, kSent8, [&](int r, int col) { return r < live && in_class(r, col, ff, 0); }),
+              at + ": the routed codes: only the live rows' class widths written");
+        check(untouched(effs_f, kSentF,
+                        [&](int r, int g) { return r < live && g < ffc[cls[(size_t)r]] / 128; }),
+              at + ": the routed scales: only the live rows' groups written");
+
+        size_t d_sq = 0, d_ss = 0;
+        for (int r = 0; r < M; ++r) {
+            for (int j = 0; j < nsh; ++j) d_sq += sq_f.at(r, j) != sq_u.at(r, j);
+            for (int g = 0; g < nsh / 128; ++g) d_ss += ss_f.at(r, g) != ss_u.at(r, g);
+        }
+        check(d_sq == 0 && d_ss == 0,
+              at + ": the shared codes and scales == gemm_i8a8_nt_m16 (" + std::to_string(nz) +
+                  " K slices) then gated_quant_fp8's, " + std::to_string(d_sq) + " codes and " +
+                  std::to_string(d_ss) + " scales differ");
+        check(untouched(sq_f, kSent8) && untouched(ss_f, kSentF),
+              at + ": the shared codes' padding and guard rows are left alone");
+
+        size_t d_dn = 0, d_pr = 0;
+        for (int r = 0; r < live; ++r)
+            for (int j = 0; j < n; ++j) d_dn += edn_f.at(r, j) != edn_u.at(r, j);
+        for (int r = live; r < T; ++r)
+            for (int j = 0; j < n; ++j) d_pr += edn_f.at(r, j) != prot[(size_t)(r - live) * n + j];
+        check(d_dn == 0, at + ": the routed down rows == moe_gemm_w4a8's, " + std::to_string(d_dn) +
+                             " differ");
+        check(d_pr == 0, at + ": the protected rows come back as written, " + std::to_string(d_pr) +
+                             " differ");
+        check(untouched(edn_f, kSent16), at + ": the down rows' padding and guard rows are left alone");
+
+        size_t d_sh = 0, d_y = 0, nzy = 0;
+        for (int r = 0; r < M; ++r)
+            for (int j = 0; j < n; ++j) {
+                d_sh += sout_f.at(r, j) != sout_u[(size_t)r * n + j];
+                d_y += y_f.at(r, j) != y_u.at(r, j);
+                nzy += (y_f.at(r, j) & 0x7fffu) != 0;
+            }
+        check(d_sh == 0, at + ": the shared down == gemm_i8a8_nt_m16's, " + std::to_string(d_sh) +
+                             " differ");
+        check(d_y == 0, at + ": the block's output == moe_gather's, " + std::to_string(d_y) +
+                            " differ");
+        check(nzy > (size_t)M * n / 2, at + ": the output is mostly nonzero");
+        check(untouched(sout_f, kSent16) && untouched(y_f, kSent16),
+              at + ": the shared down's and the output's padding and guard rows are left alone");
+    };
+    int maxrun_ = maxrun, crossing_ = crossing;
+    for (const Form& f : forms) fused(f);
     std::printf("  %-90s live %3d of %3d rows, longest run %2d, %2d runs across windows, shared "
-                "K slices %d: %s\n", tag.c_str(), live, T, maxrun, crossing, nz,
-                fails ? "(failures so far)" : "ok");
+                "K slices %d, %zu forms: %s\n", tag.c_str(), live, T, maxrun_, crossing_, nz,
+                forms.size(), fails ? "(failures so far)" : "ok");
 }
 
 /* ---- the refusals: each launch is otherwise valid, so the named check is what refuses. */
@@ -616,14 +710,25 @@ int main(int argc, char** argv) {
     const bool sweep = argc > 1 && std::strcmp(argv[1], "sweep") == 0;
     Insts inst;
     inst.open(10, 384, 2560);
+    /* moe_dec's kernels; then RADIANCE_MOE_PERSIST=1 at the rules' grid, at five workgroups and
+     * one column tile a chunk (most items claimed), at seven with four column tiles and 16 blocks
+     * at once, jittered (claims racing, arrivals out of order). */
+    const std::vector<Form> forms = { { 0, 0, 0, 0 }, { 1, 0, 0, 0 }, { 1, 5, 1, 0 },
+                                      { 1, 7, 4, 16 }, { 2, 0, 0, 0 }, { 2, 5, 1, 16 },
+                                      { 2, 9, 2, 16 }, { 2, 16, 0, 16 } };
+    /* Every case takes moe_dec's kernels and each mode at the rules' grid; every other case (and
+     * the last, whose short gate_up list makes the one launch's down items wait) every form. */
+    const std::vector<Form> some = { forms[0], forms[1], forms[4] };
     if (sweep) {
         /* Every row count of the band at Flash-Next's routing, alternating the two ranks' slices,
          * the three routings, and protected experts every third. */
+        const std::vector<Form> sf = { { 0, 0, 0, 0 }, { 1, 0, 0, 0 }, { 1, 3, 2, 16 },
+                                       { 2, 6, 0, 16 } };
         for (int M = 1; M <= 32; ++M) {
             const bool r1 = M % 2 == 0;
             const Case c{ M, 256, 512, 10, r1 ? 256 : 384, r1 ? 384 : 256, r1 ? 256 : 384, M % 3,
                           M % 3 == 0 ? "3,90,200,511" : nullptr };
-            run_case(c, inst);
+            run_case(c, inst, sf);
         }
     } else {
         const Case cases[] = {
@@ -640,8 +745,12 @@ int main(int argc, char** argv) {
             { 32, 256,  32,     4,    384, 256, 384,   2,   nullptr },          /* 32-row runs */
             { 31, 256,  512,    10,   256, 384, 256,   1,   nullptr },
             { 32, 256,  512,    10,   384, 256, 384,   2,   "0,7,8,100,101,200,300,511" },
+            /* one routed row, 48 short gate_up items behind 36 shared ones: with 16 workgroups at
+             * once the one launch's down items are drawn while their groups still run (waits) */
+            { 1,  2560, 2,      1,    384, 256, 384,   0,   nullptr },
         };
-        for (const Case& c : cases) run_case(c, inst);
+        const int nc = (int)(sizeof cases / sizeof cases[0]);
+        for (int i = 0; i < nc; ++i) run_case(cases[i], inst, i % 2 == 0 || i == nc - 1 ? forms : some);
         refusals(inst);
     }
     inst.close();

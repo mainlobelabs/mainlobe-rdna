@@ -397,7 +397,8 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
                 ${R4D_DIR}/r4d_mhc.hip ${R4D_DIR}/r4d_fp8_f32scale.hip ${R4D_DIR}/r4d_kda.hip
                 ${R4D_DIR}/r4d_moe_mxfp4.hip ${R4D_DIR}/r4d_mla.hip ${R4D_DIR}/r4d_quant_act_fp8.hip
                 ${R4D_DIR}/r4d_spec_sample_f32.hip ${R4D_DIR}/r4d_gemm_fp8a8.hip
-                ${R4D_DIR}/r4d_model_bf16.hip ${R4D_DIR}/r4d_moe.hip ${R4D_DIR}/r4d_hc_bf16.hip ${R4D_DIR}/r4d_rowtopk_bf16.hip ${R4D_DIR}/r4d_sample_stages_f32.hip ${R4D_DIR}/r4d_moe_dec.hip ${R4D_DIR}/r4d_fused_quant_fp8.hip)
+                ${R4D_DIR}/r4d_model_bf16.hip ${R4D_DIR}/r4d_moe.hip ${R4D_DIR}/r4d_hc_bf16.hip ${R4D_DIR}/r4d_rowtopk_bf16.hip ${R4D_DIR}/r4d_sample_stages_f32.hip ${R4D_DIR}/r4d_moe_dec.hip ${R4D_DIR}/r4d_fused_quant_fp8.hip
+                ${R4D_DIR}/r4d_moe_persist.hip)
 # spec: MAINLOBE's sampled drafts (draft_sample, sample_pick_spec) against core/sample/spec_ref.cpp.
 # argemm: MAINLOBE's ar_gemm_hc_write (the int8 narrow tile with the all-reduce + hc write
 # epilogue) on two emulated ranks, against the unfused chain and its f32 model.
@@ -525,6 +526,9 @@ if(R4D_EMU_BUILT)
   # QSA selection at serving sizes, seeded: about 15 s.
   add_test(NAME r4d_emu_qsa_sweep COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_qsa sweep 100)
   set_tests_properties(r4d_emu_qsa_sweep PROPERTIES LABELS "r4d_emu;slow" TIMEOUT 900)
+  # MAINLOBE moe2: moe_dec's pair and RADIANCE_MOE_PERSIST's forms, some with 16 blocks at once
+  # (about a minute alone): room past the default budget for a loaded builder.
+  set_tests_properties(r4d_emu_moedec PROPERTIES TIMEOUT 600)
   # MAINLOBE: moe_dec_up and moe_dec_down at every row count of their band (1 to 32) at
   # Flash-Next's 512 experts and top-10: about a minute and a half.
   add_test(NAME r4d_emu_moedec_sweep COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_moedec sweep)
@@ -552,6 +556,13 @@ if(RAD_HIP_FOUND AND TARGET libr4d)
       LABELS "r4d_isa"
       TIMEOUT ${RAD_TEST_TIMEOUT}
       ENVIRONMENT "BUILD=${R4D_SPIN_BUILD};ROCM=${R4D_SPIN_ROCM};ISA_OUT=${CMAKE_CURRENT_BINARY_DIR}/r4d_isa")
+    # MAINLOBE RADIANCE_MOE_PERSIST=2: moe_dec_one's waits (its down items on their tiles' groups).
+    add_test(NAME r4d_isa_spin_moe_one
+             COMMAND sh ${CMAKE_SOURCE_DIR}/libr4d/isa/spin.sh r4d_moe_persist moe_persist_one)
+    set_tests_properties(r4d_isa_spin_moe_one PROPERTIES
+      LABELS "r4d_isa"
+      TIMEOUT ${RAD_TEST_TIMEOUT}
+      ENVIRONMENT "BUILD=${R4D_SPIN_BUILD};ROCM=${R4D_SPIN_ROCM};ISA_OUT=${CMAKE_CURRENT_BINARY_DIR}/r4d_isa_moe")
   endif()
 endif()
 
