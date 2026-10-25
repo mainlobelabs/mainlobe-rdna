@@ -27,11 +27,20 @@
  * start delayed at random so tickets are drawn out of grid order: the roles then really wait on
  * each other, through real atomics, with most of a tiled read's grid not resident, which is the
  * deadlock argument (a wait is only on smaller tickets) under test. What the emulator cannot show
- * is the card's own behaviour under that load: caches, the memory pipeline, the clock. */
+ * is the card's own behaviour under that load: caches, the memory pipeline, the clock.
+ *
+ * MAINLOBE hcnorm (check_late): the norm off the critical path (RADIANCE_HC_LATE_NORM, through
+ * r4d_hc_read_pin_late) is not byte-identical to the default, so it is held to a bound instead: d
+ * (read back from the scratch), the gains and x of the late forms and of the default forms against
+ * an f64 model of the read (libr4d/r4d_hc_bound.h), on inputs whose streams and rows differ in
+ * magnitude, with the largest differences between the two printed. The late forms (split launches,
+ * the one launch at each width, RADIANCE_HC_AUTO=1) must agree with one another byte for byte, as
+ * the default forms do. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
 #include "r4d_plugin.h"
 #include "r4d_hc_fp8.h"
+#include "r4d_hc_bound.h"
 
 #include <cmath>
 #include <cstdint>
@@ -41,16 +50,21 @@
 #include <string>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 /* The emulator's count of grids run and the last kernel's name (emu/emu.cpp), to tell which form a
  * launch took: the one launch is a single grid of hc_one_*, the split launches two or four. */
 extern int emu_grids;
 extern const char* emu_last_kernel;
+extern const char* emu_kernel_log[16];
+extern int emu_kernel_log_n;
 extern int emu_resident;
 extern int emu_jitter_us;
 /* RADIANCE_HC_AUTO's rule, set in place of the environment (r4d_hc_bf16.hip, MAINLOBE hcfast). */
 extern "C" void r4d_hc_read_pin_auto(const char* spec);
+/* RADIANCE_HC_LATE_NORM, likewise (MAINLOBE hcnorm): 1 on, 0 off, -1 the environment. */
+extern "C" void r4d_hc_read_pin_late(int on);
 
 namespace {
 
@@ -84,6 +98,7 @@ struct Outputs {
     std::vector<uint16_t> x, inj;
     std::vector<uint8_t>  q, rq;
     std::vector<float>    qs, rqs;
+    std::vector<uint16_t> d;     /* the scratch's d, [rows, lowrank] */
 };
 
 /* A buffer flush against an inaccessible page: after its last byte, or (g_guard_before) before
@@ -132,19 +147,28 @@ std::vector<uint8_t> plane(long long rows, long long K, long long G, long long l
     return b;
 }
 
-Inputs make_inputs(const Case& c) {
+/* `spread`: the streams' magnitudes 1/8, 2, 1/2 and 8 (cycling) and row r's 1 + r/2, so the
+ * streams' scales differ 64-fold: a scale applied to the wrong stream, row or element shows. And
+ * larger inject weights (below). */
+Inputs make_inputs(const Case& c, bool spread = false) {
     const long long HN = c.hc * c.n, hp = HN + c.hpad;
+    static const float kMag[4] = { 0.125f, 2.0f, 0.5f, 8.0f };
     Inputs in;
     in.h.assign((size_t)(c.rows * hp), kPoison16);
     for (long long r = 0; r < c.rows; ++r)
-        for (long long j = 0; j < HN; ++j)
-            in.h[(size_t)(r * hp + j)] = to_bf((float)((int)(rnd() % 2001) - 1000) / 400.0f);
+        for (long long j = 0; j < HN; ++j) {
+            const float m = spread ? kMag[(j / c.n) % 4] * (1.0f + 0.5f * (float)r) : 1.0f;
+            in.h[(size_t)(r * hp + j)] = to_bf(m * (float)((int)(rnd() % 2001) - 1000) / 400.0f);
+        }
     in.w.resize((size_t)HN);
     for (auto& v : in.w) v = (float)((int)(rnd() % 201) - 100) / 1000.0f;
     in.down = plane(c.lr, HN, r4d_hc8::down_group(HN), r4d_hc8::row_bytes(HN, r4d_hc8::down_group(HN)));
     in.up   = plane(HN, c.lr, r4d_hc8::up_group(c.lr), r4d_hc8::row_bytes(c.lr, r4d_hc8::up_group(c.lr)));
     in.injw.resize((size_t)(c.hc * HN));
-    for (auto& v : in.injw) v = to_bf((float)((int)(rnd() % 201) - 100) / 50000.0f);
+    /* Spread, the inject weights 50x as large: the gains then span most of (0, 2) instead of
+     * rounding to the same few bf16 values near 1, so their bound is tested too. */
+    const float iscale = spread ? 1.0f / 1000.0f : 1.0f / 50000.0f;
+    for (auto& v : in.injw) v = to_bf((float)((int)(rnd() % 201) - 100) * iscale);
     return in;
 }
 
@@ -174,9 +198,9 @@ RadParam pstr(const char* k, const char* v) { RadParam p{}; p.key = k; p.kind = 
 
 /* One hc_read through the entry point. `stream` non-null, so the counter blocks exist; the
  * emulator's launches are synchronous. Returns the entry point's status; `grids` and `kernel` say
- * how many grids it ran and the last one's name. */
+ * how many grids it ran and the last one's name, `kernels` every one's (comma-separated). */
 int grids = 0;
-std::string kernel;
+std::string kernel, kernels;
 int run(const Case& c, Inputs& in, int launch, int upw, Outputs& o, int ugate = 0) {
     const long long n = c.n, hc = c.hc, lr = c.lr, M = c.rows, HN = hc * n;
     const long long hp = HN + c.hpad, xp = n + c.xpad, nkb = n / 128;
@@ -220,10 +244,17 @@ int run(const Case& c, Inputs& in, int launch, int upw, Outputs& o, int ugate = 
     a.scratch = scratch.p;
     a.scratch_bytes = need;
     const int g0 = emu_grids;
+    emu_kernel_log_n = 0;
     const int rc = r4d_rad_hc_read(&a, (RadStream)(uintptr_t)0x1000);
     grids = emu_grids - g0;
     kernel = emu_last_kernel ? emu_last_kernel : "";
+    kernels.clear();
+    for (int i = 0; i < emu_kernel_log_n && i < 16; ++i)
+        kernels += std::string(i ? "," : "") + emu_kernel_log[i];
     gx.to(o.x); ginj.to(o.inj); gq.to(o.q); gqs.to(o.qs); grq.to(o.rq); grqs.to(o.rqs);
+    /* d is the scratch's first region, [band, lowrank] bf16; this read's rows lead it. */
+    o.d.assign((size_t)(M * lr), 0);
+    std::memcpy(o.d.data(), scratch.p, o.d.size() * sizeof(uint16_t));
     return rc;
 }
 
@@ -478,14 +509,17 @@ void check(const Case& c, std::initializer_list<int> upws, bool model = true) {
 }
 
 /* RADIANCE_HC_AUTO (r4d_hc_read_pin_auto): the form each row count takes, byte-identical to the
- * split launches either way. The built-in rule: the fast form below 8 rows, the one launch's tiles
- * to 64, the split launches past it. A rule of the caller's, then a malformed one (off). */
+ * split launches either way. The built-in rule, the measured table (MAINLOBE hcnorm): the one
+ * launch at `upw` 2 at 1-2 rows, the split launches at 3-7, the one launch's tiles at 8-64, the
+ * split launches past it. A rule of the caller's, then a malformed one (off). */
 void check_auto() {
     struct Want { const char* rule; long long rows; const char* kernel; int grids; };
     const Want ws[] = {
-        { "1", 1, "hc_one_fast_kernel", 1 },  { "1", 4, "hc_one_fast_kernel", 1 },
-        { "1", 7, "hc_one_fast_kernel", 1 },  { "1", 8, "hc_one_tile_kernel", 1 },
-        { "1", 32, "hc_one_tile_kernel", 1 }, { "1", 65, "", 2 },
+        { "1", 1, "hc_one_row_kernel<2", 1 },  { "1", 2, "hc_one_row_kernel<2", 1 },
+        { "1", 3, "", 2 },                      { "1", 4, "", 2 },
+        { "1", 7, "", 2 },                      { "1", 8, "hc_one_tile_kernel", 1 },
+        { "1", 32, "hc_one_tile_kernel", 1 },   { "1", 65, "", 2 },
+        { "1-7:2", 4, "hc_one_fast_kernel", 1 },
         { "1:1/2,2-7:2,8-64:0", 1, "hc_one_row_kernel", 1 },
         { "1:1/2,2-7:2,8-64:0", 3, "hc_one_fast_kernel", 1 },
         { "1:1/2,2-7:2,8-64:0", 8, "", 4 },
@@ -518,10 +552,171 @@ void check_auto() {
     }
 }
 
+/* Every output a late form writes, d included, byte for byte. */
+std::string diff_all(const Outputs& a, const Outputs& b) {
+    std::string bad = diff(a, b);
+    if (a.d != b.d) bad += " d";
+    return bad;
+}
+
+bool has(const std::string& s, const char* t) { return s.find(t) != std::string::npos; }
+
+/* MAINLOBE hcnorm: the norm off the critical path on one read (see the header). */
+void check_late(const Case& c) {
+    const long long n = c.n, hc = c.hc, lr = c.lr, HN = hc * n, M = c.rows;
+    const long long hp = HN + c.hpad, xp = n + c.xpad;
+    const bool tiled = M >= 8;
+    std::printf("late case %s: n %lld, hc %lld, lowrank %lld, %lld rows\n", c.what, n, hc, lr, M);
+    Inputs in = make_inputs(c, true);
+    auto fail = [&](const std::string& what) {
+        ++fails;
+        std::printf("FAIL %s, late norm: %s\n", c.what, what.c_str());
+    };
+
+    r4d_hc_read_pin_late(0);
+    Outputs ref;
+    int rc = run(c, in, 0, 0, ref);
+    ++cases;
+    if (rc != RAD_OK || has(kernels, "late")) {
+        fail("the default split launches: rc " + std::to_string(rc) + ", ran " + kernels);
+        r4d_hc_read_pin_late(-1);
+        return;
+    }
+    r4d_hc_read_pin_late(1);
+    Outputs late;
+    rc = run(c, in, 0, 0, late);
+    ++cases;
+    const char* want = tiled ? "hc_down_late_kernel" : "hc_read_a_late_kernel";
+    if (rc != RAD_OK || !has(kernels, want) || (tiled && !has(kernels, "hc_down_reduce_late_kernel"))
+        || has(kernels, "hc_norm_scale")) {
+        fail("the late split launches: rc " + std::to_string(rc) + ", ran " + kernels);
+        r4d_hc_read_pin_late(-1);
+        return;
+    }
+    std::printf("ok   %s, late split launches: %s\n", c.what, kernels.c_str());
+
+    /* The late one launch at each width it serves, then RADIANCE_HC_AUTO=1: the same bytes. */
+    const char* one = tiled ? "hc_one_tile_late_kernel" : "hc_one_row_late_kernel";
+    const std::vector<int> upws = tiled ? std::vector<int>{ 0 } : std::vector<int>{ 0, 1, 2, 4 };
+    for (int upw : upws) {
+        Outputs o;
+        rc = run(c, in, 1, upw, o);
+        ++cases;
+        std::string bad = rc == RAD_OK ? diff_all(late, o) : std::string(" (refused)");
+        if (grids != 1 || !has(kernel, one)) bad += " (ran " + kernels + ")";
+        if (!bad.empty()) fail("the one launch, upw " + std::to_string(upw) + ", differs from the late split launches in" + bad);
+        else std::printf("ok   %s, late one launch upw %d: byte-identical to the late split launches\n", c.what, upw);
+    }
+    {
+        Outputs o;
+        r4d_hc_read_pin_auto("1");
+        rc = run(c, in, 0, 0, o);
+        r4d_hc_read_pin_auto(nullptr);
+        ++cases;
+        const char* aw = M <= 2 ? "hc_one_row_late_kernel<2" : M < 8 ? "hc_read_a_late_kernel" : "hc_one_tile_late_kernel";
+        std::string bad = rc == RAD_OK ? diff_all(late, o) : std::string(" (refused)");
+        if (!has(kernels, aw)) bad += " (ran " + kernels + ")";
+        if (!bad.empty()) fail("RADIANCE_HC_AUTO=1 differs from the late split launches in" + bad);
+        else std::printf("ok   %s, late under RADIANCE_HC_AUTO=1 (%s): byte-identical\n", c.what, aw);
+    }
+    /* The one launch with the guard pages before every buffer, then 16 blocks at once, jittered. */
+    for (int pass = 0; pass < 2; ++pass) {
+        Outputs o;
+        g_guard_before = pass == 0;
+        emu_resident = pass == 1 ? 16 : 0;
+        emu_jitter_us = pass == 1 ? 50 : 0;
+        rc = run(c, in, 1, upws[0], o);
+        g_guard_before = false;
+        emu_resident = 0;
+        emu_jitter_us = 0;
+        ++cases;
+        std::string bad = rc == RAD_OK ? diff_all(late, o) : std::string(" (refused)");
+        if (grids != 1 || !has(kernel, one)) bad += " (ran " + kernels + ")";
+        const char* how = pass == 0 ? "guard pages before every buffer" : "16 blocks at once, jittered";
+        if (!bad.empty()) fail(std::string("the one launch, ") + how + ", differs in" + bad);
+        else std::printf("ok   %s, late one launch, %s: byte-identical\n", c.what, how);
+    }
+    /* The fast form has no late form: under the switch it is still the default's bytes. */
+    if (!tiled) {
+        Outputs o;
+        rc = run(c, in, 2, 0, o);
+        ++cases;
+        const bool fast = grids == 1 && has(kernel, "hc_one_fast_kernel");
+        std::string bad = rc == RAD_OK ? diff_all(ref, o) : std::string(" (refused)");
+        if (fast && !bad.empty()) fail("the fast form under the switch differs from the default in" + bad);
+        else std::printf("ok   %s, the fast form under the switch: %s\n", c.what,
+                         fast ? "the default's bytes" : "declined");
+    }
+    r4d_hc_read_pin_late(-1);
+
+    /* Both against the f64 read, within the bound. */
+    const r4d_hcb::Read m = r4d_hcb::model(
+        in.h.data(), hp, in.w.data(), in.down.data(), r4d_hc8::row_bytes(HN, r4d_hc8::down_group(HN)),
+        in.up.data(), r4d_hc8::row_bytes(lr, r4d_hc8::up_group(lr)), c.inject ? in.injw.data() : nullptr,
+        M, n, hc, lr, 1e-6, 1.0, tiled);
+    ++cases;
+    const r4d_hcb::Fit fd0 = r4d_hcb::fit(m.d, ref.d.data(), M, lr, lr);
+    const r4d_hcb::Fit fd1 = r4d_hcb::fit(m.d, late.d.data(), M, lr, lr);
+    const r4d_hcb::Fit fx0 = r4d_hcb::fit(m.x, ref.x.data(), M, n, xp);
+    const r4d_hcb::Fit fx1 = r4d_hcb::fit(m.x, late.x.data(), M, n, xp);
+    r4d_hcb::Fit fg0, fg1;
+    if (c.inject) {
+        fg0 = r4d_hcb::fit(m.g, ref.inj.data(), M, hc, hc);
+        fg1 = r4d_hcb::fit(m.g, late.inj.data(), M, hc, hc);
+    }
+    std::string bad;
+    const std::pair<const char*, const r4d_hcb::Fit*> fits[] = {
+        { "default d", &fd0 }, { "late d", &fd1 }, { "default x", &fx0 }, { "late x", &fx1 },
+        { "default gains", &fg0 }, { "late gains", &fg1 } };
+    for (const auto& [nm, f] : fits) {
+        if (f->over > 0 || !f->finite || f->max_w > 1.0)
+            bad += std::string(" ") + nm + ": " + std::to_string(f->over) + " of " + std::to_string(f->n)
+                   + " past the bound (largest " + std::to_string(f->max_b) + " of it)"
+                   + (f->finite ? "" : ", non-finite");
+    }
+    /* The late form no worse than the default by relative L2 (the same model's errors). */
+    if (fd1.rel_l2 > 1.5 * fd0.rel_l2 + 1e-7) bad += " late d's relative L2 " + std::to_string(fd1.rel_l2) + " against " + std::to_string(fd0.rel_l2);
+    if (fx1.rel_l2 > 1.5 * fx0.rel_l2 + 1e-7) bad += " late x's relative L2 " + std::to_string(fx1.rel_l2) + " against " + std::to_string(fx0.rel_l2);
+    const r4d_hcb::Diff dd = r4d_hcb::diff(m.d, ref.d.data(), late.d.data(), M, lr, lr);
+    const r4d_hcb::Diff dx = r4d_hcb::diff(m.x, ref.x.data(), late.x.data(), M, n, xp);
+    if (!bad.empty()) {
+        fail("against the f64 read:" + bad);
+    } else {
+        std::printf("ok   %s, within the bound of the f64 read (largest error / bound: d %.3f default "
+                    "%.3f late, x %.3f / %.3f, gains %.3f / %.3f; relative L2 d %.2e / %.2e, x %.2e / %.2e)\n",
+                    c.what, fd0.max_b, fd1.max_b, fx0.max_b, fx1.max_b, fg0.max_b, fg1.max_b,
+                    fd0.rel_l2, fd1.rel_l2, fx0.rel_l2, fx1.rel_l2);
+    }
+    std::printf("     late - default: d max |diff| %.3e (%.2e of |d*| + bound), rel L2 %.2e, %lld of %lld differ; "
+                "x max |diff| %.3e (%.2e), rel L2 %.2e, %lld of %lld differ\n",
+                dd.max_abs, dd.max_rel, dd.rel_l2, dd.differ, M * lr, dx.max_abs, dx.max_rel, dx.rel_l2,
+                dx.differ, M * n);
+}
+
+/* A read the late forms do not take (n not whole 512-code steps a stream) keeps the default's
+ * kernels and bytes under the switch. */
+void check_late_declined(const Case& c) {
+    Inputs in = make_inputs(c, true);
+    Outputs ref, o;
+    r4d_hc_read_pin_late(0);
+    const int rc0 = run(c, in, 0, 0, ref);
+    r4d_hc_read_pin_late(1);
+    const int rc1 = run(c, in, 0, 0, o);
+    const std::string k1 = kernels;
+    r4d_hc_read_pin_late(-1);
+    ++cases;
+    std::string bad = rc0 == RAD_OK && rc1 == RAD_OK ? diff_all(ref, o) : std::string(" (refused)");
+    if (has(k1, "late")) bad += " (ran " + k1 + ")";
+    if (!bad.empty()) { ++fails; std::printf("FAIL %s, late norm declined: differs in%s\n", c.what, bad.c_str()); }
+    else std::printf("ok   %s, late norm declined: the default's kernels and bytes\n", c.what);
+}
+
 }  // namespace
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    /* Every case but check_late's runs the default forms, whatever the environment says. */
+    r4d_hc_read_pin_late(0);
     /* Qwen3.8-Flash-Next's connections at decode, as qwen4exp_fp8 declares them: the attention-side
      * read (int8 codes), the MoE-side read (int8 codes and the rotated E4M3 twin), the final mixer
      * (no gains, no codes). 4 rows is one user at three drafts, 1 an MTP draft pass at one user,
@@ -561,6 +756,22 @@ int main() {
     check({ "n 3072 hc 4, 2 rows (fast declined)", 3072, 4, 320, 2, 1, 1, 0, 1, 0, 0, 0 }, { 0 });
 
     check_auto();
+
+    /* MAINLOBE hcnorm: the late norm at every per-row count and at the 8- and 32-row tiles, both
+     * connection kinds (attention-side: int8 codes; MoE-side: int8 and rotated codes), the final
+     * mixer, hc 2, pitched rows, a wider band, and a tiled shape whose K chunks cross a stream
+     * boundary (n 1024 hc 4: chunks of 192). Flash-Next's own chunks (448 of 2560) cross three. */
+    for (long long rows : { 1, 2, 3, 4, 5, 6, 7, 8, 32 }) {
+        check_late({ "flash-next attn read", 2560, 4, 320, rows, 1, 1, 0, 1, 0, 0, 0 });
+        check_late({ "flash-next ffn read", 2560, 4, 320, rows, 1, 1, 1, 1, 0, 0, 0 });
+    }
+    check_late({ "flash-next mixer, 1 row", 2560, 4, 320, 1, 0, 0, 0, 0, 0, 0, 0 });
+    check_late({ "flash-next mixer, 32 rows", 2560, 4, 320, 32, 0, 0, 0, 0, 0, 0, 0 });
+    check_late({ "n 512 hc 2 pitched, 3 rows", 512, 2, 320, 3, 1, 1, 0, 1, 8, 24, 0 });
+    check_late({ "n 1024 hc 4 pitched, 16 rows, chunks crossing", 1024, 4, 320, 16, 1, 1, 1, 0, 8, 24, 0 });
+    check_late({ "n 1024 hc 4, 4 rows, band 64", 1024, 4, 320, 4, 1, 1, 1, 1, 0, 0, 64 });
+    check_late_declined({ "n 640 hc 4, 4 rows", 640, 4, 320, 4, 1, 1, 0, 1, 0, 0, 0 });
+    check_late_declined({ "n 640 hc 4, 16 rows", 640, 4, 320, 16, 1, 1, 0, 1, 0, 0, 0 });
 
     std::printf("%s: %d case(s), %d failure(s)\n", fails ? "FAIL" : "PASS", cases, fails);
     return fails ? 1 : 0;

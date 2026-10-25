@@ -4959,7 +4959,9 @@ static const RadTunable tMv[] = {
  * the fast per-row form"; wider reads keep the split launches); its `upw` is 2 or 4 (0 = 2), and
  * `ugate` 1 lets its up product request mix_up at once instead of behind all of mix_down (0, 2).
  * RADIANCE_HC_AUTO picks `launch` and `upw` by row count instead. No axis changes the result: every
- * output byte equals the split launches'. */
+ * output byte equals the split launches'.
+ * MAINLOBE hcnorm: RADIANCE_HC_LATE_NORM (the norm off the down product's critical path) is not an
+ * axis on purpose: it rounds differently, within a stated bound, so a tuner must not pick it. */
 static const int64_t kHcLaunch[] = { 0, 1, 2 };
 static const int64_t kHcUpw[]    = { 0, 1, 2, 4 };
 static const int64_t kHcUgate[]  = { 0, 1, 2 };

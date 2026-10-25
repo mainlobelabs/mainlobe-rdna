@@ -3277,7 +3277,14 @@ unsigned int* hc_one_ctr(RadStream s) {
     return (unsigned int*)p;
 }
 
+/* The one launch's helpers and its roles B, S and U carry a copy tag `C`: the late forms (MAINLOBE
+ * hcnorm) take them at C = 1, the one launch's own kernels at the default 0. Each instance then has
+ * one kind of caller: a second caller of an instance changes the register allocation of the
+ * kernels that inline it (see one_dot16), and the one launch's machine code is meant to stay as it
+ * was measured. */
+
 /* The workgroup's ticket: drawn by thread 0, read by every thread. */
+template <int C = 0>
 __device__ __forceinline__ unsigned one_ticket(unsigned int* ctr, unsigned int& s_t) {
     if (threadIdx.x == 0)
         s_t = __hip_atomic_fetch_add(&ctr[kOneTicket], 1u, __ATOMIC_RELAXED,
@@ -3287,6 +3294,7 @@ __device__ __forceinline__ unsigned one_ticket(unsigned int* ctr, unsigned int& 
 }
 /* After a role's last store: every thread's stores reach device scope, then one count. The same
  * fence-barrier-atomic order as the finishers' arrival. */
+template <int C = 0>
 __device__ __forceinline__ void one_done(unsigned int* ctr, int which) {
     __threadfence();
     __syncthreads();
@@ -3304,6 +3312,7 @@ __device__ __forceinline__ void one_done(unsigned int* ctr, int which) {
  * wait is for would share their CUs with that. The bound is a poll count, not wall_clock64: a
  * clock message a poll is gone, and a wave descheduled mid-wait (the queue preempted) cannot trap
  * on the time it spent off the card, since a trap always follows a poll that failed. */
+template <int C = 0>
 __device__ __forceinline__ void one_wait(unsigned int* ctr, int which, unsigned want) {
     if (threadIdx.x == 0) {
         unsigned z = 0;
@@ -3318,6 +3327,7 @@ __device__ __forceinline__ void one_wait(unsigned int* ctr, int which, unsigned 
 }
 /* The last role's end: its last workgroup returns the header to zero. Every workgroup of the
  * launch has drawn its ticket and passed its waits by then. */
+template <int C = 0>
 __device__ __forceinline__ void one_finish(unsigned int* ctr, unsigned nlast) {
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -3330,6 +3340,7 @@ __device__ __forceinline__ void one_finish(unsigned int* ctr, unsigned nlast) {
 }
 
 /* e4m3x8_bf16 over codes already loaded. */
+template <int C = 0>
 __device__ __forceinline__ uint4 e4m3x8_bf16_of(uint2 c, float sc) {
     float f[8];
     e4m3x8(c.x, c.y, f);
@@ -3340,6 +3351,7 @@ __device__ __forceinline__ uint4 e4m3x8_bf16_of(uint2 c, float sc) {
 
 /* hc8_dot_up over a quarter already loaded (its kOneNQ sixteen-code loads and its scale), for a
  * runtime row count: each row's sum runs over the same products in the same order. */
+template <int C = 0>
 __device__ __forceinline__ void hc8_up_rows(const float* __restrict__ sd, long lr,
                                             const uint4 (&c)[kOneNQ], long k0, float sc, int rg,
                                             float* acc) {
@@ -3560,7 +3572,7 @@ __device__ __forceinline__ void one_a_role(const HcOneRowArgs& a, long bx, long 
 
 /* Role B: hc_up_mix_kernel<RG, true, I8>'s body over P of its 64-row passes (P * 64 / hc
  * channels), every pass's quarter of mix_up loaded before the wait for A. */
-template <int P, bool I8>
+template <int P, bool I8, int C = 0>
 __device__ __forceinline__ void one_b_role(const HcOneRowArgs& a, unsigned b,
                                            float* __restrict__ sd, unsigned short* __restrict__ s_u,
                                            unsigned int& s_arrived) {
@@ -3588,7 +3600,7 @@ __device__ __forceinline__ void one_b_role(const HcOneRowArgs& a, unsigned b,
         cs[p] = ((const float*)(wr + lr))[q4];
     }
 
-    one_wait(a.ctr, kOneDone0, a.na);
+    one_wait<C>(a.ctr, kOneDone0, a.na);
 
     for (long k = tid; k < (long)a.rg * lr; k += kThreads) {
         const long r = k / lr;
@@ -3598,7 +3610,7 @@ __device__ __forceinline__ void one_b_role(const HcOneRowArgs& a, unsigned b,
 #pragma unroll
     for (int p = 0; p < P; ++p) {
         float acc[kOneRgMax];
-        hc8_up_rows(sd, lr, cw[p], k0, cs[p], a.rg, acc);
+        hc8_up_rows<C>(sd, lr, cw[p], k0, cs[p], a.rg, acc);
 #pragma unroll
         for (int r = 0; r < kOneRgMax; ++r)
             if (r < a.rg && q4 == 0)
@@ -3665,7 +3677,7 @@ __device__ __forceinline__ void one_b_role(const HcOneRowArgs& a, unsigned b,
             }
         }
     }
-    one_finish(a.ctr, a.nb);
+    one_finish<C>(a.ctr, a.nb);
 }
 
 /* Nine waves a SIMD as kernel A's E4M3 form, whose code dominates; B's preloaded quarters (P * 20
@@ -3720,6 +3732,7 @@ struct HcOneTileArgs {
  * elements t, t + 256, ... ascending in eights as kernel A's prologue loads them; wave_sum; the
  * waves in order), so the same bits. The streams' loads issue together, one round trip a batch for
  * the row rather than one a batch and stream, since one workgroup takes the whole row. */
+template <int C = 0>
 __device__ __forceinline__ void one_s_role(const HcOneTileArgs& a, long r,
                                            float (&s_part)[kWaves][kHcMax]) {
     const long n  = a.n;
@@ -3929,7 +3942,7 @@ __device__ __forceinline__ void one_r_role(const HcOneTileArgs& a, unsigned rb) 
 
 /* Role U: hc_up_mix_tiled_kernel<RT, kTNT, true, I8>'s body for block `u`, every k step's codes
  * loaded before the wait for `d`. s_u and s_N take the tiles' bytes once the WMMAs are done. */
-template <int RT, bool I8>
+template <int RT, bool I8, int C = 0>
 __device__ __forceinline__ void one_u_role(const HcOneTileArgs& a, unsigned u,
                                            unsigned short* __restrict__ sA,
                                            unsigned short* __restrict__ sB,
@@ -3963,8 +3976,8 @@ __device__ __forceinline__ void one_u_role(const HcOneTileArgs& a, unsigned u,
             pcs[s][v] = ((const float*)(row + lr))[k / r4d_hc8::up_group(lr)];
         }
 
-    if (a.nr > 0) one_wait(a.ctr, kOneDone2, a.nr);
-    else          one_wait(a.ctr, kOneDone1, a.nd);
+    if (a.nr > 0) one_wait<C>(a.ctr, kOneDone2, a.nr);
+    else          one_wait<C>(a.ctr, kOneDone1, a.nd);
 
     v8f acc[AM][AN];
 #pragma unroll
@@ -3991,7 +4004,7 @@ __device__ __forceinline__ void one_u_role(const HcOneTileArgs& a, unsigned u,
             for (int q = 1; q < kOneNQ; ++q)
                 if (s == q) { pcv = pc[q][v]; psv = pcs[q][v]; }
             const int idx = tid + v * kThreads, tt = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
-            *(uint4*)(sB + tt * kTAP + k8) = e4m3x8_bf16_of(pcv, psv);
+            *(uint4*)(sB + tt * kTAP + k8) = e4m3x8_bf16_of<C>(pcv, psv);
         }
         __syncthreads();
 #pragma unroll
@@ -4102,7 +4115,7 @@ __device__ __forceinline__ void one_u_role(const HcOneTileArgs& a, unsigned u,
             }
         }
     }
-    one_finish(a.ctr, a.nu);
+    one_finish<C>(a.ctr, a.nu);
 }
 
 template <int RT, bool I8>
@@ -4815,6 +4828,636 @@ static inline int hc_fast_launch(int rows, const HcFastArgs& fa, unsigned grid, 
     return rc;
 }
 
+/* ==================================================== hc_read, the norm off the critical path (MAINLOBE hcnorm)
+ *
+ * RADIANCE_HC_LATE_NORM=1 (hc_late_on, read once a process; r4d_hc_read_pin_late for tests) takes
+ * the grouped norm out of the down product's way in a decode or verify read. Off unless set. It is
+ * NOT byte-identical, so it is a switch rather than a tunable axis a tuner could pick.
+ *
+ * Every form today finishes the norm before it asks for the first byte of mix_down. Kernel A's
+ * prologue is ~16 dependent L2 round trips (6.7 of its 18.7 us, mainlobe/HCREAD.md §9.1): the sums
+ * of squares, a barrier, the scales, a second pass over `h` and the norm weight for N, a barrier.
+ * The tiled chain launches hc_norm_scale in front of hc_down_tiled, and the one launch's D waits
+ * for S. But a stream's scale is one scalar a (row, stream), so
+ *
+ *     W_down N = sum_g s_g * (W_down[:, g] . (h_g * (w_g + wadd)))     g over the hc streams of n
+ *
+ * and the down product and the gains can run on the unscaled h * (w + wadd), a partial sum a
+ * stream, while the sums of squares are formed; each partial is multiplied by its stream's scale at
+ * the end.
+ *
+ *   per-row (kernel A; role A of the one launch): each wave's first kDotU steps of its first
+ *       mix_down column (the gains block: each wave's first kLateGainU vectors of inject_w) are
+ *       requested first. One pass over `h` and the norm weight (kLateJ loads of each a thread at
+ *       once) then stages HW = bf16(h * (w + wadd)) in LDS and sums the squares from the same
+ *       loads; one barrier; each wave forms the scales itself, and its dot keeps a partial a
+ *       stream, folded into the total by the stream's scale when the next stream begins. The gains
+ *       keep kLateGainU loads in flight instead of kDotU (the gains block is the slowest at one
+ *       row, HCREAD §9.1); that moves only when a load issues.
+ *   tiled (split launches; one launch): the down tiles stage bf16(h * (w + wadd)) with no scale and
+ *       write their accumulator a stream at a time: a K chunk that crosses a stream boundary
+ *       writes its first stream's part as the split-K form writes a chunk, and the rest to a slot
+ *       a boundary (`part2`, in the scratch's `u` room). The reduce sums each stream's partials in
+ *       K order, multiplies by the stream's scale and adds over streams. The scales come from one
+ *       workgroup a row beside the down tiles: at the end of their grid (split launches, so
+ *       hc_norm_scale's launch is gone) or role S, which D no longer waits for and R does.
+ *
+ * Exact as before: the scales (each stream's sum in kernel A's / hc_norm_scale's order, the same
+ * bits), so N in the mix (rebuilt from `h`, the published scales and `w`, unchanged) and every
+ * step after d -- u, x, the codes -- keep today's arithmetic. Changed by rounding: d and the gains,
+ * from the narrowing of h * (w + wadd) instead of h * s * (w + wadd) and a stream's scale applied
+ * to its partial instead of to each element. The default and late forms obey the same bound of the
+ * exact read (HCREAD §10; libr4d/r4d_hc_bound.h, held by tests/r4d_emu/test_hcread.cpp and
+ * r4d_selftest's hc_read_one). The late forms are byte-identical to one another: split and one
+ * launch, every `upw`. The fast form (`launch` 2) has no late form and ignores the switch.
+ *
+ * Every helper here with a loop is the late forms' own copy (see one_dot16); the one launch's
+ * roles B, S and U and its ticket and wait helpers are shared, unchanged. */
+constexpr int kLateJ     = 40;   /* h and norm-weight loads a thread issues at once: HN 10240 */
+constexpr int kLateGainU = 8;    /* inject_w vectors a gains wave keeps in flight */
+
+/* hc8_dot16, restated for the late forms. */
+__device__ __forceinline__ float late_dot16(const unsigned short* __restrict__ sv, uint4 c) {
+    float wf[16], nf[16];
+    e4m3x8(c.x, c.y, wf);
+    e4m3x8(c.z, c.w, wf + 8);
+    bf16x8(*(const uint4*)sv, nf);
+    bf16x8(*(const uint4*)(sv + 8), nf + 8);
+    float p = 0.0f;
+#pragma unroll
+    for (int t = 0; t < 16; ++t) p = fmaf(wf[t], nf[t], p);
+    return p;
+}
+
+/* A stream's partial into the total, by the stream's scale (lane g of `scs` holds stream g's),
+ * and the next stream's partial from zero. */
+__device__ __forceinline__ void late_fold(float& tot, float& acc, float scs, int& g) {
+    tot = fmaf(acc, __shfl(scs, g), tot);
+    acc = 0.0f;
+    ++g;
+}
+
+/* hc8_dot_down's lane chain with a partial a stream: lane L's sixteen products of each 512-code
+ * step from zero, then fmaf(p, the step's group scale, partial), steps in order; at the first step
+ * of the next stream the partial is folded. n is whole steps, so a step never straddles two
+ * streams. The first kU steps arrive loaded (`c0`, `s0`: the caller asked for them first). */
+template <int kU>
+__device__ __forceinline__ float late_dot_down(const unsigned short* __restrict__ sv,
+                                               const unsigned char* __restrict__ wr, long K, long n,
+                                               float scs, int lane, const uint4 (&c0)[kU],
+                                               const float (&s0)[kU]) {
+    const float* __restrict__ sr = (const float*)(wr + K);
+    const long ns = K / kHc8Step;
+    float tot = 0.0f, acc = 0.0f;
+    int   g = 0;
+    long  gend = n;
+#pragma unroll
+    for (int u = 0; u < kU; ++u) {
+        const long j = (long)u * kHc8Step;
+        if (u == 0 || u < ns) {
+            if (j >= gend) { late_fold(tot, acc, scs, g); gend += n; }
+            acc = fmaf(late_dot16(sv + j + lane * 16, c0[u]), s0[u], acc);
+        }
+    }
+    long j = (long)kU * kHc8Step;
+    for (; j + kHc8Step * kU <= K; j += kHc8Step * kU) {
+        uint4 c[kU];
+        float s[kU];
+#pragma unroll
+        for (int u = 0; u < kU; ++u) {
+            const long e = j + (long)u * kHc8Step + lane * 16;
+            c[u] = *(const uint4*)(wr + e);
+            s[u] = sr[e / r4d_hc8::kDownGroup];
+        }
+#pragma unroll
+        for (int u = 0; u < kU; ++u) {
+            const long ju = j + (long)u * kHc8Step;
+            if (ju >= gend) { late_fold(tot, acc, scs, g); gend += n; }
+            acc = fmaf(late_dot16(sv + ju + lane * 16, c[u]), s[u], acc);
+        }
+    }
+    for (; j < K; j += kHc8Step) {
+        const long  e = j + lane * 16;
+        const uint4 c = *(const uint4*)(wr + e);
+        const float s = sr[e / r4d_hc8::kDownGroup];
+        if (j >= gend) { late_fold(tot, acc, scs, g); gend += n; }
+        acc = fmaf(late_dot16(sv + j + lane * 16, c), s, acc);
+    }
+    return fmaf(acc, __shfl(scs, g), tot);
+}
+
+/* one_dot_lds's lane chain (lane L: elements L + 32 m of each 256-element step, ascending, staged
+ * through the wave's LDS slot) with a partial a stream, folded as late_dot_down's. The first kU
+ * vectors of the row arrive loaded. The launcher requires the row 16-byte aligned and HN whole
+ * steps. */
+template <int kU>
+__device__ __forceinline__ float late_dot_lds(const unsigned short* __restrict__ sv,
+                                              const unsigned short* __restrict__ wr, long HN, long n,
+                                              float scs, int lane, unsigned short* stage,
+                                              const uint4 (&v0)[kU]) {
+    constexpr long kPer = kWave * 8;
+    const long nsub = HN / kPer;
+    float tot = 0.0f, acc = 0.0f;
+    int   g = 0;
+    long  gend = n;
+    auto sub = [&](long j, uint4 v) {
+        if (j >= gend) { late_fold(tot, acc, scs, g); gend += n; }
+        *(uint4*)(stage + lane * 8) = v;
+        R4D_EMU_WAVE_SYNC();
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const int jj = lane + t * kWave;
+            acc += bf2f(sv[j + jj]) * bf2f(stage[jj]);
+        }
+        R4D_EMU_WAVE_SYNC();
+    };
+#pragma unroll
+    for (int u = 0; u < kU; ++u)
+        if (u == 0 || u < nsub) sub((long)u * kPer, v0[u]);
+    long j = (long)kU * kPer;
+    for (; j + kPer * kU <= HN; j += kPer * kU) {
+        uint4 v[kU];
+#pragma unroll
+        for (int u = 0; u < kU; ++u) v[u] = *(const uint4*)(wr + j + (long)u * kPer + lane * 8);
+#pragma unroll
+        for (int u = 0; u < kU; ++u) sub(j + (long)u * kPer, v[u]);
+    }
+    for (; j + kPer <= HN; j += kPer) sub(j, *(const uint4*)(wr + j + lane * 8));
+    return fmaf(acc, __shfl(scs, g), tot);
+}
+
+/* The per-row forms' prologue: one pass over the row's `h` and the norm weight. HW = bf16(h * (w +
+ * wadd)) goes to LDS in natural order, as kernel A's N for its E4M3 dot, and each stream's sum of
+ * squares comes from the same loads in kernel A's order (thread t over elements t + 256 j
+ * ascending, wave_sum, s_part[wave][c]), so the scales are kernel A's bits. A thread's loads,
+ * kLateJ of each, issue together and unconditionally (an index past HN re-reads element t, unused):
+ * a guarded load would sit in a block of its own and be waited for there. Element t's own use is
+ * unconditional too (`q == 0 ||`): guarded, the compiler sank its load to the use, past every
+ * other, and waited for them all there. One batch, with no loop around it (a loop's back edge made
+ * the compiler wait for the weights asked for first): the launcher keeps HN <= kLateJ * kThreads,
+ * and n whole 256s. The dots' first steps are unconditional for the same reason. */
+__device__ __forceinline__ void late_prologue(const unsigned short* __restrict__ hp,
+                                              const float* __restrict__ w, long n, int hc,
+                                              float wadd, unsigned short* __restrict__ sN,
+                                              float (&s_part)[kWaves][kHcMax]) {
+    const int tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const int nj = (int)((long)hc * n / kThreads), npc = (int)(n / kThreads);
+    uint32_t hv[kLateJ];
+    float    wv[kLateJ];
+#pragma unroll
+    for (int q = 0; q < kLateJ; ++q) {
+        const long e = tid + (long)(q < nj ? q : 0) * kThreads;
+        hv[q] = bfw(hp + e);
+        wv[q] = w[e];
+    }
+    float acc = 0.0f;
+    int   c = 0, left = npc;
+#pragma unroll
+    for (int q = 0; q < kLateJ; ++q) {
+        if (q == 0 || q < nj) {
+            const float v = bfw_f(hv[q]);
+            sN[tid + (long)q * kThreads] = f2bf(v * (wv[q] + wadd));
+            acc += v * v;
+            if (--left == 0) {
+                const float t = wave_sum(acc);
+                if (lane == 0) s_part[wave][c] = t;
+                acc = 0.0f;
+                ++c;
+                left = npc;
+            }
+        }
+    }
+}
+
+/* Stream `lane`'s scale in lanes below hc, as kernel A forms s_scale (the waves' sums in order,
+ * __frsqrt_rn). Every wave forms its own after the prologue's barrier, so no second barrier stands
+ * between the prologue and the dots. */
+__device__ __forceinline__ float late_scale(const float (&s_part)[kWaves][kHcMax], int lane, int hc,
+                                            long n, float eps) {
+    float sc = 0.0f;
+    if (lane < hc) {
+        float ss = 0.0f;
+        for (int k = 0; k < kWaves; ++k) ss += s_part[k][lane];
+        sc = __frsqrt_rn(ss / (float)n + eps);
+    }
+    return sc;
+}
+
+/* Kernel A's work for row `r` and column block `bx` of `nax`, the norm off the critical path. The
+ * last block owns no columns: it publishes the scales and computes the gains. The body of
+ * hc_read_a_late_kernel (the split launches) and of role A in hc_one_row_late_kernel. */
+__device__ __forceinline__ void late_a_body(const unsigned short* __restrict__ h,
+                                            const float* __restrict__ w,
+                                            const void* __restrict__ downv, long dld,
+                                            const unsigned short* __restrict__ injw,
+                                            unsigned short* __restrict__ dout,
+                                            unsigned short* __restrict__ inj,
+                                            float* __restrict__ scaleout, long r, long bx, long nax,
+                                            long n, int hc, long lr, long ta, long hrow, long irow,
+                                            float eps, float wadd, unsigned short* __restrict__ sN,
+                                            float (&s_part)[kWaves][kHcMax],
+                                            unsigned short (&s_stage)[kWaves][kWave * 8]) {
+    const long HN = (long)hc * n;
+    const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const unsigned short* hp = h + r * hrow;
+    const float inv_hc = 1.0f / (float)hc;
+    if (bx == nax - 1) {
+        /* The gains block: a wave a stream, its first kLateGainU vectors of inject_w asked for
+         * first (a wave past hc reads stream 0's, a read without gains `h`; neither is used). */
+        const long nsub = HN / (kWave * 8);
+        const unsigned short* wr = injw ? injw + (long)(wave < hc ? wave : 0) * HN : hp;
+        uint4 pv[kLateGainU];
+#pragma unroll
+        for (int u = 0; u < kLateGainU; ++u)
+            pv[u] = *(const uint4*)(wr + (long)(u < nsub ? u : 0) * (kWave * 8) + lane * 8);
+        late_prologue(hp, w, n, hc, wadd, sN, s_part);
+        __syncthreads();
+        const float scs = late_scale(s_part, lane, hc, n, eps);
+        if (scaleout && wave == 0 && lane < hc) scaleout[r * kHcMax + lane] = scs;
+        if (injw && inj && wave < hc) {
+            float acc = late_dot_lds<kLateGainU>(sN, wr, HN, n, scs, lane, s_stage[wave], pv);
+            acc = wave_sum(acc);
+            if (lane == 0) inj[r * irow + wave] = f2bf(2.0f * sigmoidf_(acc * inv_hc));
+        }
+        return;
+    }
+    /* A column block: each wave's first column's first kDotU steps asked for first (a wave with
+     * no column reads the block's first, unused). */
+    const long k0 = bx * ta;
+    const long kf = k0 + wave;
+    const long ns = HN / kHc8Step;
+    uint4 pc[kDotU];
+    float ps[kDotU];
+    auto first = [&](long k) {
+        const unsigned char* wr = (const unsigned char*)downv + k * dld;
+        const float* __restrict__ sr = (const float*)(wr + HN);
+#pragma unroll
+        for (int u = 0; u < kDotU; ++u) {
+            const long e = (long)(u < ns ? u : 0) * kHc8Step + lane * 16;
+            pc[u] = *(const uint4*)(wr + e);
+            ps[u] = sr[e / r4d_hc8::kDownGroup];
+        }
+    };
+    first((kf < k0 + ta && kf < lr) ? kf : k0);
+    late_prologue(hp, w, n, hc, wadd, sN, s_part);
+    __syncthreads();
+    const float scs = late_scale(s_part, lane, hc, n, eps);
+    for (long k = kf; k < k0 + ta && k < lr; k += kWaves) {
+        if (k != kf) first(k);
+        float acc = late_dot_down<kDotU>(sN, (const unsigned char*)downv + k * dld, HN, n, scs,
+                                         lane, pc, ps);
+        acc = wave_sum(acc);
+        if (lane == 0) dout[r * lr + k] = f2bf(siluf_(acc * inv_hc));
+    }
+}
+
+/* Kernel A with the norm off the critical path: hc_read_a_kernel<true>'s grid, LDS and occupancy
+ * (nine waves a SIMD), late_a_body's work. */
+__global__ __launch_bounds__(kThreads)
+__attribute__((amdgpu_waves_per_eu(9, 9)))
+void hc_read_a_late_kernel(const unsigned short* __restrict__ h, const float* __restrict__ w,
+                           const void* __restrict__ downv, long dld,
+                           const unsigned short* __restrict__ injw,
+                           unsigned short* __restrict__ dout, unsigned short* __restrict__ inj,
+                           float* __restrict__ scaleout,
+                           long rows, long n, int hc, long lr, long ta, long hrow, long irow,
+                           float eps, float wadd) {
+    R4D_DYN_LDS(unsigned short, sN);                /* HW, [hc * n] bf16 */
+    __shared__ float s_part[kWaves][kHcMax];
+    __shared__ __align__(16) unsigned short s_stage[kWaves][kWave * 8];
+    const long r = blockIdx.y;
+    if (r >= rows) return;
+    late_a_body(h, w, downv, dld, injw, dout, inj, scaleout, r, (long)blockIdx.x,
+                (long)gridDim.x, n, hc, lr, ta, hrow, irow, eps, wadd, sN, s_part, s_stage);
+}
+
+/* hc_one_row_kernel with role A's norm off the critical path: role B unchanged. */
+template <int P, bool I8>
+__global__ __launch_bounds__(kThreads)
+__attribute__((amdgpu_waves_per_eu(9, 9)))
+void hc_one_row_late_kernel(const HcOneRowArgs a) {
+    R4D_DYN_LDS(r4d_u32x4, s_dyn);   /* A: HW, [hc * n] bf16; B: d, [rg * lr] f32 */
+    __shared__ float s_part[kWaves][kHcMax];
+    __shared__ __align__(16) unsigned short s_stage[kWaves][kWave * 8];
+    __shared__ unsigned short s_u[P * kOneRgMax * kUpRows];
+    __shared__ unsigned int s_t, s_arrived;
+    const unsigned t = one_ticket<1>(a.ctr, s_t);
+    if (t < a.na) {
+        late_a_body(a.h, a.w, a.down, a.dld, a.injw, a.dbuf, a.inj, a.scale, (long)(t / a.nax),
+                    (long)(t % a.nax), (long)a.nax, a.n, a.hc, a.lr, a.ta, a.hrow, a.irow, a.eps,
+                    a.wadd, (unsigned short*)s_dyn, s_part, s_stage);
+        one_done<1>(a.ctr, kOneDone0);
+    } else {
+        one_b_role<P, I8, 1>(a, t - a.na, (float*)s_dyn, s_u, s_arrived);
+    }
+}
+
+/* hc_down_tiled_kernel<RT, kTNT, true>'s tile `d` with the scale left out: the A tile is
+ * bf16(h * (w + wadd)), and the accumulator is written a stream at a time. A K chunk lies in one
+ * stream or crosses one boundary (the launcher keeps kc <= n); crossing, it writes its first
+ * stream's part to `part` as the split-K form writes its chunk, then starts again from zero and
+ * writes the rest to `part2`, a slot a boundary ([hc - 1][rows][ncol] f32). PRE (the one launch):
+ * the first kOnePreD k steps' B vectors are asked for first, as role D does before its wait;
+ * otherwise each step loads its own, as hc_down_tiled_kernel. */
+template <int RT, bool PRE>
+__device__ __forceinline__ void late_d_body(const HcOneTileArgs& a, float* __restrict__ part2,
+                                            unsigned d, unsigned short* __restrict__ sA,
+                                            unsigned short* __restrict__ sB) {
+    constexpr int NT = kTNT;
+    constexpr int MT = RT / 16, NT16 = NT / 16;
+    constexpr int WM = (MT < kWaves) ? MT : kWaves, WN = kWaves / WM;
+    constexpr int AM = (MT + WM - 1) / WM, AN = (NT16 + WN - 1) / WN;
+    constexpr int kVB = NT * (kTKT / 8) / kThreads;       /* B vectors a thread stages a k step */
+    constexpr int kPre = PRE ? kOnePreD : 1;
+    static_assert(kVB * kThreads == NT * (kTKT / 8), "whole B vectors a thread");
+
+    const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const long n = a.n, lr = a.lr, ncol = a.ncol, rows = a.rows;
+    const long HN = (long)a.hc * n;
+    const unsigned bx = d % a.ndx, by = (d / a.ndx) % a.ndy, bz = d / (a.ndx * a.ndy);
+    const long r0 = (long)by * RT;
+    const long c0 = (long)bx * NT;
+    const long ka = (long)bz * a.kc;
+    const long kb = (ka + a.kc < HN) ? ka + a.kc : HN;
+    const bool live = r0 < rows && c0 < ncol && ka < HN;
+
+    uint4 pv[kPre][kVB];
+    float ps[kPre][kVB];
+    if constexpr (PRE) {
+#pragma unroll
+        for (int s = 0; s < kOnePreD; ++s) {
+            const long k0 = ka + (long)s * kTKT;
+#pragma unroll
+            for (int v = 0; v < kVB; ++v) {
+                pv[s][v] = make_uint4(0u, 0u, 0u, 0u);
+                ps[s][v] = 0.0f;
+                if (!live || k0 >= kb) continue;
+                const int idx = tid + v * kThreads, tt = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
+                long col = c0 + tt; if (col >= ncol) col = ncol - 1;
+                const long k = k0 + k8;
+                if (col < lr) {
+                    const unsigned char* row = (const unsigned char*)a.down + col * a.dld;
+                    const uint2 cc = *(const uint2*)(row + k);
+                    pv[s][v] = make_uint4(cc.x, cc.y, 0u, 0u);
+                    ps[s][v] = ((const float*)(row + HN))[k / r4d_hc8::kDownGroup];
+                } else {
+                    pv[s][v] = *(const uint4*)(a.injw + (col - lr) * HN + k);
+                }
+            }
+        }
+    }
+    if (!live) return;
+
+    /* The chunk's first stream, and where its part ends: inside the chunk when it crosses. */
+    const long cs = ka / n;
+    const long km = ((cs + 1) * n < kb) ? (cs + 1) * n : kb;
+
+    v8f acc[AM][AN];
+#pragma unroll
+    for (int im = 0; im < AM; ++im)
+#pragma unroll
+        for (int in = 0; in < AN; ++in) acc[im][in] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const int e0 = 8 * (lane >> 4), nn = lane & 15;
+    auto flush = [&](float* __restrict__ dst) {
+#pragma unroll
+        for (int im = 0; im < AM; ++im) {
+            const int mt = wave / WN + im * WM;
+            if (mt >= MT) continue;
+#pragma unroll
+            for (int in = 0; in < AN; ++in) {
+                const int nt = wave % WN + in * WN;
+                if (nt >= NT16) continue;
+                const long col = c0 + nt * 16 + nn;
+                if (col >= ncol) continue;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const long r = r0 + mt * 16 + e0 + e;
+                    if (r < rows) dst[r * ncol + col] = acc[im][in][e];
+                }
+            }
+        }
+    };
+
+    int s = 0;
+    for (long k0 = ka; k0 < kb; k0 += kTKT, ++s) {
+        if (k0 == km) {
+            /* The chunk crossed into the next stream: its first stream's part is done. */
+            flush(a.part + (long)bz * rows * ncol);
+#pragma unroll
+            for (int im = 0; im < AM; ++im)
+#pragma unroll
+                for (int in = 0; in < AN; ++in)
+                    acc[im][in] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        }
+        __syncthreads();
+        for (int idx = tid; idx < RT * (kTKT / 8); idx += kThreads) {
+            const int rr = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
+            long r = r0 + rr; if (r >= rows) r = rows - 1;
+            const float* wp = a.w + k0 + k8;
+            float f8v[8];
+            bf8_f(*(const uint4*)(a.h + r * a.hrow + k0 + k8), f8v);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) f8v[e] = f8v[e] * (wp[e] + a.wadd);
+            *(uint4*)(sA + rr * kTAP + k8) = f2bf8(f8v);
+        }
+        bool staged = false;
+        if constexpr (PRE) {
+            if (s < kOnePreD) {
+#pragma unroll
+                for (int v = 0; v < kVB; ++v) {
+                    uint4 pvv = pv[0][v];
+                    float psv = ps[0][v];
+#pragma unroll
+                    for (int q = 1; q < kOnePreD; ++q)
+                        if (s == q) { pvv = pv[q][v]; psv = ps[q][v]; }
+                    const int idx = tid + v * kThreads, tt = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
+                    long col = c0 + tt; if (col >= ncol) col = ncol - 1;
+                    *(uint4*)(sB + tt * kTAP + k8) =
+                        col < lr ? e4m3x8_bf16_of<1>(make_uint2(pvv.x, pvv.y), psv) : pvv;
+                }
+                staged = true;
+            }
+        }
+        if (!staged) {
+            for (int idx = tid; idx < NT * (kTKT / 8); idx += kThreads) {
+                const int tt = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
+                long col = c0 + tt; if (col >= ncol) col = ncol - 1;
+                const long k = k0 + k8;
+                if (col < lr) {
+                    const unsigned char* row = (const unsigned char*)a.down + col * a.dld;
+                    *(uint4*)(sB + tt * kTAP + k8) =
+                        e4m3x8_bf16(row + k, ((const float*)(row + HN))[k / r4d_hc8::kDownGroup]);
+                } else {
+                    *(uint4*)(sB + tt * kTAP + k8) = *(const uint4*)(a.injw + (col - lr) * HN + k);
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int im = 0; im < AM; ++im) {
+            const int mt = wave / WN + im * WM;
+            if (mt >= MT) continue;
+#pragma unroll
+            for (int in = 0; in < AN; ++in) {
+                const int nt = wave % WN + in * WN;
+                if (nt >= NT16) continue;
+                acc[im][in] = gemm<kTKT / 16>(sA, kTAP, mt, sB, kTAP, nt, lane, acc[im][in]);
+            }
+        }
+    }
+    flush(km < kb ? part2 + cs * rows * ncol : a.part + (long)bz * rows * ncol);
+}
+
+/* hc_down_reduce_kernel's element `i` (row, column) with the scales applied a stream at a time: a
+ * stream's partials in K order -- the part of the chunk that crossed into it, if one did
+ * (`part2`), then the chunks that start in it, ascending -- summed, times the stream's scale, added
+ * into the total over the streams in order; then silu for a mix_down column, the doubled sigmoid
+ * for a gains column. Every stream holds a chunk's start (kc <= n). The chunks' partials are
+ * loaded eight at a time before they are added, as there. */
+__device__ __forceinline__ void late_r_body(const HcOneTileArgs& a, const float* __restrict__ part2,
+                                            long i) {
+    const long tot = a.rows * a.ncol;
+    if (i >= tot) return;
+    const long n = a.n, kc = a.kc, r = i / a.ncol, col = i - r * a.ncol;
+    const int  hc = a.hc, ks = a.ks;
+    float sc[kHcMax], p2[kHcMax];
+#pragma unroll
+    for (int c = 0; c < kHcMax; ++c) {
+        sc[c] = a.scale[r * kHcMax + (c < hc ? c : 0)];
+        p2[c] = part2[((long)(c + 1 < hc ? c : 0) * a.rows + r) * a.ncol + col];
+    }
+    float t = 0.0f, p = 0.0f;
+    int   cur = 0;
+    for (int z = 0; z < ks; z += 8) {
+        float v[8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) v[q] = a.part[(long)(z + q < ks ? z + q : z) * tot + i];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            if (z + q >= ks) break;
+            const long kz = (long)(z + q) * kc;
+            const int  cz = (int)(kz / n);
+            if (cz != cur) {
+                float sv = sc[0], pv = p2[0];
+#pragma unroll
+                for (int c = 1; c < kHcMax; ++c) {
+                    if (cur == c) sv = sc[c];
+                    if (cz - 1 == c) pv = p2[c];
+                }
+                t = fmaf(p, sv, t);
+                cur = cz;
+                p = kz > (long)cz * n ? pv : 0.0f;
+            }
+            p += v[q];
+        }
+    }
+    float sv = sc[0];
+#pragma unroll
+    for (int c = 1; c < kHcMax; ++c) if (cur == c) sv = sc[c];
+    t = fmaf(p, sv, t);
+    const float inv_hc = 1.0f / (float)hc;
+    if (col < a.lr) a.dbuf[r * a.lr + col] = f2bf(siluf_(t * inv_hc));
+    else            a.inj[r * a.irow + (col - a.lr)] = f2bf(2.0f * sigmoidf_(t * inv_hc));
+}
+
+/* The split launches' late down product: the tiles (late_d_body), then one workgroup a row for the
+ * scales (role S's arithmetic, hc_norm_scale's bits) at the end of the grid, where they take the
+ * slots the tiles leave. A 1-D grid of nd + rows. */
+template <int RT>
+__global__ __launch_bounds__(kThreads)
+void hc_down_late_kernel(const HcOneTileArgs a, float* __restrict__ part2) {
+    __shared__ __align__(16) unsigned short s_tile[(RT + kTNT) * kTAP];
+    __shared__ float s_part[kWaves][kHcMax];
+    if (blockIdx.x >= a.nd) {
+        one_s_role<1>(a, (long)(blockIdx.x - a.nd), s_part);
+        return;
+    }
+    late_d_body<RT, false>(a, part2, blockIdx.x, s_tile, s_tile + RT * kTAP);
+}
+
+/* The split launches' late reduce, after hc_down_late_kernel. */
+__global__ __launch_bounds__(kThreads)
+void hc_down_reduce_late_kernel(const HcOneTileArgs a, const float* __restrict__ part2) {
+    late_r_body(a, part2, (long)blockIdx.x * kThreads + threadIdx.x);
+}
+
+/* hc_one_tile_kernel with the norm off D's critical path: S as before (the smallest tickets), D
+ * without its wait (late_d_body, the first kOnePreD steps' B asked for first as before), R behind
+ * S and D (late_r_body; always, since it applies the scales), U behind R as before. A role still
+ * waits only on smaller tickets. The shared roles and helpers at copy tag 1. */
+template <int RT, bool I8>
+__global__ __launch_bounds__(kThreads)
+void hc_one_tile_late_kernel(const HcOneTileArgs a, float* __restrict__ part2) {
+    __shared__ __align__(16) unsigned short s_tile[(RT + kTNT) * kTAP];
+    __shared__ float s_part[kWaves][kHcMax];
+    __shared__ unsigned int s_t, s_arrived;
+    unsigned short* const sA = s_tile;
+    unsigned short* const sB = s_tile + RT * kTAP;
+    const unsigned t = one_ticket<1>(a.ctr, s_t);
+    if (t < a.ns) {
+        one_s_role<1>(a, (long)t, s_part);
+        one_done<1>(a.ctr, kOneDone0);
+    } else if (t < a.ns + a.nd) {
+        late_d_body<RT, true>(a, part2, t - a.ns, sA, sB);
+        one_done<1>(a.ctr, kOneDone1);
+    } else if (t < a.ns + a.nd + a.nr) {
+        one_wait<1>(a.ctr, kOneDone0, a.ns);
+        one_wait<1>(a.ctr, kOneDone1, a.nd);
+        late_r_body(a, part2, (long)(t - a.ns - a.nd) * kThreads + threadIdx.x);
+        one_done<1>(a.ctr, kOneDone2);
+    } else {
+        one_u_role<RT, I8, 1>(a, t - a.ns - a.nd - a.nr, sA, sB, s_arrived);
+    }
+}
+
+static inline int hc_one_row_late_launch(int P, bool i8, const HcOneRowArgs& oa, unsigned grid,
+                                         size_t lds, RadStream s) {
+    int rc = RAD_OK;
+#define HC_ROW_LATE(P_, I8_)                                                                     \
+    rc = R4D_EMIT(s, (hc_one_row_late_kernel<P_, I8_>), dim3(grid), dim3(kThreads), lds, oa)
+    switch (P) {
+        case 4:  if (i8) HC_ROW_LATE(4, true); else HC_ROW_LATE(4, false); break;
+        case 2:  if (i8) HC_ROW_LATE(2, true); else HC_ROW_LATE(2, false); break;
+        default: if (i8) HC_ROW_LATE(1, true); else HC_ROW_LATE(1, false); break;
+    }
+#undef HC_ROW_LATE
+    return rc;
+}
+
+static inline int hc_one_tile_late_launch(int rt, bool i8, const HcOneTileArgs& oa, float* part2,
+                                          unsigned grid, RadStream s) {
+    int rc = RAD_OK;
+#define HC_TILE_LATE(RT_, I8_)                                                                   \
+    rc = R4D_EMIT(s, (hc_one_tile_late_kernel<RT_, I8_>), dim3(grid), dim3(kThreads), 0, oa, part2)
+    if (rt == 32) { if (i8) HC_TILE_LATE(32, true); else HC_TILE_LATE(32, false); }
+    else          { if (i8) HC_TILE_LATE(64, true); else HC_TILE_LATE(64, false); }
+#undef HC_TILE_LATE
+    return rc;
+}
+
+/* Whether the decode tiles' late form takes a read: each K chunk crosses at most one stream
+ * boundary (kc <= n), the boundaries' partials fit in `u`'s room, and every chunk's in the partial
+ * buffer (the late reduce always runs). Otherwise the read keeps the default form. */
+static inline bool hc_late_tile_fits(long long kc, long long n, long long hc, long long rows,
+                                     long long ncol, int ks, long long ubytes, long long part_room) {
+    return kc <= n && (hc - 1) * rows * ncol * 4 <= ubytes &&
+           (long long)ks * rows * ncol * 4 <= part_room;
+}
+
+/* The split launches' late down product and reduce; the caller then launches the up product and
+ * mix as for the other decode tiles. */
+static inline int hc_down_late_launch(int rt, const HcOneTileArgs& oa, float* part2, RadStream s) {
+    int rc = RAD_OK;
+    const dim3 gd(oa.nd + oa.ns);
+    if (rt == 32) rc = R4D_EMIT(s, hc_down_late_kernel<32>, gd, dim3(kThreads), 0, oa, part2);
+    else          rc = R4D_EMIT(s, hc_down_late_kernel<64>, gd, dim3(kThreads), 0, oa, part2);
+    if (rc != RAD_OK) return rc;
+    const long tot = oa.rows * oa.ncol;
+    return R4D_EMIT(s, hc_down_reduce_late_kernel, dim3((unsigned)((tot + kThreads - 1) / kThreads)),
+                    dim3(kThreads), 0, oa, (const float*)part2);
+}
+
 }  // namespace
 
 // ============================================================== the plugin ABI entry points
@@ -5037,9 +5680,13 @@ extern "C" int64_t r4d_rad_mtp_enter_scratch(const RadArgs* a) {
  * Which form a decode or verify read takes, by its row count, in place of the `launch` and `upw`
  * tunables (which a band pins once for all its row counts). Off unless set:
  *
- *   RADIANCE_HC_AUTO=1         the built-in rule: 1-7 rows the fast per-row form (`launch` 2,
- *                              `upw` 0), 8-64 the one launch's tiled form (`launch` 1), wider reads
- *                              as the tunables say (the prefill forms)
+ *   RADIANCE_HC_AUTO=1         the built-in rule, the table window hcfast measured (--perfhc1, 24
+ *                              connections back to back; mainlobe/HCREAD.md §9.7): 1-2 rows the
+ *                              one launch at `upw` 2 (items 1:1/2; level at 2), 3-7 the split
+ *                              launches (4:0/0, 6:0/0), 8-64 the one launch's tiles (8:1/0,
+ *                              32:1/0); wider reads as the tunables say (the prefill forms). The
+ *                              fast form (2) is in no built-in item: it was slower at every row
+ *                              count it serves
  *   RADIANCE_HC_AUTO=SPEC      SPEC = ROWS:FORM[/UPW] items joined by commas, ROWS a count or a
  *                              range A-B within 1-64, FORM 0 (split), 1 (one launch) or 2 (fast),
  *                              e.g. "1:1/2,2-7:2,8-64:1"; row counts it does not name keep the
@@ -5060,8 +5707,10 @@ bool hc_auto_parse(const char* e, HcAutoRule* out) {
     HcAutoRule r;
     for (int i = 0; i <= kOneMaxRows; ++i) { r.form[i] = -1; r.upw[i] = 0; }
     if (!std::strcmp(e, "1")) {
-        for (int i = 1; i <= kFastRows; ++i) r.form[i] = 2;
-        for (int i = kFastRows + 1; i <= kOneMaxRows; ++i) r.form[i] = 1;
+        /* MAINLOBE hcnorm: the measured table (see above), "1-2:1/2,3-7:0,8-64:1". */
+        for (int i = 1; i <= 2; ++i) { r.form[i] = 1; r.upw[i] = 2; }
+        for (int i = 3; i < (int)kDecMinRows; ++i) r.form[i] = 0;
+        for (int i = (int)kDecMinRows; i <= kOneMaxRows; ++i) r.form[i] = 1;
         r.on = true;
         *out = r;
         return true;
@@ -5124,6 +5773,36 @@ const HcAutoRule& hc_auto_rule() {
     }
     return g_hc_auto;
 }
+
+/* RADIANCE_HC_LATE_NORM (MAINLOBE hcnorm; "the norm off the critical path" above): 1 on; unset,
+ * empty or 0 off; anything else off with one warning. Read once a process at the first read that
+ * could take it, and logged there; r4d_hc_read_pin_late (r4d.h) sets it for tests. -1 is unread. */
+std::atomic<int> g_hc_late{ -1 };
+
+bool hc_late_on() {
+    int v = g_hc_late.load(std::memory_order_acquire);
+    if (v < 0) {
+        std::lock_guard<std::mutex> lk(g_hc_auto_mu);
+        v = g_hc_late.load(std::memory_order_relaxed);
+        if (v < 0) {
+            const char* e = std::getenv("RADIANCE_HC_LATE_NORM");
+            v = 0;
+            if (e && *e && std::strcmp(e, "0") != 0) {
+                if (!std::strcmp(e, "1")) {
+                    v = 1;
+                    std::fprintf(stderr, "[r4d] RADIANCE_HC_LATE_NORM=1: hc_read's norm off the down "
+                                 "product's critical path at decode (MAINLOBE hcnorm; rounds "
+                                 "differently from the default)\n");
+                } else {
+                    std::fprintf(stderr, "[r4d] RADIANCE_HC_LATE_NORM=\"%s\" ignored (1 or 0); "
+                                 "hc_read keeps its norm in front\n", e);
+                }
+            }
+            g_hc_late.store(v, std::memory_order_release);
+        }
+    }
+    return v == 1;
+}
 }  // namespace
 
 extern "C" void r4d_hc_read_pin_auto(const char* spec) {
@@ -5132,6 +5811,10 @@ extern "C" void r4d_hc_read_pin_auto(const char* spec) {
     if (spec && *spec && std::strcmp(spec, "0") != 0 && !hc_auto_parse(spec, &g_hc_auto))
         g_hc_auto = HcAutoRule{};
     g_hc_auto_ready.store(true, std::memory_order_release);
+}
+
+extern "C" void r4d_hc_read_pin_late(int on) {
+    g_hc_late.store(on < 0 ? -1 : (on ? 1 : 0), std::memory_order_release);
 }
 
 /* `d` between the two kernels, with the per-stream norm scales beside it. Sized from the band's `M`,
@@ -5285,6 +5968,15 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
         const HcAutoRule& ar = hc_auto_rule();
         if (ar.on && ar.form[rows] >= 0) { launch = ar.form[rows]; upw = ar.upw[rows]; }
     }
+    /* MAINLOBE hcnorm: RADIANCE_HC_LATE_NORM (hc_late_on; off unless set) takes the norm off the
+     * down product's critical path in a decode or verify read's split launches and one launch (see
+     * "the norm off the critical path"). It changes rounding, so it is a switch, not an axis. It
+     * needs E4M3 mixing matrices, whole 512-code steps a stream and an aligned gains row; any other
+     * read, the fast form and the prefill tiles keep their forms. */
+    const bool late = rows <= kOneMaxRows && f8 && n % kHc8Step == 0 &&
+                      (!injw || ((uintptr_t)injw->data & 15u) == 0u) && hc_late_on();
+    /* The per-row late forms stage a row's `h` in one batch of loads (late_prologue). */
+    const bool late_row = late && HN <= (long long)kLateJ * kThreads;
     /* MAINLOBE hcfast: `launch` 2 issues a read of 1 to kFastRows rows as the fast per-row form
      * (see "hc_read, the fast per-row form"), byte-identical to the split launches. A read it does
      * not take -- another lowrank, bf16 mixing matrices, hc other than 2 or 4, a stream wider than
@@ -5362,8 +6054,10 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
                 oa.nbx = (unsigned)(n / ((long long)P * ipb));
                 oa.nb  = oa.nbx * (unsigned)nrg;
                 const long long dlds = HN * 2 > rg * lr * 4 ? HN * 2 : rg * lr * 4;
-                if (hc_one_row_launch(P, i8, oa, oa.na + oa.nb, (size_t)dlds, s) != RAD_OK)
-                    return R4D_NO(RAD_E_DEVICE);
+                /* MAINLOBE hcnorm: role A with the norm off the critical path, same grid. */
+                const int orc = late_row ? hc_one_row_late_launch(P, i8, oa, oa.na + oa.nb, (size_t)dlds, s)
+                                         : hc_one_row_launch(P, i8, oa, oa.na + oa.nb, (size_t)dlds, s);
+                if (orc != RAD_OK) return R4D_NO(RAD_E_DEVICE);
                 return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
             }
         } else if (octr && can_tile && rows >= kDecMinRows) {
@@ -5402,6 +6096,16 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
                 oa.nr  = ks > 1 ? (unsigned)((rows * ncol + kThreads - 1) / kThreads) : 0u;
                 oa.nux = (unsigned)(n / ipb);
                 oa.nu  = oa.nux * (unsigned)nrt;
+                /* MAINLOBE hcnorm: D without its wait for S, R applying the scales (so always). */
+                if (late && hc_late_tile_fits(kc, n, hc, rows, ncol, ks, ubytes,
+                                              a->scratch_bytes - fixed)) {
+                    oa.part = (float*)((unsigned char*)a->scratch + fixed);
+                    oa.nr   = (unsigned)((rows * ncol + kThreads - 1) / kThreads);
+                    if (hc_one_tile_late_launch(rt, i8, oa, (float*)ubuf,
+                                                oa.ns + oa.nd + oa.nr + oa.nu, s) != RAD_OK)
+                        return R4D_NO(RAD_E_DEVICE);
+                    return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+                }
                 if (hc_one_tile_launch(rt, i8, oa, oa.ns + oa.nd + oa.nr + oa.nu, s) != RAD_OK)
                     return R4D_NO(RAD_E_DEVICE);
                 return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
@@ -5454,6 +6158,28 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
             return prc == RAD_OK ? RAD_OK : R4D_NO(prc);
         }
 
+        /* MAINLOBE hcnorm: the late form at the decode tiles. The down tiles without the scale
+         * and one workgroup a row forming the scales share a grid, then the reduce applies them:
+         * hc_norm_scale's launch is gone, and only the reduce waits for the scales. */
+        if (late && rt <= 64 &&
+            hc_late_tile_fits(kc, n, hc, rows, ncol, ks, ubytes, a->scratch_bytes - fixed)) {
+            HcOneTileArgs la{};
+            la.h = (const unsigned short*)h->data;  la.w = (const float*)w->data;
+            la.down = down->data;  la.up = up->data;
+            la.injw = fold ? (const unsigned short*)injw->data : nullptr;
+            la.dbuf = dbuf;  la.scale = scale;
+            la.inj = fold ? (unsigned short*)inj->data : nullptr;
+            la.part = (float*)((unsigned char*)a->scratch + fixed);
+            la.dld = (long)dld;  la.uld = (long)uld;  la.rows = (long)rows;  la.n = (long)n;
+            la.lr = (long)lr;  la.ncol = ncol;  la.kc = kc;  la.hrow = (long)hrow;
+            la.irow = (long)irow;  la.hc = (int)hc;  la.ks = ks;  la.eps = eps;  la.wadd = wadd;
+            la.ns  = (unsigned)rows;
+            la.ndx = (unsigned)((ncol + kTNT - 1) / kTNT);
+            la.ndy = (unsigned)nrt;
+            la.nd  = la.ndx * la.ndy * (unsigned)ks;
+            if (hc_down_late_launch(rt, la, (float*)ubuf, s) != RAD_OK) return R4D_NO(RAD_E_DEVICE);
+            if (hipGetLastError() != hipSuccess) return R4D_NO(RAD_E_DEVICE);
+        } else {
         /* The per-s norm scales: one workgroup per (row, s). */
         hipLaunchKernelGGL(hc_norm_scale_kernel,
                            dim3((unsigned)hc, (unsigned)rows), dim3(kThreads), 0, (hipStream_t)s,
@@ -5485,6 +6211,7 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
                                part, dbuf, fold ? (unsigned short*)inj->data : nullptr,
                                (long)rows, (long)lr, ncol, (long)irow, ks, 1.0f / (float)hc);
             if (hipGetLastError() != hipSuccess) return R4D_NO(RAD_E_DEVICE);
+        }
         }
 
         /* Up product and mix in one launch when the tile divides into (s, channel) pairs and
@@ -5541,7 +6268,17 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
              (long)dld, injw ? (const unsigned short*)injw->data : nullptr, dbuf,                 \
              inj ? (unsigned short*)inj->data : nullptr, scale, (long)rows, (long)n, (int)hc,     \
              (long)lr, (long)ta, (long)hrow, (long)irow, eps, wadd)
-    emit_rc = f8 ? HC_READ_A(true) : HC_READ_A(false);
+    /* MAINLOBE hcnorm: kernel A with the norm off the critical path, same grid and LDS. */
+    if (late_row)
+        emit_rc = R4D_EMIT(s, hc_read_a_late_kernel,
+                           dim3((unsigned)((lr + ta - 1) / ta) + 1u, (unsigned)rows), dim3(kThreads),
+                           (unsigned)(HN * sizeof(unsigned short)), (const unsigned short*)h->data,
+                           (const float*)w->data, (const void*)down->data, (long)dld,
+                           injw ? (const unsigned short*)injw->data : nullptr, dbuf,
+                           inj ? (unsigned short*)inj->data : nullptr, scale, (long)rows, (long)n,
+                           (int)hc, (long)lr, (long)ta, (long)hrow, (long)irow, eps, wadd);
+    else
+        emit_rc = f8 ? HC_READ_A(true) : HC_READ_A(false);
 #undef HC_READ_A
     if (emit_rc != RAD_OK) return R4D_NO(RAD_E_DEVICE);
     if (hipGetLastError() != hipSuccess) return R4D_NO(RAD_E_DEVICE);

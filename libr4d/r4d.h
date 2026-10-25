@@ -651,6 +651,11 @@ void r4d_hc_read_pin_prefill(int form);
 // takes by its row count, in place of the environment's: "1" the built-in rule, "ROWS:FORM[/UPW],..."
 // a rule of the caller's, null, "" or "0" off. Every form writes the same bytes.
 void r4d_hc_read_pin_auto(const char* spec);
+// Test hook (MAINLOBE hcnorm): sets RADIANCE_HC_LATE_NORM, the norm off the down product's critical
+// path in a decode or verify read, in place of the environment's: 1 on, 0 off, -1 the environment
+// again (read at the next read). The late forms round differently from the default (a stated
+// bound, libr4d/r4d_hc_bound.h) and are byte-identical to one another.
+void r4d_hc_read_pin_late(int on);
 // Test hook: pins the MLA matrix row's key load. 0 is the launcher's rule (sixteen-byte vectors
 // wherever the cache rows are aligned to them), 1 the element-wise load the rule falls back to.
 // Bit-identical; r4d_selftest compares them and --perfmla times both.

@@ -38,6 +38,7 @@
 #include "r4d_ar_shards.h"
 #include "r4d_ar_links.h"
 #include "r4d_hc_fp8.h"
+#include "r4d_hc_bound.h"
 #include "r4d_fp8_frag.h"
 #include "r4d_fp8_lm.h"
 #include "rad_encoding.h"
@@ -145,6 +146,7 @@ struct Plugin {
     void (*pin_ddec)(int) = nullptr;
     void (*pin_hc)(int) = nullptr;
     void (*pin_hc_auto)(const char*) = nullptr;   /* MAINLOBE hcfast; optional */
+    void (*pin_hc_late)(int) = nullptr;           /* MAINLOBE hcnorm; optional */
     void (*pin_qsel)(int) = nullptr;
     void (*pin_mla)(int) = nullptr;
     void (*mla_stats)(unsigned long long*) = nullptr;
@@ -189,6 +191,8 @@ static bool load(Plugin* pl, const char* path) {
     /* MAINLOBE hcfast's RADIANCE_HC_AUTO pin: optional, so this selftest still runs a plugin from
      * before it (its checks then skip). */
     if (void* f = dlsym(pl->h, "r4d_hc_read_pin_auto")) std::memcpy(&pl->pin_hc_auto, &f, sizeof f);
+    /* MAINLOBE hcnorm's RADIANCE_HC_LATE_NORM pin, likewise optional. */
+    if (void* f = dlsym(pl->h, "r4d_hc_read_pin_late")) std::memcpy(&pl->pin_hc_late, &f, sizeof f);
     dlerror();
     return okall;
 }
@@ -15482,8 +15486,13 @@ static void hc_read_one(const Plugin& pl, int64_t M, bool inject, bool quant, bo
     const int64_t uld = r4d_hc8::row_bytes(lr, r4d_hc8::up_group(lr));
     uint64_t rs = 0xC2B2AE3D27D4EB4Full ^ (uint64_t)M ^ (inject ? 1u : 0u) ^ (rotate ? 2u : 0u);
     auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+    /* The streams' magnitudes 1/8, 2, 1/2, 8 and row r's 1 + r/2 (MAINLOBE hcnorm): their scales
+     * differ 64-fold, so a late form's scale on the wrong stream or row shows against the bound. */
+    static const float kMag[4] = { 0.125f, 2.0f, 0.5f, 8.0f };
     std::vector<uint16_t> hh((size_t)(M * HN));
-    for (auto& v : hh) v = h_to_bf16((float)((int)(rnd() % 2001) - 1000) / 400.0f);
+    for (size_t e = 0; e < hh.size(); ++e)
+        hh[e] = h_to_bf16(kMag[(e % (size_t)HN) / (size_t)n] * (1.0f + 0.5f * (float)(e / (size_t)HN))
+                          * (float)((int)(rnd() % 2001) - 1000) / 400.0f);
     std::vector<float> wg((size_t)HN);
     for (auto& v : wg) v = (float)((int)(rnd() % 201) - 100) / 1000.0f;
     auto plane = [&](int64_t rows, int64_t K, int64_t G, int64_t ld) {
@@ -15499,7 +15508,9 @@ static void hc_read_one(const Plugin& pl, int64_t M, bool inject, bool quant, bo
     std::vector<uint8_t> down = plane(lr, HN, r4d_hc8::down_group(HN), dld);
     std::vector<uint8_t> up   = plane(HN, lr, r4d_hc8::up_group(lr), uld);
     std::vector<uint16_t> injw((size_t)(hc * HN));
-    for (auto& v : injw) v = h_to_bf16((float)((int)(rnd() % 201) - 100) / 50000.0f);
+    /* Inject weights large enough that the gains span most of (0, 2) (MAINLOBE hcnorm: their
+     * bound is then a test, not a few bf16 values near 1). */
+    for (auto& v : injw) v = h_to_bf16((float)((int)(rnd() % 201) - 100) / 1000.0f);
     const size_t xb = (size_t)(M * n * 2), ib = (size_t)(M * hc * 2), qb = (size_t)(M * n),
                  sb = (size_t)(M * nkb * 4);
     void* d_h = dalloc(hh.size() * 2);
@@ -15528,7 +15539,7 @@ static void hc_read_one(const Plugin& pl, int64_t M, bool inject, bool quant, bo
     st_memcpy(d_iw, injw.data(), injw.size() * 2, hipMemcpyHostToDevice);
     hipStream_t hs = nullptr;
     if (hipStreamCreate(&hs) != hipSuccess) { ok(nm.c_str(), false, "stream"); return; }
-    struct Out { std::vector<uint8_t> x, inj, q, qs, rq, rs; };
+    struct Out { std::vector<uint8_t> x, inj, q, qs, rq, rs, d; };
     void* scratch = nullptr;
     int64_t scratch_bytes = -1;
     auto run = [&](int launch, int upw, Out& o, int ugate = 0) -> int {
@@ -15569,9 +15580,14 @@ static void hc_read_one(const Plugin& pl, int64_t M, bool inject, bool quant, bo
         };
         get(o.x, d_x, xb); get(o.inj, d_inj, ib); get(o.q, d_q, qb);
         get(o.qs, d_qs, sb); get(o.rq, d_rq, qb); get(o.rs, d_rs, sb);
+        /* d, the scratch's first region ([M, lowrank] bf16), for the late norm's bound. */
+        if (scratch) get(o.d, scratch, (size_t)(M * lr * 2));
         return RAD_OK;
     };
     Out ref;
+    /* The default forms throughout, whatever the environment says (MAINLOBE hcnorm's late norm is
+     * pinned on only for its own block below). */
+    if (pl.pin_hc_late) pl.pin_hc_late(0);
     int rc = run(0, 0, ref);
     std::string bad;
     if (rc != RAD_OK) bad = fmt(" (the split launches failed, rc %d)", rc);
@@ -15638,11 +15654,95 @@ static void hc_read_one(const Plugin& pl, int64_t M, bool inject, bool quant, bo
         rc = run(0, 0, o);
         const int nd = pl.record(nullptr, 0);
         pl.pin_hc_auto(nullptr);
+        /* The measured table (MAINLOBE hcnorm): one launch at 1-2 rows and 8-64, the split
+         * launches (kernel A, then the up product and mix) at 3-7. */
+        const int want_nd = (M >= 3 && M <= 7) ? 2 : 1;
         std::string d = rc != RAD_OK ? fmt(" (failed, rc %d)", rc) : differs(o);
-        if (nd != 1) d += fmt(" (%d dispatches, not one)", nd);
-        ok(fmt("hc_read_e4m3 under RADIANCE_HC_AUTO=1 at M=%lld (%s): one dispatch, byte-identical",
-               (long long)M, kind.c_str()).c_str(), d.empty(), d);
+        if (nd != want_nd) d += fmt(" (%d dispatches, not %d)", nd, want_nd);
+        ok(fmt("hc_read_e4m3 under RADIANCE_HC_AUTO=1 at M=%lld (%s): %d dispatch(es), byte-identical",
+               (long long)M, kind.c_str(), want_nd).c_str(), d.empty(), d);
     }
+
+    /* MAINLOBE hcnorm: the late norm (RADIANCE_HC_LATE_NORM through its pin) at this row count. Its
+     * forms -- the split launches, the one launch at each width below eight rows and its tiles from
+     * eight, RADIANCE_HC_AUTO=1 -- must agree with one another byte for byte, d included, three times
+     * on one stream; then the late bytes and the default's (`ref`) must lie within the bound of the
+     * f64 read (libr4d/r4d_hc_bound.h) in d, the gains and x. The largest late - default differences
+     * are printed. */
+    if (pl.pin_hc_late) {
+        auto same = [&](const Out& a, const Out& b) {
+            std::string t;
+            if (a.x != b.x) t += " x";
+            if (a.inj != b.inj) t += " inj";
+            if (a.q != b.q) t += " q";
+            if (a.qs != b.qs) t += " qs";
+            if (a.rq != b.rq) t += " rq";
+            if (a.rs != b.rs) t += " rs";
+            if (a.d != b.d) t += " d";
+            return t;
+        };
+        std::string lbad;
+        pl.pin_hc_late(1);
+        Out late;
+        rc = run(0, 0, late);
+        if (rc != RAD_OK) lbad = fmt(" (the late split launches failed, rc %d)", rc);
+        const std::vector<int> lupws = M < 8 ? std::vector<int>{ 0, 1, 2, 4 } : std::vector<int>{ 0 };
+        for (int upw : lupws)
+            for (int rep = 0; rep < 3 && lbad.empty(); ++rep) {
+                Out o;
+                rc = run(1, upw, o);
+                if (rc != RAD_OK) { lbad = fmt(" (late launch 1 upw %d failed, rc %d)", upw, rc); break; }
+                const std::string t = same(late, o);
+                if (!t.empty()) lbad = fmt(" late launch 1 upw %d repeat %d differs from the late split in", upw, rep) + t;
+            }
+        if (lbad.empty() && pl.pin_hc_auto) {
+            pl.pin_hc_auto("1");
+            Out o;
+            rc = run(0, 0, o);
+            pl.pin_hc_auto(nullptr);
+            const std::string t = rc != RAD_OK ? fmt(" (failed, rc %d)", rc) : same(late, o);
+            if (!t.empty()) lbad = " late under RADIANCE_HC_AUTO=1 differs from the late split in" + t;
+        }
+        pl.pin_hc_late(0);
+        std::string note;
+        if (lbad.empty()) {
+            const int64_t xld = n;
+            const r4d_hcb::Read m = r4d_hcb::model(
+                hh.data(), HN, wg.data(), down.data(), dld, up.data(), uld,
+                inject ? injw.data() : nullptr, M, n, hc, lr, 1e-6, 1.0, M >= 8);
+            auto u16 = [](const std::vector<uint8_t>& v) { return (const uint16_t*)v.data(); };
+            const r4d_hcb::Fit fd0 = r4d_hcb::fit(m.d, u16(ref.d), M, lr, lr);
+            const r4d_hcb::Fit fd1 = r4d_hcb::fit(m.d, u16(late.d), M, lr, lr);
+            const r4d_hcb::Fit fx0 = r4d_hcb::fit(m.x, u16(ref.x), M, n, xld);
+            const r4d_hcb::Fit fx1 = r4d_hcb::fit(m.x, u16(late.x), M, n, xld);
+            r4d_hcb::Fit fg0, fg1;
+            if (inject) {
+                fg0 = r4d_hcb::fit(m.g, u16(ref.inj), M, hc, hc);
+                fg1 = r4d_hcb::fit(m.g, u16(late.inj), M, hc, hc);
+            }
+            const std::pair<const char*, const r4d_hcb::Fit*> fits[] = {
+                { "default d", &fd0 }, { "late d", &fd1 }, { "default x", &fx0 },
+                { "late x", &fx1 }, { "default gains", &fg0 }, { "late gains", &fg1 } };
+            for (const auto& [nm, f] : fits)
+                if (f->over > 0 || !f->finite || f->max_w > 1.0)
+                    lbad += fmt(" %s: %lld of %lld past the bound (largest %.3g of it)%s", nm,
+                                (long long)f->over, (long long)f->n, f->max_b,
+                                f->finite ? "" : ", non-finite");
+            if (fd1.rel_l2 > 1.5 * fd0.rel_l2 + 1e-7)
+                lbad += fmt(" late d's relative L2 %.3g against the default's %.3g", fd1.rel_l2, fd0.rel_l2);
+            const r4d_hcb::Diff dd = r4d_hcb::diff(m.d, u16(ref.d), u16(late.d), M, lr, lr);
+            const r4d_hcb::Diff dx = r4d_hcb::diff(m.x, u16(ref.x), u16(late.x), M, n, xld);
+            note = fmt("error / bound: d %.3f default %.3f late, x %.3f / %.3f, gains %.3f / %.3f; "
+                       "late - default: d max %.2e (%.1e rel), x max %.2e (%.1e rel)",
+                       fd0.max_b, fd1.max_b, fx0.max_b, fx1.max_b, fg0.max_b, fg1.max_b,
+                       dd.max_abs, dd.max_rel, dx.max_abs, dx.max_rel);
+        }
+        ok(fmt("hc_read_e4m3 late norm at M=%lld (%s): its forms byte-identical, d/x/gains within "
+               "the bound of the f64 read", (long long)M, kind.c_str()).c_str(),
+           lbad.empty(), lbad.empty() ? note : lbad);
+        if (lbad.empty()) std::printf("        %s\n", note.c_str());
+    }
+    if (pl.pin_hc_late) pl.pin_hc_late(-1);
     (void)hipStreamDestroy(hs);
 }
 
@@ -16038,8 +16138,12 @@ void perf(const Plugin& pl, int64_t M, int iters) {
  * weight gate and at 2 without it) at M rows and Qwen3.8-Flash-Next's shape, as a decode step
  * issues its reads: back to back on one stream over kConn connections' weights, more than the
  * last-level cache holds, so every read streams its mix matrices from memory. Microseconds a
- * read, the batch timed by events; the last line names the fastest form, which is what
- * RADIANCE_HC_AUTO's rule should take at M. */
+ * read, the batch timed by events; a "fastest" line names the fastest byte-identical form, which
+ * is what RADIANCE_HC_AUTO's rule should take at M.
+ *
+ * MAINLOBE hcnorm: with the plugin's r4d_hc_read_pin_late, the late norm's forms too
+ * (RADIANCE_HC_LATE_NORM: the split launches and the one launch, at `upw` 1 and 2 below eight
+ * rows), each against the same form without it, and the fastest form under the switch. */
 static void hc_one_perf(const Plugin& pl, int64_t M, int iters) {
     const RadKernelInfo* r = find(pl, "hc_read_e4m3");
     if (!r) { skip("hc_read_e4m3 one-launch timing", "row absent"); return; }
@@ -16096,23 +16200,29 @@ static void hc_one_perf(const Plugin& pl, int64_t M, int iters) {
         };
     void* scratch = nullptr;
     int64_t scratch_bytes = 0;
-    /* launch, upw, ugate: the split launches, the one launch at each width, then (below eight
-     * rows) the fast form at upw 2 and 4 behind its gate and at 2 without it. */
-    const int forms_row[][3] = { { 0, 0, 0 }, { 1, 1, 0 }, { 1, 2, 0 }, { 1, 4, 0 },
-                                 { 2, 2, 0 }, { 2, 4, 0 }, { 2, 2, 1 } };
-    const int forms_tile[][3] = { { 0, 0, 0 }, { 1, 0, 0 } };
-    const int (*forms)[3] = M < 8 ? forms_row : forms_tile;
-    const int nforms = M < 8 ? 7 : 2;
+    /* launch, upw, ugate, late: the split launches, the one launch at each width, then (below
+     * eight rows) the fast form at upw 2 and 4 behind its gate and at 2 without it; then the late
+     * norm's split launches and one launch (MAINLOBE hcnorm), when the plugin has the pin. */
+    const int forms_row[][4] = { { 0, 0, 0, 0 }, { 1, 1, 0, 0 }, { 1, 2, 0, 0 }, { 1, 4, 0, 0 },
+                                 { 2, 2, 0, 0 }, { 2, 4, 0, 0 }, { 2, 2, 1, 0 },
+                                 { 0, 0, 0, 1 }, { 1, 1, 0, 1 }, { 1, 2, 0, 1 } };
+    const int forms_tile[][4] = { { 0, 0, 0, 0 }, { 1, 0, 0, 0 }, { 0, 0, 0, 1 }, { 1, 0, 0, 1 } };
+    const int (*forms)[4] = M < 8 ? forms_row : forms_tile;
+    const int nforms = (M < 8 ? 7 : 2) + (pl.pin_hc_late ? (M < 8 ? 3 : 2) : 0);
     auto form_name = [&](int f) -> std::string {
-        if (forms[f][0] == 0) return "split launches";
-        if (forms[f][0] == 1) return M < 8 ? fmt("one launch, upw %d", forms[f][1]) : "one launch";
+        const char* late = forms[f][3] ? ", late norm" : "";
+        if (forms[f][0] == 0) return fmt("split launches%s", late);
+        if (forms[f][0] == 1)
+            return M < 8 ? fmt("one launch, upw %d%s", forms[f][1], late) : fmt("one launch%s", late);
         return fmt("fast form, upw %d%s", forms[f][1], forms[f][2] == 1 ? ", no gate" : "");
     };
     std::printf("hc_read_e4m3 at M=%lld, %d connections back to back (MoE-side: gains, int8 codes, "
                 "rotated twin):\n", (long long)M, kConn);
-    double base_us = 0, best_us = 0;
-    int best = 0;
+    double base_us = 0, best_us = 0, best_late_us = 0;
+    int best = 0, best_late = -1;
+    std::vector<double> us_of((size_t)nforms, 0.0);
     for (int f = 0; f < nforms; ++f) {
+        if (pl.pin_hc_late) pl.pin_hc_late(forms[f][3]);
         std::vector<RadParam> ps = {
             PI("M", M), PI("n", n), PI("hc", hc), PI("lowrank", lr), PF("eps", 1e-6),
             PS("dtype", "bf16"), PF("wadd", 1.0), PI("inject", 1), PI("group", grp),
@@ -16136,15 +16246,31 @@ static void hc_one_perf(const Plugin& pl, int64_t M, int iters) {
         const double us = st_time_us([&](int) {
             for (int c = 0; c < kConn; ++c) r->launch(&as[c], (RadStream)hs);
         }, iters, hs) / kConn;
+        us_of[(size_t)f] = us;
         if (f == 0) base_us = us;
-        if (f == 0 || us < best_us) { best_us = us; best = f; }
-        std::printf("    %-34s %8.2f us a read%s\n", form_name(f).c_str(), us,
-                    f == 0 ? "" : fmt("  (%+.2f us, %.3fx)", us - base_us, base_us / us).c_str());
+        if (!forms[f][3] && (f == 0 || us < best_us)) { best_us = us; best = f; }
+        if (forms[f][3] && (best_late < 0 || us < best_late_us)) { best_late_us = us; best_late = f; }
+        /* A late form also against the same form without the switch. */
+        std::string vs;
+        if (forms[f][3])
+            for (int g = 0; g < f; ++g)
+                if (!forms[g][3] && forms[g][0] == forms[f][0] && forms[g][1] == forms[f][1] &&
+                    forms[g][2] == forms[f][2])
+                    vs = fmt(", %+.2f us against the same form without", us - us_of[(size_t)g]);
+        std::printf("    %-34s %8.2f us a read%s%s\n", form_name(f).c_str(), us,
+                    f == 0 ? "" : fmt("  (%+.2f us, %.3fx)", us - base_us, base_us / us).c_str(),
+                    vs.c_str());
     }
+    if (pl.pin_hc_late) pl.pin_hc_late(-1);
     std::printf("    fastest at M=%lld: %s (%.2f us a read, %.0f GB/s of mixing weights; "
                 "RADIANCE_HC_AUTO item %lld:%d/%d)\n", (long long)M, form_name(best).c_str(), best_us,
                 best_us > 0 ? (double)(dn.size() + upv.size()) / (best_us * 1e3) : 0.0,
                 (long long)M, forms[best][0], forms[best][1]);
+    if (best_late >= 0)
+        std::printf("    fastest at M=%lld with RADIANCE_HC_LATE_NORM=1: %s (%.2f us a read, %+.2f us "
+                    "against the fastest without; item %lld:%d/%d)\n", (long long)M,
+                    form_name(best_late).c_str(), best_late_us, best_late_us - best_us, (long long)M,
+                    forms[best_late][0], forms[best_late][1]);
     (void)hipStreamDestroy(hs);
 }
 
@@ -27665,7 +27791,9 @@ static void usage(void) {
                 "             decode rows, the split launches against the one launch (tunable\n"
                 "             `launch` 1, each `upw`) and, below 8 rows, the fast per-row form\n"
                 "             (`launch` 2, mainlobe/HCREAD.md hcfast), over 24 connections' weights\n"
-                "             back to back; the last line names the fastest form.\n"
+                "             back to back; then the late norm's forms (RADIANCE_HC_LATE_NORM,\n"
+                "             HCREAD.md §10) against the same forms without it. \"fastest\" lines\n"
+                "             name the fastest form without the switch and with it.\n"
                 "  --perfarpf [iters] [MB] [short] [extra]:  MAINLOBE arpf2 (mainlobe/ARPF2.md), two\n"
                 "             cards: Flash-Next's decode all-reduce through pinned host memory\n"
                 "             (ar_hc_write_host) behind short kernels and a cold weight stream, alone\n"

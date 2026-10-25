@@ -282,6 +282,8 @@ int emu_grids = 0;
 int emu_last_block = 0;
 dim3 emu_last_grid;
 const char* emu_last_kernel = "";
+const char* emu_kernel_log[16] = {};
+int emu_kernel_log_n = 0;
 int emu_resident = 0;
 int emu_jitter_us = 0;
 

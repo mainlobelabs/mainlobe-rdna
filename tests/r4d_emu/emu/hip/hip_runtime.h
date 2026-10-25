@@ -301,8 +301,11 @@ void emu_launch(void (*k)(A), dim3 g, dim3 b, A a) {
 #define R4D_KLAUNCH(kernel, grid, block, stream, ...) emu_launch(&kernel, grid, block, __VA_ARGS__)
 
 /* R4D_EMIT (r4d_emit.h): every argument converted to its parameter's type, as r4d_emit does, and
- * `lds` bytes of dynamic LDS; the kernel's name is kept in emu_last_kernel. Returns RAD_OK. */
+ * `lds` bytes of dynamic LDS; the kernel's name is kept in emu_last_kernel, and in emu_kernel_log
+ * (the first 16 since a test last set emu_kernel_log_n to 0; the count goes on). Returns RAD_OK. */
 extern const char* emu_last_kernel;
+extern const char* emu_kernel_log[16];
+extern int emu_kernel_log_n;
 template <class... P, class... A>
 int emu_emit(const char* name, void (*k)(P...), dim3 g, dim3 b, size_t lds, const A&... a) {
     static_assert(sizeof...(P) == sizeof...(A),
@@ -314,6 +317,8 @@ int emu_emit(const char* name, void (*k)(P...), dim3 g, dim3 b, size_t lds, cons
     };
     Call c{k, std::tuple<P...>(static_cast<P>(a)...)};
     emu_last_kernel = name;
+    if (emu_kernel_log_n >= 0 && emu_kernel_log_n < 16) emu_kernel_log[emu_kernel_log_n] = name;
+    ++emu_kernel_log_n;
     emu_run_grid(g, b, &Call::run, &c, lds);
     return 0;
 }
