@@ -147,6 +147,7 @@ struct Plugin {
     void (*pin_hc)(int) = nullptr;
     void (*pin_hc_auto)(const char*) = nullptr;   /* MAINLOBE hcfast; optional */
     void (*pin_hc_late)(int) = nullptr;           /* MAINLOBE hcnorm; optional */
+    void (*pin_hc_late_spec)(const char*) = nullptr;   /* its row range; optional */
     void (*pin_qsel)(int) = nullptr;
     void (*pin_mla)(int) = nullptr;
     void (*mla_stats)(unsigned long long*) = nullptr;
@@ -193,6 +194,8 @@ static bool load(Plugin* pl, const char* path) {
     if (void* f = dlsym(pl->h, "r4d_hc_read_pin_auto")) std::memcpy(&pl->pin_hc_auto, &f, sizeof f);
     /* MAINLOBE hcnorm's RADIANCE_HC_LATE_NORM pin, likewise optional. */
     if (void* f = dlsym(pl->h, "r4d_hc_read_pin_late")) std::memcpy(&pl->pin_hc_late, &f, sizeof f);
+    if (void* f = dlsym(pl->h, "r4d_hc_read_pin_late_spec"))
+        std::memcpy(&pl->pin_hc_late_spec, &f, sizeof f);
     dlerror();
     return okall;
 }
@@ -15666,9 +15669,10 @@ static void hc_read_one(const Plugin& pl, int64_t M, bool inject, bool quant, bo
     /* MAINLOBE hcnorm: the late norm (RADIANCE_HC_LATE_NORM through its pin) at this row count. Its
      * forms -- the split launches, the one launch at each width below eight rows and its tiles from
      * eight, RADIANCE_HC_AUTO=1 -- must agree with one another byte for byte, d included, three times
-     * on one stream; then the late bytes and the default's (`ref`) must lie within the bound of the
-     * f64 read (libr4d/r4d_hc_bound.h) in d, the gains and x. The largest late - default differences
-     * are printed. */
+     * on one stream; under a row range ("1-7", "8-64") a read inside it must give those late bytes
+     * and one outside the plain ones, in every form; then the late bytes and the default's (`ref`)
+     * must lie within the bound of the f64 read (libr4d/r4d_hc_bound.h) in d, the gains and x. The
+     * largest late - default differences are printed. */
     if (pl.pin_hc_late) {
         auto same = [&](const Out& a, const Out& b) {
             std::string t;
@@ -15705,6 +15709,26 @@ static void hc_read_one(const Plugin& pl, int64_t M, bool inject, bool quant, bo
             const std::string t = rc != RAD_OK ? fmt(" (failed, rc %d)", rc) : same(late, o);
             if (!t.empty()) lbad = " late under RADIANCE_HC_AUTO=1 differs from the late split in" + t;
         }
+        /* A row range (RADIANCE_HC_LATE_NORM=A-B): inside it every form gives the late bytes,
+         * outside it the plain ones (`ref`), split, one launch and AUTO alike. */
+        if (pl.pin_hc_late_spec)
+            for (const char* spec : { "1-7", "8-64" }) {
+                if (!lbad.empty()) break;
+                pl.pin_hc_late_spec(spec);
+                const bool inside = spec[0] == '1' ? M <= 7 : M >= 8;
+                for (int f = 0; f < 3 && lbad.empty(); ++f) {
+                    Out o;
+                    if (f == 2 && pl.pin_hc_auto) pl.pin_hc_auto("1");
+                    rc = run(f == 1 ? 1 : 0, 0, o);
+                    if (f == 2 && pl.pin_hc_auto) pl.pin_hc_auto(nullptr);
+                    const std::string t = rc != RAD_OK ? fmt(" (failed, rc %d)", rc)
+                                                       : inside ? same(late, o) : differs(o);
+                    if (!t.empty())
+                        lbad = fmt(" RADIANCE_HC_LATE_NORM=%s, %s: not the %s bytes:", spec,
+                                   f == 0 ? "split" : f == 1 ? "one launch" : "AUTO",
+                                   inside ? "late" : "plain") + t;
+                }
+            }
         pl.pin_hc_late(0);
         std::string note;
         if (lbad.empty()) {
@@ -15740,8 +15764,9 @@ static void hc_read_one(const Plugin& pl, int64_t M, bool inject, bool quant, bo
                        fd0.max_b, fd1.max_b, fx0.max_b, fx1.max_b, fg0.max_b, fg1.max_b,
                        dd.max_abs, dd.max_rel, dx.max_abs, dx.max_rel);
         }
-        ok(fmt("hc_read_e4m3 late norm at M=%lld (%s): its forms byte-identical, d/x/gains within "
-               "the bound of the f64 read", (long long)M, kind.c_str()).c_str(),
+        ok(fmt("hc_read_e4m3 late norm at M=%lld (%s): its forms byte-identical, row ranges late "
+               "inside and plain outside, d/x/gains within the bound of the f64 read", (long long)M,
+               kind.c_str()).c_str(),
            lbad.empty(), lbad.empty() ? note : lbad);
         if (lbad.empty()) std::printf("        %s\n", note.c_str());
     }

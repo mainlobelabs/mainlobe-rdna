@@ -35,7 +35,8 @@
  * an f64 model of the read (libr4d/r4d_hc_bound.h), on inputs whose streams and rows differ in
  * magnitude, with the largest differences between the two printed. The late forms (split launches,
  * the one launch at each width, RADIANCE_HC_AUTO=1) must agree with one another byte for byte, as
- * the default forms do. */
+ * the default forms do. With a row range (RADIANCE_HC_LATE_NORM=A-B) a read inside it takes the late
+ * bytes in every form and a read outside the plain ones; a malformed value is off. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
 #include "r4d_plugin.h"
@@ -63,8 +64,10 @@ extern int emu_resident;
 extern int emu_jitter_us;
 /* RADIANCE_HC_AUTO's rule, set in place of the environment (r4d_hc_bf16.hip, MAINLOBE hcfast). */
 extern "C" void r4d_hc_read_pin_auto(const char* spec);
-/* RADIANCE_HC_LATE_NORM, likewise (MAINLOBE hcnorm): 1 on, 0 off, -1 the environment. */
+/* RADIANCE_HC_LATE_NORM, likewise (MAINLOBE hcnorm): 1 on, 0 off, -1 the environment; or a value as
+ * the environment gives it ("A-B": the reads of A to B rows). */
 extern "C" void r4d_hc_read_pin_late(int on);
+extern "C" void r4d_hc_read_pin_late_spec(const char* spec);
 
 namespace {
 
@@ -617,8 +620,8 @@ void check_late(const Case& c) {
         rc = run(c, in, 0, 0, o);
         r4d_hc_read_pin_auto(nullptr);
         ++cases;
-        const char* aw = M <= 2 ? "hc_one_row_late_kernel<2"
-                       : M < 8  ? "hc_read_a_late_kernel" : "hc_one_tile_late_kernel";
+        /* The built-in rule under the late norm: the split launches below eight rows. */
+        const char* aw = M < 8 ? "hc_read_a_late_kernel" : "hc_one_tile_late_kernel";
         std::string bad = rc == RAD_OK ? diff_all(late, o) : std::string(" (refused)");
         if (!has(kernels, aw)) bad += " (ran " + kernels + ")";
         if (!bad.empty()) fail("RADIANCE_HC_AUTO=1 differs from the late split launches in" + bad);
@@ -641,6 +644,41 @@ void check_late(const Case& c) {
         if (!bad.empty()) fail(std::string("the one launch, ") + how + ", differs in" + bad);
         else std::printf("ok   %s, late one launch, %s: byte-identical\n", c.what, how);
     }
+    /* A row range: a read inside it takes the late bytes in every form and runs late kernels, one
+     * outside it the plain bytes and plain kernels (the split launches, the one launch, and AUTO's
+     * own table: below eight rows it takes the split launches only for a late read). */
+    for (const char* spec : { "1-7", "8-64" }) {
+        r4d_hc_read_pin_late_spec(spec);
+        const bool inside = spec[0] == '1' ? M <= 7 : M >= 8;
+        const Outputs& want = inside ? late : ref;
+        const char* k_split = inside ? (tiled ? "hc_down_late_kernel" : "hc_read_a_late_kernel")
+                                     : (tiled ? "hc_norm_scale" : "hc_read_a_kernel");
+        const char* k_one   = inside ? one : (tiled ? "hc_one_tile_kernel" : "hc_one_row_kernel");
+        const char* k_auto  = inside ? (tiled ? "hc_one_tile_late_kernel" : "hc_read_a_late_kernel")
+                            : tiled  ? "hc_one_tile_kernel"
+                            : M <= 2 ? "hc_one_row_kernel<2" : "hc_read_a_kernel";
+        struct Form { int launch, upw; bool autorule; const char* kern; const char* name; };
+        const Form forms[] = { { 0, 0, false, k_split, "the split launches" },
+                               { 1, upws[0], false, k_one, "the one launch" },
+                               { 0, 0, true, k_auto, "RADIANCE_HC_AUTO=1" } };
+        for (const Form& f : forms) {
+            Outputs o;
+            if (f.autorule) r4d_hc_read_pin_auto("1");
+            rc = run(c, in, f.launch, f.upw, o);
+            if (f.autorule) r4d_hc_read_pin_auto(nullptr);
+            ++cases;
+            std::string bad = rc == RAD_OK ? diff_all(want, o) : std::string(" (refused)");
+            if (!has(kernels, f.kern) || (!inside && has(kernels, "late")))
+                bad += " (ran " + kernels + ")";
+            if (!bad.empty())
+                fail(std::string("RADIANCE_HC_LATE_NORM=") + spec + ", " + f.name + ": not the " +
+                     (inside ? "late" : "plain") + " bytes or kernels:" + bad);
+            else
+                std::printf("ok   %s, RADIANCE_HC_LATE_NORM=%s, %s: the %s bytes\n", c.what, spec,
+                            f.name, inside ? "late" : "plain");
+        }
+    }
+    r4d_hc_read_pin_late(1);
     /* The fast form has no late form: under the switch it is still the default's bytes. */
     if (!tiled) {
         Outputs o;
@@ -703,6 +741,30 @@ void check_late(const Case& c) {
                 "%lld of %lld differ; x max |diff| %.3e (%.2e), rel L2 %.2e, %lld of %lld differ\n",
                 dd.max_abs, dd.max_rel, dd.rel_l2, dd.differ, M * lr, dx.max_abs, dx.max_rel,
                 dx.rel_l2, dx.differ, M * n);
+}
+
+/* A malformed RADIANCE_HC_LATE_NORM is off: the plain kernels and bytes. */
+void check_late_malformed() {
+    const Case c = { "n 512 hc 4, 4 rows", 512, 4, 320, 4, 1, 1, 1, 1, 0, 0, 0 };
+    Inputs in = make_inputs(c, true);
+    Outputs ref;
+    r4d_hc_read_pin_late(0);
+    const int rc0 = run(c, in, 0, 0, ref);
+    for (const char* spec : { "7-1", "0-7", "1-65", "4", "x", "1-7x", "-7", "1-", "" }) {
+        Outputs o;
+        r4d_hc_read_pin_late_spec(spec);
+        const int rc1 = run(c, in, 0, 0, o);
+        ++cases;
+        std::string bad = rc0 == RAD_OK && rc1 == RAD_OK ? diff_all(ref, o) : std::string(" (refused)");
+        if (has(kernels, "late")) bad += " (ran " + kernels + ")";
+        if (!bad.empty()) {
+            ++fails;
+            std::printf("FAIL RADIANCE_HC_LATE_NORM=\"%s\" is not off:%s\n", spec, bad.c_str());
+        } else {
+            std::printf("ok   RADIANCE_HC_LATE_NORM=\"%s\": off (the plain kernels and bytes)\n", spec);
+        }
+    }
+    r4d_hc_read_pin_late(-1);
 }
 
 /* A read the late forms do not take (n not whole 512-code steps a stream) keeps the default's
@@ -789,6 +851,7 @@ int main() {
     check_late({ "n 1024 hc 4, 4 rows, band 64", 1024, 4, 320, 4, 1, 1, 1, 1, 0, 0, 64 });
     check_late_declined({ "n 640 hc 4, 4 rows", 640, 4, 320, 4, 1, 1, 0, 1, 0, 0, 0 });
     check_late_declined({ "n 640 hc 4, 16 rows", 640, 4, 320, 16, 1, 1, 0, 1, 0, 0, 0 });
+    check_late_malformed();
 
     std::printf("%s: %d case(s), %d failure(s)\n", fails ? "FAIL" : "PASS", cases, fails);
     return fails ? 1 : 0;

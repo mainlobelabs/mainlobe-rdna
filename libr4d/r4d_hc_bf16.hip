@@ -4831,8 +4831,11 @@ static inline int hc_fast_launch(int rows, const HcFastArgs& fa, unsigned grid, 
 /* ==================================================== hc_read's norm off the critical path (MAINLOBE hcnorm)
  *
  * RADIANCE_HC_LATE_NORM=1 (hc_late_on, read once a process; r4d_hc_read_pin_late for tests) takes
- * the grouped norm out of the down product's way in a decode or verify read. Off unless set. It is
- * NOT byte-identical, so it is a switch rather than a tunable axis a tuner could pick.
+ * the grouped norm out of the down product's way in a decode or verify read; =A-B in the reads of A
+ * to B rows only (e.g. 1-7: the per-row forms, where it pays; window combo found the tiles' late
+ * form no faster alone and slower in the engine, with a 64-bit division a K chunk in its reduce,
+ * since gone: HCREAD.md §10.8). Off unless set. It is NOT byte-identical, so it is a switch rather
+ * than a tunable axis a tuner could pick.
  *
  * Every form today finishes the norm before it asks for the first byte of mix_down. Kernel A's
  * prologue is ~16 dependent L2 round trips (6.7 of its 18.7 us, mainlobe/HCREAD.md §9.1): the sums
@@ -5217,8 +5220,13 @@ __device__ __forceinline__ void late_d_body(const HcOneTileArgs& a, float* __res
     }
     if (!live) return;
 
-    /* The chunk's first stream, and where its part ends: inside the chunk when it crosses. */
-    const long cs = ka / n;
+    /* The chunk's first stream, and where its part ends: inside the chunk when it crosses. The
+     * stream by comparison (ka < hc n <= kHcMax n), not ka / n: a 64-bit division is a few hundred
+     * scalar instructions of code. */
+    long cs = 0;
+#pragma unroll
+    for (int c = 1; c < kHcMax; ++c)
+        if ((long)c * n <= ka) cs = c;
     const long km = ((cs + 1) * n < kb) ? (cs + 1) * n : kb;
 
     v8f acc[AM][AN];
@@ -5323,7 +5331,10 @@ __device__ __forceinline__ void late_d_body(const HcOneTileArgs& a, float* __res
  * stream's partials in K order -- the part of the chunk that crossed into it, if one did
  * (`part2`), then the chunks that start in it, ascending -- summed, times the stream's scale, added
  * into the total over the streams in order; then silu for a mix_down column, the doubled sigmoid
- * for a gains column. Every stream holds a chunk's start (kc <= n). The chunks' partials are
+ * for a gains column. Every stream holds a chunk's start (kc <= n), so the chunks' starts step
+ * into the next stream one at a time: the walk compares each start with the next stream's (`nb`)
+ * rather than dividing it by n (a 64-bit division, a few hundred scalar instructions of code a
+ * chunk, unrolled eight times, on the critical path between D and U). The chunks' partials are
  * loaded eight at a time before they are added, as there. */
 __device__ __forceinline__ void late_r_body(const HcOneTileArgs& a, const float* __restrict__ part2,
                                             long i) {
@@ -5339,6 +5350,7 @@ __device__ __forceinline__ void late_r_body(const HcOneTileArgs& a, const float*
     }
     float t = 0.0f, p = 0.0f;
     int   cur = 0;
+    long  kz = 0, nb = n;       /* the chunk's start, and the start of stream cur + 1 */
     for (int z = 0; z < ks; z += 8) {
         float v[8];
 #pragma unroll
@@ -5346,20 +5358,22 @@ __device__ __forceinline__ void late_r_body(const HcOneTileArgs& a, const float*
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
             if (z + q >= ks) break;
-            const long kz = (long)(z + q) * kc;
-            const int  cz = (int)(kz / n);
-            if (cz != cur) {
+            if (kz >= nb) {
+                /* The chunk starts in stream cur + 1; the part of the one before that crossed
+                 * into it, if any, is boundary cur's slot. */
                 float sv = sc[0], pv = p2[0];
 #pragma unroll
                 for (int c = 1; c < kHcMax; ++c) {
                     if (cur == c) sv = sc[c];
-                    if (cz - 1 == c) pv = p2[c];
+                    if (cur == c) pv = p2[c];
                 }
                 t = fmaf(p, sv, t);
-                cur = cz;
-                p = kz > (long)cz * n ? pv : 0.0f;
+                ++cur;
+                p = kz > nb ? pv : 0.0f;
+                nb += n;
             }
             p += v[q];
+            kz += kc;
         }
     }
     float sv = sc[0];
@@ -5392,10 +5406,27 @@ void hc_down_reduce_late_kernel(const HcOneTileArgs a, const float* __restrict__
     late_r_body(a, part2, (long)blockIdx.x * kThreads + threadIdx.x);
 }
 
+/* Role R's wait in the late one launch: one_wait for S's count and D's in one poll loop, so one
+ * acquire, one barrier and one fence, as role R's single wait in the default form (S's count is
+ * there long before D's). */
+__device__ __forceinline__ void late_wait_sd(unsigned int* ctr, unsigned ns, unsigned nd) {
+    if (threadIdx.x == 0) {
+        unsigned z = 0;
+        while (__hip_atomic_load(&ctr[kOneDone1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < nd ||
+               __hip_atomic_load(&ctr[kOneDone0], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < ns) {
+            __builtin_amdgcn_s_sleep(2);
+            if (++z > R4D_ONE_SPIN_MAX) __builtin_trap();
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    }
+    __syncthreads();
+    __threadfence();
+}
+
 /* hc_one_tile_kernel with the norm off D's critical path: S as before (the smallest tickets), D
  * without its wait (late_d_body, the first kOnePreD steps' B asked for first as before), R behind
- * S and D (late_r_body; always, since it applies the scales), U behind R as before. A role still
- * waits only on smaller tickets. The shared roles and helpers at copy tag 1. */
+ * S and D (late_wait_sd, late_r_body; always, since it applies the scales), U behind R as before.
+ * A role still waits only on smaller tickets. The shared roles and helpers at copy tag 1. */
 template <int RT, bool I8>
 __global__ __launch_bounds__(kThreads)
 void hc_one_tile_late_kernel(const HcOneTileArgs a, float* __restrict__ part2) {
@@ -5412,8 +5443,7 @@ void hc_one_tile_late_kernel(const HcOneTileArgs a, float* __restrict__ part2) {
         late_d_body<RT, true>(a, part2, t - a.ns, sA, sB);
         one_done<1>(a.ctr, kOneDone1);
     } else if (t < a.ns + a.nd + a.nr) {
-        one_wait<1>(a.ctr, kOneDone0, a.ns);
-        one_wait<1>(a.ctr, kOneDone1, a.nd);
+        late_wait_sd(a.ctr, a.ns, a.nd);
         late_r_body(a, part2, (long)(t - a.ns - a.nd) * kThreads + threadIdx.x);
         one_done<1>(a.ctr, kOneDone2);
     } else {
@@ -5696,7 +5726,9 @@ extern "C" int64_t r4d_rad_mtp_enter_scratch(const RadArgs* a) {
  *                              launches (4:0/0, 6:0/0), 8-64 the one launch's tiles (8:1/0,
  *                              32:1/0); wider reads as the tunables say (the prefill forms). The
  *                              fast form (2) is in no built-in item: it was slower at every row
- *                              count it serves
+ *                              count it serves. Where RADIANCE_HC_LATE_NORM takes a read below
+ *                              eight rows, the split launches (window combo: the fastest late
+ *                              form at 1, 2, 4 and 6 rows)
  *   RADIANCE_HC_AUTO=SPEC      SPEC = ROWS:FORM[/UPW] items joined by commas, ROWS a count or a
  *                              range A-B within 1-64, FORM 0 (split), 1 (one launch) or 2 (fast),
  *                              e.g. "1:1/2,2-7:2,8-64:1"; row counts it does not name keep the
@@ -5709,6 +5741,7 @@ extern "C" int64_t r4d_rad_mtp_enter_scratch(const RadArgs* a) {
 namespace {
 struct HcAutoRule {
     bool        on = false;
+    bool        builtin = false;   /* "1": the launcher swaps in the late norm's table (MAINLOBE hcnorm) */
     signed char form[kOneMaxRows + 1];
     signed char upw[kOneMaxRows + 1];
 };
@@ -5722,6 +5755,7 @@ bool hc_auto_parse(const char* e, HcAutoRule* out) {
         for (int i = 3; i < (int)kDecMinRows; ++i) r.form[i] = 0;
         for (int i = (int)kDecMinRows; i <= kOneMaxRows; ++i) r.form[i] = 1;
         r.on = true;
+        r.builtin = true;
         *out = r;
         return true;
     }
@@ -5784,34 +5818,55 @@ const HcAutoRule& hc_auto_rule() {
     return g_hc_auto;
 }
 
-/* RADIANCE_HC_LATE_NORM (MAINLOBE hcnorm; "the norm off the critical path" above): 1 on; unset,
- * empty or 0 off; anything else off with one warning. Read once a process at the first read that
- * could take it, and logged there; r4d_hc_read_pin_late (r4d.h) sets it for tests. -1 is unread. */
+/* RADIANCE_HC_LATE_NORM (MAINLOBE hcnorm; "the norm off the critical path" above): `1` every decode
+ * or verify read (1 to kOneMaxRows rows), `A-B` the reads of A to B rows (1 <= A <= B <= kOneMaxRows),
+ * unset, empty or `0` off; anything else off with one warning. Read once a process at the first read
+ * that could take it, and logged there; r4d_hc_read_pin_late and r4d_hc_read_pin_late_spec (r4d.h)
+ * set it for tests. One word: -1 unread, 0 off, else 1 | A << 8 | B << 16. */
 std::atomic<int> g_hc_late{ -1 };
 
-bool hc_late_on() {
+constexpr int hc_late_word(int lo, int hi) { return 1 | lo << 8 | hi << 16; }
+
+/* The word a value names; `*ok` false for a malformed one (the word is then 0, off). */
+int hc_late_parse(const char* e, bool* ok) {
+    *ok = true;
+    if (!e || !*e || !std::strcmp(e, "0")) return 0;
+    if (!std::strcmp(e, "1")) return hc_late_word(1, (int)kOneMaxRows);
+    char* q = nullptr;
+    const long lo = std::strtol(e, &q, 10);
+    if (q != e && *q == '-') {
+        const char* b = q + 1;
+        const long hi = std::strtol(b, &q, 10);
+        if (q != b && !*q && lo >= 1 && lo <= hi && hi <= kOneMaxRows)
+            return hc_late_word((int)lo, (int)hi);
+    }
+    *ok = false;
+    return 0;
+}
+
+/* Whether the switch takes the late norm at `rows` (the read's other conditions are the launcher's). */
+bool hc_late_on(long long rows) {
     int v = g_hc_late.load(std::memory_order_acquire);
     if (v < 0) {
         std::lock_guard<std::mutex> lk(g_hc_auto_mu);
         v = g_hc_late.load(std::memory_order_relaxed);
         if (v < 0) {
             const char* e = std::getenv("RADIANCE_HC_LATE_NORM");
-            v = 0;
-            if (e && *e && std::strcmp(e, "0") != 0) {
-                if (!std::strcmp(e, "1")) {
-                    v = 1;
-                    std::fprintf(stderr, "[r4d] RADIANCE_HC_LATE_NORM=1: hc_read's norm off the down "
-                                 "product's critical path at decode (MAINLOBE hcnorm; rounds "
-                                 "differently from the default)\n");
-                } else {
-                    std::fprintf(stderr, "[r4d] RADIANCE_HC_LATE_NORM=\"%s\" ignored (1 or 0); "
-                                 "hc_read keeps its norm in front\n", e);
-                }
-            }
+            bool ok = true;
+            v = hc_late_parse(e, &ok);
+            if (!ok)
+                std::fprintf(stderr, "[r4d] RADIANCE_HC_LATE_NORM=\"%s\" ignored (1, 0, or A-B with "
+                             "1 <= A <= B <= %d); hc_read keeps its norm in front\n", e,
+                             (int)kOneMaxRows);
+            else if (v)
+                std::fprintf(stderr, "[r4d] RADIANCE_HC_LATE_NORM=%s: hc_read's norm off the down "
+                             "product's critical path in decode reads of %d-%d rows (MAINLOBE hcnorm; "
+                             "rounds differently from the default)\n", e, (v >> 8) & 0xff,
+                             (v >> 16) & 0xff);
             g_hc_late.store(v, std::memory_order_release);
         }
     }
-    return v == 1;
+    return (v & 1) && rows >= ((v >> 8) & 0xff) && rows <= ((v >> 16) & 0xff);
 }
 }  // namespace
 
@@ -5824,7 +5879,13 @@ extern "C" void r4d_hc_read_pin_auto(const char* spec) {
 }
 
 extern "C" void r4d_hc_read_pin_late(int on) {
-    g_hc_late.store(on < 0 ? -1 : (on ? 1 : 0), std::memory_order_release);
+    g_hc_late.store(on < 0 ? -1 : on ? hc_late_word(1, (int)kOneMaxRows) : 0,
+                    std::memory_order_release);
+}
+
+extern "C" void r4d_hc_read_pin_late_spec(const char* spec) {
+    bool ok = true;
+    g_hc_late.store(spec ? hc_late_parse(spec, &ok) : -1, std::memory_order_release);
 }
 
 /* `d` between the two kernels, with the per-stream norm scales beside it. Sized from the band's `M`,
@@ -5973,20 +6034,27 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
                           && (((uintptr_t)up->data & 15u) == 0u);
     /* MAINLOBE: the form, from the tunables `launch` and `upw`, or by row count under
      * RADIANCE_HC_AUTO (hc_auto_rule; off unless set). */
+    /* MAINLOBE hcnorm: RADIANCE_HC_LATE_NORM (hc_late_on; off unless set, or for the reads of a row
+     * range) takes the norm off the down product's critical path in a decode or verify read's split
+     * launches and one launch (see "the norm off the critical path"). It changes rounding, so it is
+     * a switch, not an axis. It needs E4M3 mixing matrices, whole 512-code steps a stream and an
+     * aligned gains row; any other read, the fast form and the prefill tiles keep their forms. */
+    const bool late = rows <= kOneMaxRows && f8 && n % kHc8Step == 0 &&
+                      (!injw || ((uintptr_t)injw->data & 15u) == 0u) && hc_late_on(rows);
+    /* The per-row late forms stage a row's `h` in one batch of loads (late_prologue). */
+    const bool late_row = late && HN <= (long long)kLateJ * kThreads;
     long long launch = r4d_geti_or(a, "launch", 0), upw = r4d_geti_or(a, "upw", 0);
     if (rows <= kOneMaxRows) {
         const HcAutoRule& ar = hc_auto_rule();
-        if (ar.on && ar.form[rows] >= 0) { launch = ar.form[rows]; upw = ar.upw[rows]; }
+        if (ar.on && ar.form[rows] >= 0) {
+            launch = ar.form[rows];
+            upw = ar.upw[rows];
+            /* The built-in rule under the late norm: the split launches below eight rows. Window
+             * combo's --perfhc1 found them the fastest late form at 1, 2, 4 and 6 rows (-5 to -7 us
+             * a read against every plain form), where the one launch's role A gained nothing. */
+            if (ar.builtin && late_row && rows < kDecMinRows) { launch = 0; upw = 0; }
+        }
     }
-    /* MAINLOBE hcnorm: RADIANCE_HC_LATE_NORM (hc_late_on; off unless set) takes the norm off the
-     * down product's critical path in a decode or verify read's split launches and one launch (see
-     * "the norm off the critical path"). It changes rounding, so it is a switch, not an axis. It
-     * needs E4M3 mixing matrices, whole 512-code steps a stream and an aligned gains row; any other
-     * read, the fast form and the prefill tiles keep their forms. */
-    const bool late = rows <= kOneMaxRows && f8 && n % kHc8Step == 0 &&
-                      (!injw || ((uintptr_t)injw->data & 15u) == 0u) && hc_late_on();
-    /* The per-row late forms stage a row's `h` in one batch of loads (late_prologue). */
-    const bool late_row = late && HN <= (long long)kLateJ * kThreads;
     /* MAINLOBE hcfast: `launch` 2 issues a read of 1 to kFastRows rows as the fast per-row form
      * (see "hc_read, the fast per-row form"), byte-identical to the split launches. A read it does
      * not take -- another lowrank, bf16 mixing matrices, hc other than 2 or 4, a stream wider than

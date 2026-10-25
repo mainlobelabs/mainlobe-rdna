@@ -517,10 +517,12 @@ two at 3-7.
 
 ## 10. hcnorm: the norm off the critical path (branch `mainlobe/hcnorm`)
 
-Branch `mainlobe/hcnorm` on `mainlobe/hcfast` (310089a). **Switch:** `RADIANCE_HC_LATE_NORM=1`, read
-once a process, logged at the first read (`[r4d] RADIANCE_HC_LATE_NORM=1: ...`); unset, empty or 0
-off, anything else off with a warning. Test hook `r4d_hc_read_pin_late(1 | 0 | -1)` (`r4d.h`). It is
-**not byte-identical**, so it is a switch and not a tunable axis (`rad-tune` must not pick it).
+Branch `mainlobe/hcnorm` on `mainlobe/hcfast` (310089a). **Switch:** `RADIANCE_HC_LATE_NORM=1` (every
+decode-band read), or `=A-B` (reads of A to B rows only, 1 <= A <= B <= 64; §10.8), read once a
+process, logged at the first read (`[r4d] RADIANCE_HC_LATE_NORM=1-7: ... in decode reads of 1-7
+rows ...`); unset, empty or 0 off, anything else off with one warning. Test hooks
+`r4d_hc_read_pin_late(1 | 0 | -1)` and `r4d_hc_read_pin_late_spec("1-7")` (`r4d.h`). It is **not
+byte-identical**, so it is a switch and not a tunable axis (`rad-tune` must not pick it).
 
 ### 10.1 What is on the critical path today
 
@@ -643,9 +645,9 @@ the default within the bound, the numbers printed under each line).
 
 | Test | Result |
 |---|---|
-| `r4d_emu_hcread` (ROCm image's clang, BuildKit) | 487 cases PASS (253 before): §10.3, and the AUTO table (§9.7) |
-| gfx1201 compile of `r4d_hc_bf16.hip` | clean; 115 of 115 existing functions instruction-identical (VOPD off), 14 new, no scratch or spills (§10.2) |
-| `libr4d/isa/spin.sh` (`r4d_isa_spin`) | PASS, VOPD on and off: 27 `hc_one_` kernels (10 new), 158 spin loops (44 new), none with a cache invalidate or clock read |
+| `r4d_emu_hcread` (ROCm image's clang, BuildKit) | 634 cases PASS (487 at da081b4, 253 before hcnorm): §10.3, the AUTO table (§9.7), the row ranges and malformed values (§10.8). The 23 late cases' outputs hash the same before and after the late reduce's fix |
+| gfx1201 compile of `r4d_hc_bf16.hip` | clean; 115 of 115 existing functions instruction-identical (VOPD off), 14 new, no scratch or spills (§10.2; the late kernels' sizes after the fix in §10.8) |
+| `libr4d/isa/spin.sh` (`r4d_isa_spin`) | PASS, VOPD on and off: 27 `hc_one_` kernels (10 new), 150 spin loops (36 new; 158 / 44 before R's two waits became one), none with a cache invalidate or clock read |
 | `r4d_selftest.cpp` with HIP (`-Wall -Wextra`) | compiles; its 10 warnings are the existing ones (missing-field initializers and an unused capture in other ops' checks) |
 | host build (gcc 15, HIP off), `ctest -LE 'gpu\|oot\|slow'` | 83 of 86, as the base (images, videos: no FFmpeg; ops_doc: mawk); arch_test PASS (pinned graph and step hashes) |
 | the image's test stage (`build-image.sh`'s command at da081b4 with `--target test`, no load or tag) | 112 of 112 (`ctest -LE 'gpu\|oot'` on the patched LLVM's build; arch_test, `r4d_emu_hcread` and `r4d_isa_spin` among them) |
@@ -740,3 +742,114 @@ A passthrough for gates.sh, for its owner (not applied here: `$ML_DATA/` is not 
   as it lands (~0.1 µs; the batch is one round trip either way).
 - **The split tiles' scale workgroups** share the down product's grid (at its end); if the grid
   outgrows residency they wait for slots the tiles leave, which only the reduce waits on.
+
+### 10.8 Window combo (2026-10-25): what it measured, the late tiles, the row range
+
+Images hcnorm / hcnorm-build @da081b4, `$ML_RESULTS/combo/RESULTS.md`
+(`gt/` R0 two passes, `gt-i6g/` R0-I6G one pass; production's flags and switches in every arm).
+
+- **On the card:** 33 / 33 / 33 ok. `--perfhc1`, µs a read, warm: the late split launches 22.9, 24.5,
+  27.3 and 34.3 at 1, 2, 4 and 6 rows, **-5.1 to -6.6** against the fastest plain form (§10.4 expected
+  -2 to -4); the one launch's late tiles -0.2 / +0.1 (warm / cold) at 8 rows and -0.1 / +0.5 at 32:
+  neutral.
+- **In the engine:** NAL (AUTO + LATE) **-1.4 to -1.9 %** ms/step at 1 user on both models, every run
+  within 0.1 %. At 4-8 users, where every verify read is 16-32 rows and takes the one launch's late
+  tiles, R0 -0.9 to +2.0 % against NAA and I6G +3.5 % at code 4u (all four runs 22.58-22.65 against
+  21.48-22.39) and +3.8 % at code 8u; one slow run each at story 4u (r1: R0 25.62 against ~22.1, I6G
+  28.13 against ~21.4; NAL2 had none).
+
+**Why the late tiles gain nothing, and lose in the engine (from the code).**
+1. *Nothing to win.* The default one launch's D asks for its first 4 of 7 k steps of `mix_down`
+   before it waits for S, and S (one workgroup a row, ~3 dependent batches) ends inside that time:
+   D's wait was already hidden. Taking it away is worth ~0 (the -0.2 to +0.5 µs above).
+2. *What the late form added sat on the critical path.* R, between the last D and every U, found
+   each K chunk's stream as `kz / n`: a 64-bit division a chunk (23 at n 2560, hc 4), wave-uniform,
+   so scalar code, unrolled eight times. The split launches' late reduce was 2744 instructions (2290
+   scalar) against the default reduce's 389; the late tile kernel (RT 32) 8871 against the default's
+   6989, +1905 of them scalar. Every wave of the 21 / 41 R workgroups (16 / 32 rows) ran it. And R
+   waited twice (S's count, then D's): two barriers and two device-scope fences where the default R
+   has one. Alone, that cost about what item 1 saved.
+3. *Why the engine sees more of it than `--perfhc1`.* `--perfhc1` never times a cold instruction
+   cache: warm runs the same kernel 24 times back to back, and `--cold` sweeps data with a copy
+   between reads, whose own code is small. In the engine each hc_read follows a layer of other
+   kernels, so its code is fetched again at every read; R's path was ~12 KB of scalar code that
+   branches over each division's slow path, so its fetches follow one another, on the critical path.
+   The same direction as the fast form and kernel A, which lost more in the engine than alone.
+4. *Not the cause.*
+   - Role scheduling and workgroup order: roles go by ticket and a role waits only on smaller
+     tickets, so every workgroup R waits for (S and D) has started; S's tickets are the smallest, so
+     R's wait for S is met long before D's. Nothing in the late form waits on a workgroup that is not
+     running, whatever the residency (335 / 371 workgroups at 16 / 32 rows: 16 / 32 S, 138 D, 21 / 41
+     R, 160 U).
+   - Poll bounds: the same loop (a relaxed load and `s_sleep 2` a poll, one acquire after) and the same
+     `R4D_ONE_SPIN_MAX` (2^24 polls, >= 2.5 s, then a trap that would have ended the server; none
+     did). The slow runs lost 0.8 and 1.7 s over ~220 steps, all four requests alike (tok/s 88-92
+     against ~106 at R0), first tokens on time.
+   - Waves per SIMD: 16-32 rows take RT 32, where the late tile kernel has the default's 111 VGPRs
+     and 12 waves a SIMD (33-64 rows: RT 64, 152 / 9 against 133 / 10).
+   - Spinning while other queues run: the late form spins less, not more (D no longer waits; R and
+     U wait as in the default). The other queues a card has in decode are the mover's and the
+     expert prefetch's AQL queues (few kernels) and the SDMA copy queues (no compute units).
+5. *The single slow runs* are run-level: the default arms have slow runs too (the first 8-user run,
+   a warm-up: NA +26 %, NA2 +14 %, NAA +7 % over the next), and the late norm changes the tokens (the
+   texts part), so expert routing, the heat engine's moves (up to 64 a step) and the expert
+   prefetch's re-measure (every 8192 passes) fall on other runs. `hn-tl` (below) times them per
+   kernel.
+
+**Fix (late kernels only; the same bytes).** `late_r_body` walks the chunks' starts against the next
+stream's start (`nb += n`: with kc <= n a chunk start moves on one stream at most), `late_d_body`
+finds its chunk's first stream by comparison, and R's two waits are one poll loop (`late_wait_sd`:
+one acquire, one barrier, one fence). Late reduce 2744 -> 1064 instructions (656 scalar), late tile
+kernel RT 32 8871 -> 7034 (the default 6989), RT 64 9601 -> 7765, late down tiles 1988 -> 1846; VGPRs
+and waves unchanged; the 115 existing functions instruction-identical. The emulator hashes every late
+case's outputs (x, gains, codes, rotated codes, d) before and after: identical (§10.5). So the KL
+gate's result on hcnorm holds for the fixed kernels.
+
+**Row range.** `RADIANCE_HC_LATE_NORM=A-B` takes the late norm in decode-band reads of A to B rows only
+(`hc_late_parse`: `1` = 1-64, `0` / empty / unset off; anything else, as `7-1`, `0-7`, `1-65`, `4`,
+`1-7x`, off with one warning). `1-7` gives every per-row read the split launches' late form and keeps
+the plain one launch from 8 rows: the window's 1-user gain without the tiles.
+
+**RADIANCE_HC_AUTO under the late norm.** The built-in table (`1`) takes the split launches at 1-2
+rows when the late norm takes the read (the late split launches were the fastest form at 1, 2, 4 and
+6 rows; the one launch's late form +5.4 to +7.2 µs at 1-2); an explicit AUTO SPEC is followed as
+written. Late forms are byte-identical to one another, so this moves no byte.
+
+**Tests.** Emulator: `check_late` expects AUTO's split launches below 8 rows; a mixed table (`1-7` and
+`8-64`) at every late case: inside its range each form (split, one launch, AUTO) gives the late bytes,
+outside it the plain bytes and no late kernel; `check_late_malformed`: nine malformed values, plain
+bytes. `r4d_selftest` `hc_read_one`: the same mixed table on the card (`r4d_hc_read_pin_late_spec`).
+
+### 10.9 The next window (`mainlobe/gpu-tests.sh hcnorm` on hcnorm2)
+
+Build off-GPU from the branch's head: `mainlobe/build-image.sh -r mainlobe/hcnorm -T hcnorm2` and
+`mainlobe/build-image.sh -r mainlobe/hcnorm -T hcnorm2-build --target build` (hcnorm and hcnorm-build,
+da081b4, stay as the before-the-fix reference). Then, production stopped:
+
+    OUT=~/hcnorm2-window mainlobe/gpu-tests.sh hcnorm   # hn-selftest hn-ab hn-tl, HCNORM-FINISHED (~2 h)
+    mainlobe/gpu-tests.sh hn-selftest   # --case hc_read_e4m3 (stops on a FAIL or fault), --perfhc1 at
+                                        # M 1 2 4 6 8 16 32 warm and --cold 256 (M=16: the one launch with
+                                        # and without the late norm), then M 16 and 32 on hcnorm-build
+                                        # (the late tiles before the fix, hn.perf1.log)
+    mainlobe/gpu-tests.sh hn-ab         # NAA NAL7 NALF NALF2 NAL72 NAA2 (~60 min): NAL7 = NAA +
+                                        # RADIANCE_HC_LATE_NORM=1-7, NALF = NAA + RADIANCE_HC_LATE_NORM=1
+                                        # (the fixed late tiles); optional NA NL P NAL1 (hcnorm, window
+                                        # combo's NAL)
+    mainlobe/gpu-tests.sh hn-tl         # RADIANCE_TIMELINE=32,400 at 4 users, two fixed-prompt code runs
+                                        # of 1024 tokens each, of NAA NAL1 NALF NAL7 (~25 min), then
+                                        # mainlobe/timeline.py and port/critpath.py on each (tl/hn-*.crit)
+    mainlobe/gpu-tests.sh hn-kl         # if not already run on hcnorm: the late bytes are the same
+
+By hand, the M=16 timing: `"${RUN[@]}" sh -c "$ST --perfhc1 16 30"` and `... --perfhc1 16 30 --cold 256`
+(§10.6's RUN and ST, image radiance-mainlobe:hcnorm2-build).
+
+**Pass, in order:**
+1. As §10.6 item 1 (33 / 33 / 33 `ok`; the late lines now also hold the row ranges on the card).
+2. `--perfhc1`: the late split launches as in window combo (-5 to -7 µs at 1-6 rows); at 16 and 32
+   rows the one launch's late form not slower than without it, and not slower than hcnorm-build's.
+3. hn-ab: T=0 texts NAA = NAA2, NAL7 = NAL72, NALF = NALF2 IDENTICAL (NAL7 and NALF differ from NAA,
+   and may differ from each other: a short prompt's prefill is one 25-53-row read). NAL7 -1.4 to -1.9 %
+   at 1 user as NAL was, and within ±0.5 % of NAA at 4 and 8 users (the plain tiles). NALF: at 1 user
+   as NAL7; at 4 and 8 users not above NAL7, or the late tiles stay out (deploy `1-7`).
+4. hn-tl: per call, hc_read's attributed and own ms under NALF against NAA and NAL1; where a slow
+   stretch shows, the kernels it lands in.
