@@ -256,6 +256,21 @@ Names used throughout:
 - **Use the convert image for any GPTQ conversion.** To make it permanent, add OpenBLAS to the Dockerfile's build
   stage, and the runtime library to the runtime stage if that stage ships libquant.
 
+## hc_read on the card (2026-10-25, `$ML_RESULTS/hcfast/RESULTS.md`)
+
+- **A design model is not a measurement.** The hcfast "fast per-row form" was modelled at ~15 µs per 4-row read.
+  The card took 45.7 µs (split launches: 33.2). Engine steps at 1 user got 22 % slower.
+  - It was byte-identical: 120/120 cases, every T=0 pairing identical.
+  - Run `--perfhc1` on a card before building engine arms on top of a new hc_read form.
+- **Fastest hc_read form per row count, measured:**
+  - M ≤ 2: one launch with upw 2 (−8 % at M=1);
+  - M=4 and M=6: the split launches;
+  - M ≥ 8: the one-launch tiles (−13 to −20 %).
+  - The engine effect of the best table is small (~−0.6 % at 8 users).
+- **INT6 GPTQ (R0-I6G):** KL +0.00176, a pass, with agentic +0.0045. Step time −3.6 to −7.6 % against R0 on the same
+  engine. Prompt reading +4 %: the tiled i6a8 GEMM's microbenchmark loss does not show end to end. The promotion
+  gates were run 2026-10-25 evening.
+
 ## Backlog
 
 - Draft-off v2: skip the history pass too, and measure acceptance after resume. v1 (`--draft-live-kv`, which keeps the history
