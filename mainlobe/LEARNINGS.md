@@ -280,6 +280,27 @@ Names used throughout:
   - Attribute by the record's step pass and weight name (the timeline JSONL carries `w` and the pass), not by the
     shape string.
 
+## Combined window and late norm (2026-10-25 evening, `$ML_RESULTS/combo/RESULTS.md`)
+
+- **`RADIANCE_HC_AUTO=1` (the measured table) is exact and small.** T=0 is identical to production. It is −0.5 to −1.2 %
+  at 4-8 users (−0.6 to −1.9 % on I6G) and 0 at 1 user.
+- **The late norm (`RADIANCE_HC_LATE_NORM`), split launches:** −5 to −7 µs a read at 1-6 rows (−16 to −31 %), and
+  −1.4 to −1.9 % per 1-user step in the engine.
+  - Its one-launch tiles were neutral in `--perfhc1` but 2-4 % slower in the engine at 16-32 rows.
+  - The cause, from the code: role R carried a 64-bit division per K chunk and 2.5x the scalar code. `--perfhc1` repeats
+    one kernel back to back, so the instruction cache stays warm; in the engine every read refetches that code.
+  - **A back-to-back microbenchmark does not price instruction fetch. Count a kernel's instructions too.**
+- **KL resolution:** a paired KL run over the 296 documents has a CI about ±0.0013 wide. A bound tighter than about 0.001
+  can't be shown, so set gate bounds the data can resolve. The late norm: −0.00055 [−0.00194, +0.00058] against a
+  +0.0005 rule.
+- **The verify is row-invariant.** With the MTP head's top-k at 6, T=0 texts sent alone stayed identical though the drafts
+  changed. The top-k knob itself nets −0.66 % (shorter steps, lower acceptance) and stays off.
+- **Process:**
+  - **Run window scripts from a frozen worktree.** An agent committed a new `gpu-tests.sh` into the worktree a window was
+    executing; bash read shifted bytes after the `case` and exited 1. Use `git worktree add --detach .../run-<name> <sha>`.
+  - Batched T=0 cells scatter ±2 % run to run (a stalled run reaches +26-31 %), and the default arms stall too. Gate on the
+    1-user cells and the multi-user mean, not on the worst single cell.
+
 ## Backlog
 
 - Draft-off v2: skip the history pass too, and measure acceptance after resume. v1 (`--draft-live-kv`, which keeps the history
