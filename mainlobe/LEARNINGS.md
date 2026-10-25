@@ -307,16 +307,34 @@ Names used throughout:
   - ar_hc_write: −7 % at 1 and 4 users, −16 % at 8 (the wht6 wire).
   - The step: −0.3 to −0.5 % at 1-4 users, −1.2 % at 8. Small, because a call is mostly launch, flag and the wait for
     the slower rank.
-- **Persistent expert grids (`RADIANCE_MOE_PERSIST`) lost in the engine** though `--perfmoe2` showed −4 to −7 %. Two
-  reasons:
-  1. **A grid that holds every CU starves the kernels that ran beside it.** Nine layers' unquantized bf16 experts
-     (`moe_gemm n_expert=2`, another queue) went 0.30 → 1.51 ms a step.
-  2. **Kernels 3x the size don't stream faster once they are fetched cold.** `--perfmoe2` runs warm, back to back.
-  - Before a persistent or whole-machine kernel, list what overlaps it in the timeline.
+- **Persistent expert grids (`RADIANCE_MOE_PERSIST`) lost in the engine** though `--perfmoe2` showed −4 to −7 % (round 1).
+  - **Corrected in round 2: nothing was starved.** The bf16 plain-expert GEMM's "0.30 → 1.51 ms" was its dispatch-to-end
+    time. Under the 288-workgroup grid it is dispatched at once and waits for a free slot, and critpath.py's split of
+    overlapping intervals moved ~0.8 ms of attribution from the experts to it. The real slowdown was elsewhere:
+    - In the 11 layers with protected experts, a serial five-kernel chain sits between moe_dec_up and moe_dec_down. It
+      costs 0.34 / 0.45 / 0.47 ms a step at 1 / 4 / 8 users, mostly launch gaps.
+    - The persistent down's four-column-tile items left the card idle in the last round.
+  - **The fix:** `RADIANCE_MOE_PROT=1` puts that chain in one launch beside the up. Window moe3, with `PERSIST=2`: −1.0 %
+    at 1 user, about −0.5 % at 4-8 users, exact. Deployed 2026-10-26.
+  - **Lesson:** an op's own (dispatch-to-end) time is not its cost once dispatch order changes. Measure the block's
+    critical path (`mainlobe/moeblock.py`: router end to block end, by layer kind).
+  - Code size remains a suspect for the persistent forms, because `--perfmoe2` runs them warm.
 - **Distinct experts a routed dispatch** (from /stats `experts.routed / experts.dispatches`): 25-27 / 62-70 / 87-109 at
   1/4/8 users, about half of independent top-10 picks.
 - **Don't build images during a speed window.** The ar2 window ran beside the moe2 image builds; its later arms drifted
   slower by ~1-3 %.
+
+## Deployed and measured (2026-10-26 morning, `$ML_RESULTS/speedtest2/RESULTS.md`)
+
+- **Production:** image combo3 (ar2 + moe2 round 2 on hcnorm2's code) and the R0-I6G container.
+  - Switches: KALL + `RADIANCE_HC_AUTO=1` + `RADIANCE_HC_LATE_NORM=1` + `RADIANCE_AR_ONEREAD=1` + `RADIANCE_MOE_PROT=1` +
+    `RADIANCE_MOE_PERSIST=2`.
+  - Live T=0 is byte-identical to the late-norm production. Code at 1 user: 13.47 ms/step (10-25 morning: 14.74).
+- **The same harness as 10-25, T=1 tok/s:**
+  - Against ORCA: +9 to +31 %; 8 x 58K 716.6 against 599.9.
+  - Against RefEngine: level at 8 users (+0.3 / +1.2 %), −5 to −9 % at 1-4 users (10-25: −14 to −17 %).
+- **Effective step time** (tokens a step x users / tok/s, the same formula for both): RefEngine 9-10 % shorter at 1 user,
+  7-8 % at 4, and ours shorter at 8. RefEngine's reported step is GPU-only; it adds 1.8-3.5 ms a step of host work.
 
 ## Backlog
 
