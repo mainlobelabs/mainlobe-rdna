@@ -421,8 +421,9 @@ floor (2.14 µs) against the engine's ~0.7 µs.
   device-scope loads with `s_sleep 2`, bounded by `R4D_ONE_SPIN_MAX`, one acquire after; no cache
   invalidate or clock read inside any loop.
 - Full tree with HIP in BuildKit: the 18 emulator tests, `r4d_isa_spin`, arch_test, runtime_test
-  PASS; `r4d_selftest` without a card 0 failures. Host build (gcc 15, HIP off), `ctest -LE
-  'gpu|oot|slow'`: 83 of 86, as the base (images, videos: no FFmpeg; ops_doc: mawk).
+  PASS; `r4d_selftest` without a card 0 failures. The image's test stage (`build-image.sh`'s command
+  with `--target test`): 112 of 112. Host build (gcc 15, HIP off), `ctest -LE 'gpu|oot|slow'`: 83
+  of 86, as the base (images, videos: no FFmpeg; ops_doc: mawk).
 - On the card (next window): `r4d_selftest --case hc_read_e4m3` now also holds the fast form to
   the split launches at 1-7 rows (upw 2 and 4 with the gate, 2 without, three repeats on one
   stream) and RADIANCE_HC_AUTO=1 at every row count 1-64 (one dispatch, same bytes).
