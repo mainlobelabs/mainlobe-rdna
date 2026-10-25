@@ -479,6 +479,13 @@ int     r4d_rad_moe_dec_down       (const RadArgs*, RadStream);
 int     r4d_rad_moe_dec_one_init   (const RadParam*, int, int rank, int world, void** out);
 int     r4d_rad_moe_dec_one        (const RadArgs*, RadStream);
 int64_t r4d_rad_moe_dec_one_scratch(const RadArgs*);
+/* MAINLOBE RADIANCE_MOE_PROT=1 (r4d_moe_persist.hip): a layer's protected experts -- moe_gemm
+ * bf16 gate_up, silu_mul and moe_gemm bf16 down over the trailing offsets -- in one launch; its
+ * init takes the launch's counters. No layout hook: the planes are the checkpoint's, as
+ * moe_gemm_bf16 reads them. */
+int  r4d_rad_moe_prot_one_init(const RadParam*, int, int rank, int world, void** out);
+void r4d_rad_moe_prot_one_fini(void*);
+int  r4d_rad_moe_prot_one     (const RadArgs*, RadStream);
 
 /* -- quantisation, norms and the fusions (r4d_*quant*.hip, r4d_qk_norm_rope_gate.hip) -- */
 int r4d_rad_quant_act_i8          (const RadArgs*, RadStream);

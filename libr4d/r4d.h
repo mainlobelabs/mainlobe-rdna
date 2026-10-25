@@ -667,6 +667,13 @@ void r4d_moe_persist_pin(int mode, int wgs, int g);
 // Test hook (MAINLOBE moe2): a moe_dec_up / moe_dec_down / moe_dec_one instance's counter block and
 // its word count (the persistent forms' claim line included), all zero between launches.
 int r4d_moe_dec_counters(void* inst, const unsigned int** ctr, uint32_t* words);
+// Test hooks (MAINLOBE moe2, RADIANCE_MOE_PROT): moe_prot_one's workgroups (0 the rule); an
+// instance's counter block and words, all zero between launches; the code-cache flush, 96 KiB
+// of straight-line code a workgroup over `wgs` workgroups (0: 288) on `stream` (a hipStream_t),
+// so the next launch fetches its code cold (r4d_selftest --perfmoe2 --cold-code).
+void r4d_moe_prot_pin(int wgs);
+int r4d_moe_prot_counters(void* inst, const unsigned int** ctr, uint32_t* words);
+int r4d_moe_code_flush(void* stream, int wgs);
 // Test hook: pins the MLA matrix row's key load. 0 is the launcher's rule (sixteen-byte vectors
 // wherever the cache rows are aligned to them), 1 the element-wise load the rule falls back to.
 // Bit-identical; r4d_selftest compares them and --perfmla times both.

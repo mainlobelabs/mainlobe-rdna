@@ -1069,6 +1069,24 @@ static const RadOperandSpec oMoeDecOne[] = {
     { "shared_gate",   RAD_OPD_IN,     0 },
     { "shared",        RAD_OPD_OUT,    0 },
 };
+/* MAINLOBE RADIANCE_MOE_PROT=1 (r4d_moe_persist.hip): `moe_prot_one`, a layer's protected experts
+ * in one launch -- moe_gemm's bf16 gate_up (a_order "token"), silu_mul, moe_gemm's bf16 down
+ * (a_order "sorted") over the trailing offsets. N is the gate_up width (2 K_dn), K the block
+ * input's, N_dn by K_dn the down's. */
+static const RadParamSpec pMoeProtOne[] = {
+    P_INT("M"), P_INT("N"), P_INT("K"), P_INT("N_dn"), P_INT("K_dn"), P_INT("n_expert"),
+    P_INT("top_k"), P_STR("dtype"),
+};
+static const RadOperandSpec oMoeProtOne[] = {
+    { "x",             RAD_OPD_IN,    0 },
+    { "w",             RAD_OPD_WTAB,  0 },
+    { "sorted_tok",    RAD_OPD_IN,    0 },
+    { "expert_offset", RAD_OPD_IN,    0 },
+    { "gate_up",       RAD_OPD_OUT,   0 },
+    { "d_w",           RAD_OPD_WTAB,  0 },
+    { "ff",            RAD_OPD_OUT,   0 },
+    { "y_expert",      RAD_OPD_INOUT, 0 },
+};
 static const RadParamSpec pMoeGather[] = {
     P_INT("M"), P_INT("n"), P_INT("top_k"), P_STR("dtype"),
     /* The shared arm's gate, present exactly when `shared` and `shared_gate` are: "sigmoid" or
@@ -3246,6 +3264,12 @@ static const RadOpSchema kSchemas[] = {
            "MAINLOBE, decode only: moe_dec_up and moe_dec_down in one launch, the down half reading "
            "the codes the gate_up half writes. Byte-identical to those two (and so to the kernels "
            "they stand in for)."),
+    SCHEMA("moe_prot_one", pMoeProtOne, oMoeProtOne,
+           "MAINLOBE, decode only: a layer's protected experts in one launch -- moe_gemm's bf16 "
+           "gate_up of `x` into `gate_up`, silu_mul of it into `ff`, moe_gemm's bf16 down of `ff` "
+           "into the protected rows of `y_expert` -- over the trailing offsets `expert_offset` "
+           "(n_expert + 1 entries, the live count last); rows past the live count are zeroed in "
+           "gate_up and y_expert. Byte-identical to those three ops."),
     SCHEMA("moe_gather", pMoeGather, oMoeGather,
            "scatters the sorted expert output back to token order and weights it. The sum over a "
            "token's slots runs in ASCENDING SLOT order, which is what makes it reproducible -- "
@@ -4442,6 +4466,13 @@ static const RadConstraint cMoeDecOne[] = {
     C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32), C_EQ("group", 128),
     C_IN("dtype", "w4nl64a8h"), C_DIV("N_sh", 256), C_LE("N_sh", 4096), C_IN("sh_dtype", "i8a8"),
     C_DIV("N_dn", 128), C_GE("N_dn", 2048), C_DIV("K_dn", 128), C_DIV("K_sh", 128),
+};
+/* MAINLOBE moe_prot_one: moe_gemm_bf16's tiles (64-wide columns, 64-deep K) on both projections, a
+ * decode step's rows, at most eight protected experts. */
+static const RadConstraint cMoeProtOne[] = {
+    C_GE("M", 1), C_LE("M", 32), C_DIV("N", 128), C_DIV("K", 64), C_DIV("N_dn", 64),
+    C_DIV("K_dn", 64), C_GE("n_expert", 1), C_LE("n_expert", 8), C_GE("top_k", 1),
+    C_LE("top_k", 32), C_IN("dtype", "bf16"),
 };
 /* The bf16 expert GEMM: 64-wide column tiles and 64-deep K passes, one table, no group. */
 static const RadConstraint cMoeGemmBf16[] = {
@@ -7616,6 +7647,20 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   r4d_rad_moe_dec_one_init, r4d_rad_moe_dec_fini, r4d_rad_moe_dec_one, r4d_rad_moe_dec_one_scratch,
   r4d_rad_layout_moe_dec_one, r4d_rad_relayout_moe_dec_one, nullptr,
   r4d_rad_unrelayout_moe_dec_one },
+
+/* MAINLOBE RADIANCE_MOE_PROT=1: a layer's protected experts in one launch (r4d_moe_persist.hip),
+ * issued ahead of the routed experts' first launch so the two run together. Its counters are the
+ * instance's, so the row is concurrent. No layout hook: the planes are the checkpoint's, as
+ * moe_gemm_bf16 reads them. */
+{ "moe_prot_one_bf16", "moe_prot_one", "moe",
+  "MAINLOBE: the protected experts' gate_up, silu_mul and down as one ticket-ordered list in one "
+  "launch of a few workgroups; a down item waits for its tile's silu_mul (a smaller ticket)",
+  "decode only (M <= 32); N = 2 K_dn; K, K_dn and N_dn multiples of 64; up to 8 experts",
+  "bf16 activation and planes ([N, K] and [N_dn, K_dn] row-major, as stored), f32 accumulate over "
+  "all of K, bf16 out rounded to nearest-even; silu_mul's f32 expression between",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cMoeProtOne), NOTUNE,
+  r4d_rad_moe_prot_one_init, r4d_rad_moe_prot_one_fini, r4d_rad_moe_prot_one, nullptr },
 
 { "moe_gemm_bf16", "moe_gemm", "moe",
   "the grouped GEMM with unquantised experts: one run of expert-sorted rows a block, bf16 WMMA over "

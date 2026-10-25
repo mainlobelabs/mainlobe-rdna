@@ -15,8 +15,8 @@
 //         group, quarter) of every expert, expert by expert. A tile's four quarters are adjacent,
 //         so they finish together and the last of them quantises the group.
 //   down  the shared down's (token tile, column chunk) items, then every (run tile, column
-//         chunk), expert by expert. A chunk is G 64-column tiles (4 to 16 tokens, 2 above), so a
-//         down item streams 33-50 KB through one pipeline instead of 8-13 KB.
+//         chunk), expert by expert. A chunk is G 64-column tiles: one up to 16 tokens (moe_dec's
+//         item, 8-13 KB), two above (17-25 KB through one pipeline).
 //   one   (the one launch, moe_dec_one) both lists in one grid: a down item waits for its tile's
 //         groups, a shared down item for the shared groups. A wait is only ever on an item of a
 //         smaller ticket, so it is already running and waits on nothing later (hc_read's one
@@ -1066,11 +1066,14 @@ uint32_t mp_grid(int which, uint32_t nmax) {
     return r4d_cliff_rows(P, 1u, kWaves);
 }
 
-/* Column tiles a down chunk: four through 16 tokens, two above (the combine's last arriver sums
- * M x 8 G 16-byte words alone); a test's pin; whole chunks of n. */
+/* Column tiles a down chunk: one through 16 tokens, two above; a test's pin; whole chunks of n.
+ * The moe2 window (port/moe2) measured four through 16 tokens: a chunk of four tiles is 33-50 KB
+ * a workgroup, and at the engine's 25-75 distinct experts the list's last round of such items left
+ * the down 11-13 % slower than moe_dec_down at 1 and 4 users; --perfmoe2's sweep had one tile best
+ * at 4 tokens and one or two equal at 32. */
 uint32_t mp_chunk(uint32_t M, uint32_t n) {
     const int pin = g_mp_g.load(std::memory_order_relaxed);
-    uint32_t G = pin > 0 ? (uint32_t)pin : (M <= 16u ? 4u : 2u);
+    uint32_t G = pin > 0 ? (uint32_t)pin : (M <= 16u ? 1u : 2u);
     while (G > 1u && n % (G * kFN)) G /= 2u;
     return G;
 }
@@ -1179,5 +1182,490 @@ int r4d_mp_one(const r4d_md::UpArgs& u, const r4d_md::DownArgs& d, unsigned int*
     mp_tell(2);
     const int rc = R4D_EMIT(stream, moe_persist_one_kernel, dim3(a.P), dim3(kThr), 0, a);
     if (rc != RAD_OK) return rc;
+    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* ==================================================================== moe_prot_one
+ *
+ * MAINLOBE RADIANCE_MOE_PROT=1 (mainlobe/MOE2.md, round 2): a layer's protected experts -- the few
+ * it keeps unquantised, sorted last behind the quantised ones -- in one launch. They are three ops
+ * between moe_dec_up and moe_dec_down: moe_gemm (bf16 gate_up: a block map, then the GEMM),
+ * silu_mul, moe_gemm (bf16 down: a block map, then the GEMM). Five kernels, each but the first
+ * block map ordered behind everything ahead of it on the queue, so the chain starts when
+ * moe_dec_up ends and holds moe_dec_down back by 27-35 us a layer of two (46-78 of four; the moe2
+ * window's timelines), mostly launch gaps: at one user no row is routed to them three times in
+ * four.
+ *
+ * Here they are one launch, which the block issues ahead of the routed experts' first. That reads
+ * nothing it writes, so the recorded pass leaves it unordered behind this one and the two run
+ * together; the down, which reads both, waits for both.
+ *
+ * The list, in ticket order: every (tile, half, column tile) of the [gate | up] product, a tile's
+ * 2 fp / 64 adjacent; then every (tile, column tile) of the down. A tile is 16 rows of a run from its
+ * first row (the routed experts' tiles). The two halves of a column tile count on a pair counter,
+ * and the second applies silu_mul to the pair's 16 x 64 and counts on the tile's readiness word;
+ * the tile's down items wait for its fp / 64 counts (hc_read's one-launch wait: bounded, one
+ * acquire). A wait is only ever for smaller tickets, which running workgroups hold.
+ *
+ * Byte-identical to the three ops: an output element is moe_gemm_bf16_kernel's -- the bf16 WMMA
+ * over the same fragments, one f32 accumulator over all of K in 16-deep steps from 0.0f, one bf16
+ * rounding -- and silu_mul's f32 expression over the stored gate and up. Rows past the live count
+ * are zeroed in gate_up and the down's rows, as the GEMMs' block maps zero them. */
+
+namespace r4d_mp {
+
+struct ProtArgs {
+    const uint16_t* x;            // [M, K] the block input, a token's row
+    const void* const* wgu;       // np planes [2 fp, K]: the gate's rows, then the up's
+    const void* const* wdn;       // np planes [n, fp]
+    const int32_t* sorted;        // [T]
+    const int32_t* off;           // [np + 1]: the protected runs, the live count last
+    uint16_t* gu;                 // [T, 2 fp] out
+    uint16_t* ff;                 // [T, fp] out
+    uint16_t* y;                  // [T, n] out: the protected rows and the dropped slots
+    unsigned int* ctr;            // [0] claim, [1] exit, the pairs, then the tiles' readiness
+    size_t wgu_s0, wdn_s0;        // a stacked plane's entry bytes; 0 marks a pointer table
+    uint32_t x_ld, wgu_ld, wdn_ld, gu_ld, ff_ld, y_ld;
+    uint32_t T, K, fp, n, np, top_k, ntmax;
+};
+
+}  // namespace r4d_mp
+
+namespace {
+
+constexpr uint32_t kBK16  = 64;                          // bf16 K a pass (moe_gemm_bf16's)
+constexpr uint32_t kP16   = kBK16 + 8;                   // its LDS pitch, in elements
+constexpr uint32_t kPmax  = 8;                           // protected experts a layer
+constexpr uint32_t kPOffB = 0;                           // [64][kP16] the weight's rows
+constexpr uint32_t kPOffA = kPOffB + kFN * kP16 * 2;     // [16][kP16] the activation's
+static_assert(kPOffA + kFM * kP16 * 2 <= kOffAs, "the bf16 staging lies below the item words");
+constexpr uint32_t kProtWgs = 32;                        // the rule's grid: one a WGP
+
+typedef __bf16 mp_v8bf __attribute__((ext_vector_type(8)));
+typedef float  mp_v8f  __attribute__((ext_vector_type(8)));
+
+/* moe_gemm_bf16_kernel's WMMA and fragment (r4d_moe.hip: mb_mma, mb_frag), copies. */
+__device__ __forceinline__ mp_v8f mp_mma16(mp_v8bf a, mp_v8bf b, mp_v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+}
+__device__ __forceinline__ mp_v8bf mp_frag16(const uint16_t* __restrict__ tile, uint32_t lane) {
+    const uint2* pw = (const uint2*)(tile + (lane & 15u) * kP16 + 4u * (lane >> 4));
+    union { uint2 w[2]; mp_v8bf f; } u;
+    u.w[0] = pw[0];
+    u.w[1] = pw[2];
+    return u.f;
+}
+/* silu_mul_kernel's element (r4d_model_bf16.hip): the gate first. */
+__device__ __forceinline__ uint16_t mp_silu_mul(uint16_t gate, uint16_t up) {
+    const float g = bf16_to_f32(gate);
+    return f32_to_bf16((g / (1.0f + expf(-g))) * bf16_to_f32(up));
+}
+
+/* A 16-row tile (s_tok: each row's activation row, -1 for none) against `ntile` 64-row tiles of a
+ * bf16 weight, K in 64-deep passes over (column tile, K pass), one pipeline. Wave w computes
+ * columns [16 w, 16 w + 16) of a tile: per pass four WMMA in K order, one accumulator a column tile
+ * from zero, as moe_gemm_bf16_kernel's wave does for its 16 x 16. The loads run three passes ahead
+ * in three register sets (the loop unrolled by three, the odd passes after it), each load issued by
+ * every thread (a dead row reads row 0 and stages zeros), so a wait counts loads exactly. `done(t,
+ * acc)` takes column tile t's accumulator; `wrow(t, r)` is its weight row r. */
+struct MpPre16 {
+    uint4 b[4];          // the weight's 16-byte chunks tid + 128 i of the pass's 512
+    uint4 a;             // the activation's chunk tid of 128
+};
+template <typename WRow, typename Done>
+__device__ __forceinline__ void mp_bf16_tiles(const uint16_t* __restrict__ A, uint32_t a_ld,
+                                              const uint16_t* W, uint32_t w_ld, uint32_t K,
+                                              uint32_t ntile, WRow wrow, Done done, uint8_t* lds) {
+    constexpr uint32_t kCPR = kBK16 / 8;                 // 16-byte chunks a staged row
+    constexpr uint32_t kBC = kFN * kCPR / kThr;
+    static_assert(kFM * kCPR == kThr && kBC == 4, "a chunk of the activation a thread, four of the weight");
+    uint16_t* const s_b = (uint16_t*)(lds + kPOffB);
+    uint16_t* const s_a = (uint16_t*)(lds + kPOffA);
+    const int32_t* const s_tok = (const int32_t*)(lds + kOffTok);
+    const uint32_t tid = mp_tid(), lane = tid % kWave, wave = tid / kWave;
+    const uint32_t ar = tid / kCPR, ak = (tid % kCPR) * 8u;
+    const int32_t ta = s_tok[ar];
+    const bool oka = ta >= 0;
+    const uint16_t* const arow = A + (size_t)(oka ? ta : 0) * a_ld + ak;
+    const uint32_t nK = K / kBK16, P = ntile * nK;
+
+    uint32_t it = 0, ik = 0, left = P;      /* the next pass to load, and how many after it */
+    /* Both lambdas always inline (five call sites of `step`): an outlined one would take the
+     * register sets by address. */
+    auto issue = [&](MpPre16& x) __attribute__((always_inline)) {
+        const uint32_t k0 = ik * kBK16;
+        x.a = mp_ld16((const uint8_t*)(arow + k0));
+#pragma unroll
+        for (uint32_t i = 0; i < kBC; ++i) {
+            const uint32_t c = tid + i * kThr;
+            x.b[i] = mp_ld16((const uint8_t*)(W + (size_t)wrow(it, c / kCPR) * w_ld + k0 +
+                                              (c % kCPR) * 8u));
+        }
+        if (left > 1) {
+            --left;
+            if (++ik == nK) { ik = 0; ++it; }
+        }
+    };
+    uint32_t ct = 0, ck = 0;                /* the pass being computed */
+    mp_v8f acc = (mp_v8f)(0.0f);
+    auto step = [&](MpPre16& x) __attribute__((always_inline)) {
+        lds_barrier();                       /* the previous pass's fragments are read */
+        /* A value select: `oka ? x.a : z4` is an lvalue select, and a select of addresses keeps the
+         * register sets out of SROA (in scratch). */
+        uint4 av = x.a;
+        if (!oka) av = make_uint4(0, 0, 0, 0);
+        *(uint4*)(s_a + ar * kP16 + ak) = av;
+#pragma unroll
+        for (uint32_t i = 0; i < kBC; ++i) {
+            const uint32_t c = tid + i * kThr;
+            *(uint4*)(s_b + (c / kCPR) * kP16 + (c % kCPR) * 8u) = x.b[i];
+        }
+        issue(x);
+        lds_barrier();
+#pragma unroll
+        for (uint32_t ks = 0; ks < kBK16; ks += 16)
+            acc = mp_mma16(mp_frag16(s_a + ks, lane), mp_frag16(s_b + wave * 16u * kP16 + ks, lane),
+                           acc);
+        if (ck == nK - 1) {
+            done(ct, acc);
+            acc = (mp_v8f)(0.0f);
+        }
+        if (++ck == nK) { ck = 0; ++ct; }
+    };
+    MpPre16 x0, x1, x2;
+    issue(x0);
+    issue(x1);
+    issue(x2);
+    uint32_t p = 0;
+    for (; p + 2 < P; p += 3) {
+        step(x0);
+        step(x1);
+        step(x2);
+    }
+    if (p < P) step(x0);
+    if (p + 1 < P) step(x1);
+}
+
+/* The protected runs, clamped to the live count: run e is [lo[e], hi[e]). Returns their 16-row
+ * tiles. */
+struct MpPRuns {
+    uint32_t lo[kPmax], hi[kPmax];
+    uint32_t live;
+};
+__device__ __forceinline__ uint32_t mp_prot_runs(const r4d_mp::ProtArgs& p, MpPRuns* r) {
+    const uint32_t ol = (uint32_t)p.off[p.np], live = ol < p.T ? ol : p.T;
+    uint32_t ntp = 0;
+#pragma unroll
+    for (uint32_t e = 0; e < kPmax; ++e) {
+        uint32_t a = 0, b = 0;
+        if (e < p.np) {
+            const uint32_t oa = (uint32_t)p.off[e], ob = (uint32_t)p.off[e + 1];
+            a = oa < live ? oa : live;
+            b = ob < live ? ob : live;
+            b = b > a ? b : a;
+        }
+        r->lo[e] = a;
+        r->hi[e] = b;
+        ntp += (b - a + kFM - 1) / kFM;
+    }
+    r->live = live;
+    return ntp;
+}
+/* Tile `tl`: its expert and rows. */
+__device__ __forceinline__ void mp_prot_tile(const MpPRuns& r, uint32_t tl, uint32_t* pe,
+                                             uint32_t* rs, uint32_t* re) {
+    uint32_t base = 0;
+    *pe = 0; *rs = 0; *re = 0;
+#pragma unroll
+    for (uint32_t e = 0; e < kPmax; ++e) {
+        const uint32_t c = (r.hi[e] - r.lo[e] + kFM - 1) / kFM;
+        if (tl >= base && tl < base + c) {
+            *pe = e;
+            *rs = r.lo[e] + (tl - base) * kFM;
+            *re = *rs + kFM < r.hi[e] ? *rs + kFM : r.hi[e];
+        }
+        base += c;
+    }
+}
+
+/* Gate_up item: half `h` (gate, up) of column tile `ct` of tile `tl`; the pair's second applies
+ * silu_mul and counts on the tile's readiness. */
+__device__ __forceinline__ void mp_prot_gu(const r4d_mp::ProtArgs& p, uint32_t pe, uint32_t rs,
+                                           uint32_t re, uint32_t tl, uint32_t h, uint32_t ct,
+                                           unsigned int* ready, uint8_t* lds) {
+    const uint32_t tid = mp_tid(), lane = tid % kWave, wave = tid / kWave;
+    int32_t* const s_tok = (int32_t*)(lds + kOffTok);
+    if (tid < kFM) {
+        int32_t tok = -1;
+        if (rs + tid < re) {
+            const int32_t f = p.sorted[rs + tid];
+            tok = f < 0 ? -1 : f / (int32_t)p.top_k;
+        }
+        s_tok[tid] = tok;
+    }
+    lds_barrier();
+    const uint16_t* const W = mp_uw((const uint16_t*)mp_wtab(p.wgu, p.wgu_s0, pe));
+    const uint32_t w0 = h * p.fp + ct * kFN;
+    auto wrow = [&](uint32_t, uint32_t c) { return w0 + c; };
+    auto done = [&](uint32_t, const mp_v8f& acc) {
+#pragma unroll
+        for (uint32_t k = 0; k < 8; ++k) {
+            const uint32_t row = rs + 8u * (lane >> 4) + k;
+            if (row < re)
+                p.gu[(size_t)row * p.gu_ld + w0 + wave * 16u + (lane & 15u)] = f32_to_bf16(acc[k]);
+        }
+    };
+    mp_bf16_tiles(p.x, p.x_ld, W, p.wgu_ld, p.K, 1u, wrow, done, lds);
+    const uint32_t nct = p.fp / kFN;
+    if (!mp_arrive(p.ctr + 2u + tl * nct + ct, 2u, lds)) return;
+    for (uint32_t e = tid; e < kFM * kFN; e += kThr) {
+        const uint32_t row = rs + e / kFN, c = ct * kFN + e % kFN;
+        if (row < re) {
+            const uint16_t* const gr = p.gu + (size_t)row * p.gu_ld;
+            p.ff[(size_t)row * p.ff_ld + c] = mp_silu_mul(gr[c], gr[p.fp + c]);
+        }
+    }
+    mp_done(ready + tl);
+}
+
+/* Down item: column tile `ch` of tile `tl`, after the tile's silu_mul. */
+__device__ __forceinline__ void mp_prot_dn(const r4d_mp::ProtArgs& p, uint32_t pe, uint32_t rs,
+                                           uint32_t re, uint32_t ch, uint8_t* lds) {
+    const uint32_t tid = mp_tid(), lane = tid % kWave, wave = tid / kWave;
+    int32_t* const s_tok = (int32_t*)(lds + kOffTok);
+    if (tid < kFM) {
+        int32_t tok = -1;
+        if (rs + tid < re) tok = p.sorted[rs + tid] < 0 ? -1 : (int32_t)(rs + tid);
+        s_tok[tid] = tok;
+    }
+    lds_barrier();
+    const uint16_t* const W = mp_uw((const uint16_t*)mp_wtab(p.wdn, p.wdn_s0, pe));
+    const uint32_t n0 = ch * kFN;
+    auto wrow = [&](uint32_t, uint32_t c) { return n0 + c; };
+    auto done = [&](uint32_t, const mp_v8f& acc) {
+#pragma unroll
+        for (uint32_t k = 0; k < 8; ++k) {
+            const uint32_t row = rs + 8u * (lane >> 4) + k;
+            if (row < re)
+                p.y[(size_t)row * p.y_ld + n0 + wave * 16u + (lane & 15u)] = f32_to_bf16(acc[k]);
+        }
+    };
+    mp_bf16_tiles(p.ff, p.ff_ld, W, p.wdn_ld, p.fp, 1u, wrow, done, lds);
+}
+
+/* The launch: the dropped slots zeroed, then every item claimed in ticket order -- a gate_up item
+ * draws its next ticket when it ends, a down item when it starts -- and the last workgroup out
+ * returns the claim, exit and readiness words to zero (the pair counters return themselves). A
+ * layer with no protected row does nothing past the zeroing. */
+__global__ __launch_bounds__(kThr) void moe_prot_one_kernel(const r4d_mp::ProtArgs p) {
+    __shared__ __attribute__((aligned(16))) uint8_t lds[kLds];
+    MpPRuns runs;
+    const uint32_t ntp = mp_prot_runs(p, &runs);
+    if (runs.live < p.T)
+        for (uint32_t row = runs.live + blockIdx.x; row < p.T; row += gridDim.x) {
+            for (uint32_t c = mp_tid(); c < 2u * p.fp; c += kThr) p.gu[(size_t)row * p.gu_ld + c] = 0;
+            for (uint32_t c = mp_tid(); c < p.n; c += kThr) p.y[(size_t)row * p.y_ld + c] = 0;
+        }
+    const uint32_t nct = p.fp / kFN, nch = p.n / kFN;
+    const uint32_t A = ntp * 2u * nct, N = A + ntp * nch;
+    if (N == 0) return;
+    unsigned int* const claim = p.ctr;
+    unsigned int* const exitc = p.ctr + 1;
+    unsigned int* const ready = p.ctr + 2u + p.ntmax * nct;
+    uint32_t pend = 0;
+    auto ahead = [&]() {
+        if (mp_tid() == 0)
+            pend = __hip_atomic_fetch_add(claim, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    };
+    auto take = [&]() -> uint32_t {
+        uint32_t* const s_sel = (uint32_t*)(lds + kOffSel);
+        if (mp_tid() == 0) s_sel[kSelClaim] = pend;
+        __syncthreads();
+        return (uint32_t)__builtin_amdgcn_readfirstlane((int)s_sel[kSelClaim]);
+    };
+    uint32_t pe = 0, rs = 0, re = 0;
+    uint32_t t = mp_claim(claim, lds);
+    while (t < A) {
+        const uint32_t tl = t / (2u * nct), r = t % (2u * nct);
+        mp_prot_tile(runs, tl, &pe, &rs, &re);
+        mp_prot_gu(p, pe, rs, re, tl, r / nct, r % nct, ready, lds);
+        t = mp_claim(claim, lds);
+    }
+    while (t < N) {
+        ahead();
+        const uint32_t x = t - A, tl = x / nch;
+        mp_prot_tile(runs, tl, &pe, &rs, &re);
+        mp_wait(ready + tl, nct);
+        mp_prot_dn(p, pe, rs, re, x % nch, lds);
+        t = take();
+    }
+    uint32_t* const s_last = (uint32_t*)(lds + kOffSel) + kSelLast;
+    __syncthreads();
+    if (mp_tid() == 0)
+        *s_last = __hip_atomic_fetch_add(exitc, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u ==
+                  gridDim.x;
+    __syncthreads();
+    if (*s_last) {
+        for (uint32_t i = mp_tid(); i < ntp; i += kThr)
+            __hip_atomic_store(&ready[i], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if (mp_tid() == 0) {
+            __hip_atomic_store(claim, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(exitc, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+}
+
+/* ---- the code-cache flush (a test's, r4d_selftest --perfmoe2 --cold-code): every workgroup runs
+ * 96 KiB of straight-line code once, more than a WGP's instruction cache holds, so the next
+ * launch fetches its code as the engine's do behind the other kernels of a layer. */
+__global__ __launch_bounds__(64) void moe_code_flush_kernel(uint32_t* sink) {
+    uint32_t x = threadIdx.x, y = blockIdx.x, z = 7u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile(".rept 12288\n\tv_add3_u32 %0, %0, %1, %2\n.endr" : "+v"(x) : "v"(y), "v"(z));
+#else
+    x += y + z;
+#endif
+    if (x == 0xFFFFFFFFu && sink) sink[0] = y;
+}
+
+std::atomic<int> g_prot_wgs{ 0 };    /* a test's grid, 0 the rule */
+
+struct PrInst {
+    unsigned int* ctr = nullptr;
+    uint32_t words = 0, ntmax = 0, nct = 0;
+};
+
+}  // namespace
+
+/* ---- moe_prot_one's launch (rows: moe_prot_one_bf16). Operands: the block input x [M, K], the
+ * gate_up table [np][2 fp, K], sorted, the protected offsets [np + 1], gate_up [T, 2 fp] out, the
+ * down table [np][n, fp], ff [T, fp] out, y [T, n] (the protected rows out). Parameters: N (2 fp), K,
+ * N_dn (n), K_dn (fp), n_expert (np), top_k, dtype. */
+namespace {
+int mp_ptab(const RadTensor* t, long long np, long long rows, long long cols,
+            const void* const** tab, size_t* s0, uint32_t* ld) {
+    if (!t || !t->data || t->rank != 3 || t->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (t->shape[0] < np || t->shape[1] < rows || t->shape[2] < cols) return R4D_NO(RAD_E_SHAPE);
+    if (t->stride[2] != 1 || t->stride[1] % 8 || (t->stride[0] * 2) % 16) return R4D_NO(RAD_E_STRIDE);
+    *tab = (const void* const*)t->data;
+    *s0 = (size_t)(t->stride[0] * 2);
+    *ld = (uint32_t)t->stride[1];
+    return RAD_OK;
+}
+}  // namespace
+
+extern "C" int r4d_rad_moe_prot_one(const RadArgs* a, RadStream stream) {
+    const PrInst* const inst = (const PrInst*)a->instance;
+    if (!inst || !inst->ctr) return R4D_NO(RAD_E_STATE);
+    const RadTensor* X  = r4d_opt(a, 0);
+    const RadTensor* S  = r4d_opt(a, 2);
+    const RadTensor* O  = r4d_opt(a, 3);
+    const RadTensor* GU = r4d_opt(a, 4);
+    const RadTensor* FF = r4d_opt(a, 6);
+    const RadTensor* Y  = r4d_opt(a, 7);
+    if (!X || !S || !O || !GU || !FF || !Y || !X->data || !S->data || !O->data || !GU->data ||
+        !FF->data || !Y->data)
+        return R4D_NO(RAD_E_INVAL);
+    const char* dt = r4d_gets(a, "dtype");
+    if (!dt || std::strcmp(dt, "bf16")) return R4D_NO(RAD_E_DTYPE);
+    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    const long long n = r4d_geti_or(a, "N_dn", 0), fp = r4d_geti_or(a, "K_dn", 0);
+    const long long np = r4d_geti_or(a, "n_expert", 0), top_k = r4d_geti_or(a, "top_k", 0);
+    if (N != 2 * fp || fp < (long long)kFN || fp % kFN || K < (long long)kBK16 || K % kBK16 ||
+        n < (long long)kFN || n % kFN || np < 1 || np > (long long)kPmax || top_k < 1 ||
+        top_k > (long long)kWave)
+        return R4D_NO(RAD_E_SHAPE);
+    if (X->dtype != RAD_BF16 || GU->dtype != RAD_BF16 || FF->dtype != RAD_BF16 ||
+        Y->dtype != RAD_BF16 || S->dtype != RAD_I32 || O->dtype != RAD_I32)
+        return R4D_NO(RAD_E_DTYPE);
+    long long M = 0, T = 0, T2 = 0, T3 = 0;
+    const long long x_ld = r4d_rows_pitch(X, K, &M);
+    const long long gu_ld = r4d_rows_pitch(GU, N, &T);
+    const long long ff_ld = r4d_rows_pitch(FF, fp, &T2);
+    const long long y_ld = r4d_rows_pitch(Y, n, &T3);
+    if (x_ld < 0 || gu_ld < 0 || ff_ld < 0 || y_ld < 0 || T < 1 || T2 < T || T3 < T)
+        return R4D_NO(RAD_E_STRIDE);
+    if (x_ld % 8 || ((uintptr_t)X->data % 16) || ((uintptr_t)FF->data % 16) || ff_ld % 8)
+        return R4D_NO(RAD_E_STRIDE);
+    if (M < (T + top_k - 1) / top_k || r4d_numel(S) < T || r4d_numel(O) < np + 1)
+        return R4D_NO(RAD_E_SHAPE);
+    if ((T + kFM - 1) / kFM + np > (long long)inst->ntmax || fp / kFN > (long long)inst->nct)
+        return R4D_NO(RAD_E_SHAPE);
+    r4d_mp::ProtArgs p;
+    std::memset(&p, 0, sizeof p);   /* the padding is part of the argument bytes */
+    int rc = mp_ptab(r4d_opt(a, 1), np, N, K, &p.wgu, &p.wgu_s0, &p.wgu_ld);
+    if (rc != RAD_OK) return rc;
+    rc = mp_ptab(r4d_opt(a, 5), np, n, fp, &p.wdn, &p.wdn_s0, &p.wdn_ld);
+    if (rc != RAD_OK) return rc;
+    p.x = (const uint16_t*)X->data;
+    p.sorted = (const int32_t*)S->data;
+    p.off = (const int32_t*)O->data;
+    p.gu = (uint16_t*)GU->data;
+    p.ff = (uint16_t*)FF->data;
+    p.y = (uint16_t*)Y->data;
+    p.ctr = inst->ctr;
+    p.x_ld = (uint32_t)x_ld; p.gu_ld = (uint32_t)gu_ld; p.ff_ld = (uint32_t)ff_ld;
+    p.y_ld = (uint32_t)y_ld;
+    p.T = (uint32_t)T; p.K = (uint32_t)K; p.fp = (uint32_t)fp; p.n = (uint32_t)n;
+    p.np = (uint32_t)np; p.top_k = (uint32_t)top_k; p.ntmax = inst->ntmax;
+    const int pin = g_prot_wgs.load(std::memory_order_relaxed);
+    const uint32_t P = r4d_cliff_rows(pin > 0 ? (uint32_t)pin : kProtWgs, 1u, kWaves);
+    rc = R4D_EMIT(stream, moe_prot_one_kernel, dim3(P), dim3(kThr), 0, p);
+    if (rc != RAD_OK) return rc;
+    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* The instance: its counters, zeroed, at the widest step (kTok tokens). */
+extern "C" int r4d_rad_moe_prot_one_init(const RadParam* params, int n_params, int, int,
+                                         void** out) {
+    if (!out) return RAD_E_INVAL;
+    *out = nullptr;
+    RadArgs a{};
+    a.p = params;
+    a.n_p = n_params;
+    const long long top_k = r4d_geti_or(&a, "top_k", 0), fp = r4d_geti_or(&a, "K_dn", 0);
+    if (top_k < 1 || top_k > (long long)kWave || fp < (long long)kFN || fp % kFN)
+        return RAD_E_SHAPE;
+    PrInst* in = new PrInst;
+    in->ntmax = (uint32_t)((kTok * top_k + kFM - 1) / kFM) + kPmax;
+    in->nct = (uint32_t)(fp / kFN);
+    in->words = 2u + in->ntmax * (in->nct + 1u);
+    void* d = nullptr;
+    const size_t bytes = (size_t)in->words * sizeof(unsigned int);
+    if (hipMalloc(&d, bytes) != hipSuccess) { delete in; return RAD_E_NOMEM; }
+    /* Zero before any launch reads it: the memset is on the null stream, which the engine's
+     * streams need not wait for, so wait here (md_take's note). */
+    if (hipMemset(d, 0, bytes) != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
+        (void)hipFree(d);
+        delete in;
+        return RAD_E_DEVICE;
+    }
+    in->ctr = (unsigned int*)d;
+    *out = in;
+    return RAD_OK;
+}
+
+extern "C" void r4d_rad_moe_prot_one_fini(void* inst) {
+    PrInst* in = (PrInst*)inst;
+    if (!in) return;
+    if (in->ctr) (void)hipFree(in->ctr);
+    delete in;
+}
+
+/* Test hooks (r4d.h): moe_prot_one's workgroups (0 the rule); an instance's counters, every word
+ * of which is zero at rest; the code-cache flush on `stream` (a hipStream_t) over `wgs` workgroups. */
+extern "C" void r4d_moe_prot_pin(int wgs) {
+    g_prot_wgs.store(wgs > 0 ? wgs : 0, std::memory_order_relaxed);
+}
+extern "C" int r4d_moe_prot_counters(void* inst, const unsigned int** ctr, uint32_t* words) {
+    const PrInst* in = (const PrInst*)inst;
+    if (!in || !in->ctr || !ctr || !words) return RAD_E_INVAL;
+    *ctr = in->ctr;
+    *words = in->words;
+    return RAD_OK;
+}
+extern "C" int r4d_moe_code_flush(void* stream, int wgs) {
+    hipLaunchKernelGGL(moe_code_flush_kernel, dim3(wgs > 0 ? (uint32_t)wgs : 288u), dim3(64), 0,
+                       (hipStream_t)stream, nullptr);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

@@ -1835,6 +1835,7 @@ at every size.
 | `moe_dec_up` | `M`(range) `N` `K` `n_expert` `top_k` `group` `dtype` `N_odd`/opt `K_odd`/opt `parts`/opt `N_sh` `sh_dtype` | `a`, `a_scale`, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_odd`wt, `w_odd_scale`wt → `gate_up`, `q`, `q_scale`; `sh_a`, `sh_a_scale`, `sh_w`w, `sh_w_scale`w → `sh_q`, `sh_q_scale` |
 | `moe_dec_down` | `M`(range) `N` `K` `n_expert` `top_k` `group` `dtype` `N_odd`/opt `K_odd`/opt `K_sh` `sh_dtype` `act`:str/opt | `a`, `a_scale`, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_odd`wt, `w_odd_scale`wt, `expert_w`, `y_expert`:inout → `y`; `sh_a`, `sh_a_scale`, `sh_w`w, `sh_w_scale`w, `shared_gate` → `shared` |
 | `moe_dec_one` | `M`(range) `N` `K` `n_expert` `top_k` `group` `dtype` `N_odd`/opt `K_odd`/opt `parts`/opt `N_sh` `sh_dtype` `N_dn` `K_dn` `K_dn_odd`/opt `K_sh` `act`:str/opt | `a`, `a_scale`, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_odd`wt, `w_odd_scale`wt → `gate_up`, `q`, `q_scale`; `sh_a`, `sh_a_scale`, `sh_w`w, `sh_w_scale`w → `sh_q`, `sh_q_scale`; `d_w`wt, `d_w_scale`wt, `d_w_odd`wt, `d_w_odd_scale`wt, `expert_w`, `y_expert`:inout → `y`; `sh_dw`w, `sh_dw_scale`w, `shared_gate` → `shared` |
+| `moe_prot_one` | `M`(range) `N` `K` `N_dn` `K_dn` `n_expert` `top_k` `dtype` | `x`, `w`wt, `sorted_tok`, `expert_offset` → `gate_up`; `d_w`wt → `ff`, `y_expert`:inout |
 
 The arithmetic is the same whether a kernel is handed the tables or the stacked form
 ([Weight operands and weight tables](#weight-operands-and-weight-tables)).
@@ -1937,6 +1938,18 @@ tables `d_w`.. `d_w_odd_scale`, `expert_w`, `y_expert`, `y`, the shared down's `
 the pair. libr4d's `moe_dec_one_w4nl64` takes what the pair takes, with an even count of experts
 (two equal parity classes: a table operand takes an equal share of the tables' weights); its
 counters are an instance's, as the pair's.
+
+**`moe_prot_one`** (MAINLOBE, device-only; `mainlobe/MOE2.md`, `RADIANCE_MOE_PROT=1`) is a layer's
+protected experts -- the few its block keeps in bf16, sorted last -- in one launch: `moe_gemm`'s
+bf16 gate_up of `x` (`a_order` "token") into `gate_up`, `silu_mul` of it into `ff`, and `moe_gemm`'s
+bf16 down of `ff` (`a_order` "sorted") into their rows of `y_expert`, over the trailing offsets
+`expert_offset` (`n_expert` + 1 entries, the live count last); rows past the live count are zeroed
+in `gate_up` and `y_expert`, as the GEMMs' block maps zero them. `N` is the gate_up width (2
+`K_dn`), `N_dn` by `K_dn` the down's. Byte-identical to the three ops (rows of `ff` other than the
+protected ones are left as they were, where `silu_mul` writes every row). The block issues it ahead
+of the routed experts' first launch, which reads nothing it writes, so a recorded pass runs the two
+together. libr4d's `moe_prot_one_bf16` takes up to 8 experts, `M` up to 32, `top_k` up to 32; its
+counters are an instance's.
 
 **`moe_gemm_q_mod4`** is the same GEMM over four classes by the expert's number mod 4. `w`/`w_scale`
 hold class 0 at `[N, K]` and `w_q`/`w_q_scale` class `q` at `[N_q, K_q]` (defaulting to `N`, `K`);
