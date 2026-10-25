@@ -4,10 +4,10 @@
 // moe_dec_up and moe_dec_down (r4d_moe_dec.hip, RADIANCE_MOE_FUSED) launch one workgroup a possible
 // item: a grid of 16-row run-tile slots by window, (slots x quantiser groups x 4) workgroups for the
 // gate_up and (shared tiles + slots) x column groups for the down. Most slots are empty at decode:
-// at four users' 160 sorted rows the gate_up grid has 1920 routed workgroups for ~600 items and
-// the down 6440 workgroups for ~1300 items at eight users. Every workgroup, empty or not, first
+// at four users' 160 sorted rows the gate_up grid has 1920 routed workgroups for ~650 items and
+// the down 6440 workgroups for ~2100 items at eight users. Every workgroup, empty or not, first
 // searches the expert offsets (two barriers), and a down item is two or three K passes of 4 KB
-// behind that search, the table loads and an arrival: a chain of memory round trips for 8-12 KB.
+// behind that search, the table loads and an arrival: a chain of memory round trips for 8-13 KB.
 //
 // Here the same items run as a packed list in a persistent grid:
 //
@@ -16,7 +16,7 @@
 //         so they finish together and the last of them quantises the group.
 //   down  the shared down's (token tile, column chunk) items, then every (run tile, column
 //         chunk), expert by expert. A chunk is G 64-column tiles (4 to 16 tokens, 2 above), so a
-//         down item streams 32-48 KB through one pipeline instead of 8-12 KB.
+//         down item streams 33-50 KB through one pipeline instead of 8-13 KB.
 //   one   (the one launch, moe_dec_one) both lists in one grid: a down item waits for its tile's
 //         groups, a shared down item for the shared groups. A wait is only ever on an item of a
 //         smaller ticket, so it is already running and waits on nothing later (hc_read's one
@@ -715,8 +715,61 @@ __device__ __forceinline__ void mp_up_routed(const UpArgs& p, const MpDec& d, ui
     if (ready) mp_done(ready + (q0 - g));
 }
 
+/* One output word of the combine (r4d_ar_gather_word<false>'s arithmetic, the gathering write's own:
+ * the row's slots summed in ascending slot order, each a bf16 row times its weight, rounded to bf16,
+ * the shared arm folded under its gate) with every slot row and the shared row asked for at once:
+ * there a word is three dependent round trips to L2 (four slots at a time), here one (a top-10
+ * row). */
+constexpr int kCB = 12;   /* slot rows a batch: a top-10 row in one */
+struct MpWord {
+    int   ii[kCB];
+    int4  v[kCB];
+    int4  sh;
+};
+__device__ __forceinline__ void mp_word_load(const DownArgs& p, const int* s_i, uint32_t row,
+                                             uint32_t i0, int j0, MpWord& w) {
+    const int K = (int)p.top_k;
+#pragma unroll
+    for (int u = 0; u < kCB; ++u) {
+        w.ii[u] = j0 + u < K ? s_i[row * (uint32_t)K + (uint32_t)(j0 + u)] : -1;
+        w.v[u] = *reinterpret_cast<const int4*>(p.ye + (size_t)(w.ii[u] < 0 ? 0 : w.ii[u]) * p.ye_ld +
+                                                 i0);
+    }
+}
+__device__ __forceinline__ void mp_word_sum(const DownArgs& p, const float* s_w, uint32_t row,
+                                            int j0, const MpWord& w, float (&acc)[8]) {
+    const int K = (int)p.top_k;
+#pragma unroll
+    for (int u = 0; u < kCB; ++u) {
+        if (w.ii[u] < 0) continue;
+        const float wj = s_w[row * (uint32_t)K + (uint32_t)(j0 + u)];
+        const unsigned short* ve = reinterpret_cast<const unsigned short*>(&w.v[u]);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[e] += wj * bf2f(ve[e]);
+    }
+}
+__device__ __forceinline__ int4 mp_word_out(const DownArgs& p, const float* s_g, uint32_t row,
+                                            const int4& sh, const float (&acc)[8]) {
+    int4 out;
+    unsigned short* oe = reinterpret_cast<unsigned short*>(&out);
+    if (!p.sh) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) oe[e] = arg_bf16_rne(acc[e]);
+    } else {
+        const float gate = s_g[row];
+        const unsigned short* shp = reinterpret_cast<const unsigned short*>(&sh);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const unsigned short g = arg_bf16_rne(acc[e]);
+            const unsigned short pr = arg_bf16_rne(bf2f(shp[e]) * gate);
+            oe[e] = arg_bf16_rne(bf2f(pr) + bf2f(g));
+        }
+    }
+    return out;
+}
+
 /* The combine of the column chunk at n0 (md_combine): every token's routed rows summed in slot
- * order with the shared expert folded in, r4d_ar_gather_word over the slot table. */
+ * order with the shared expert folded in, over the slot table r4d_ar_gather_hc_write builds. */
 __device__ __forceinline__ void mp_combine(const DownArgs& p, uint32_t n0, uint32_t width,
                                            uint8_t* lds) {
     const uint32_t tid = mp_tid(), K = p.top_k, nslot = p.M * K;
@@ -737,16 +790,22 @@ __device__ __forceinline__ void mp_combine(const DownArgs& p, uint32_t n0, uint3
             s_g[r] = p.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
         }
     __syncthreads();
-    R4dArGather G;
-    G.ye = p.ye; G.ew = p.ew; G.sorted = p.sorted; G.sh = p.sh; G.sg = p.sg;
-    G.ye_ld = (long)p.ye_ld; G.ew_ld = (long)p.ew_ld; G.sh_ld = (long)p.sh_ld;
-    G.sg_ld = (long)p.sg_ld; G.top_k = (int)K; G.T = (int)p.T; G.sig = (int)p.sig;
-    const uint32_t wpr = width / 8u;
-    for (uint32_t w = tid; w < p.M * wpr; w += kThr) {
+    const uint32_t wpr = width / 8u, nw = p.M * wpr;
+    for (uint32_t w = tid; w < nw; w += kThr) {
         const uint32_t row = w / wpr, i0 = n0 + (w % wpr) * 8u;
-        const int4 o = r4d_ar_gather_word<false>(G, nullptr, s_i, s_w, s_g, (int)row, (int)row,
-                                                  (int)i0);
-        *reinterpret_cast<int4*>(p.y + (size_t)row * p.y_ld + i0) = o;
+        float acc[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
+        /* The shared row with the slots, unconditionally (a block without the arm reads a slot
+         * row it does not use), so it waits with them. */
+        const int4 sh = *reinterpret_cast<const int4*>(p.sh ? p.sh + (size_t)row * p.sh_ld + i0
+                                                            : p.ye + i0);
+        for (int j0 = 0; j0 < (int)K; j0 += kCB) {
+            MpWord x;
+            mp_word_load(p, s_i, row, i0, j0, x);
+            mp_word_sum(p, s_w, row, j0, x, acc);
+        }
+        *reinterpret_cast<int4*>(p.y + (size_t)row * p.y_ld + i0) = mp_word_out(p, s_g, row, sh, acc);
     }
 }
 
@@ -1008,7 +1067,7 @@ uint32_t mp_grid(int which, uint32_t nmax) {
 }
 
 /* Column tiles a down chunk: four through 16 tokens, two above (the combine's last arriver sums
- * M x 64 G words alone); a test's pin; whole chunks of n. */
+ * M x 8 G 16-byte words alone); a test's pin; whole chunks of n. */
 uint32_t mp_chunk(uint32_t M, uint32_t n) {
     const int pin = g_mp_g.load(std::memory_order_relaxed);
     uint32_t G = pin > 0 ? (uint32_t)pin : (M <= 16u ? 4u : 2u);
