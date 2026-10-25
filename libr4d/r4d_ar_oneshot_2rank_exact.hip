@@ -428,6 +428,14 @@ void r4d_ar_hc_write(long peer_scratch, long my_scratch, long peer_flags, long m
   if (nt < 64) nt = 64;
   if (nt > 1024) nt = 1024;
   nt &= ~31;   // whole waves: the push check's wave sum reads all 32 lanes
+  /* MAINLOBE ar2, RADIANCE_AR_ONEREAD=1 (r4d_ar_1r.hip): the same all-reduce and write with one
+   * read of the peer's message and every load in flight at once, on this geometry; a shape it does
+   * not serve comes back here. Same protocol, so either kernel pairs with the other. */
+  if (r4d_ar_oneread_on() &&
+      r4d_ar_hc_write_1r_launch(peer_scratch, my_scratch, peer_flags, my_flags, seq_ctrs,
+                                slot_stride16, y, inj, h, n16, n, hc, irow, hrow, stream_i, nb,
+                                nt, drain, acq, (long)nbw, gate, gate_ctr) == 0)
+    return;
   r4d_ar_hc_write_kernel<<<nb, nt, 0, st>>>(
       (int4*)y, (int4*)peer_scratch, (const int4*)my_scratch, (unsigned*)peer_flags,
       (unsigned*)my_flags, (unsigned*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h,

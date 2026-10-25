@@ -398,7 +398,7 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
                 ${R4D_DIR}/r4d_moe_mxfp4.hip ${R4D_DIR}/r4d_mla.hip ${R4D_DIR}/r4d_quant_act_fp8.hip
                 ${R4D_DIR}/r4d_spec_sample_f32.hip ${R4D_DIR}/r4d_gemm_fp8a8.hip
                 ${R4D_DIR}/r4d_model_bf16.hip ${R4D_DIR}/r4d_moe.hip ${R4D_DIR}/r4d_hc_bf16.hip ${R4D_DIR}/r4d_rowtopk_bf16.hip ${R4D_DIR}/r4d_sample_stages_f32.hip ${R4D_DIR}/r4d_moe_dec.hip ${R4D_DIR}/r4d_fused_quant_fp8.hip
-                ${R4D_DIR}/r4d_moe_persist.hip)
+                ${R4D_DIR}/r4d_moe_persist.hip ${R4D_DIR}/r4d_ar_1r.hip ${R4D_DIR}/r4d_ar_oneshot_2rank_wht6.hip)
 # spec: MAINLOBE's sampled drafts (draft_sample, sample_pick_spec) against core/sample/spec_ref.cpp.
 # argemm: MAINLOBE's ar_gemm_hc_write (the int8 narrow tile with the all-reduce + hc write
 # epilogue) on two emulated ranks, against the unfused chain and its f32 model.
@@ -421,8 +421,13 @@ set(R4D_EMU_HOST ${R4D_DIR}/r4d_layout.cpp ${R4D_DIR}/r4d_fp8_layout.cpp)
 # moedec: MAINLOBE RADIANCE_MOE_FUSED's two launches (r4d_moe_dec.hip) against the routed and
 # shared experts' separate GEMMs, gated quantisers (r4d_fused_quant_fp8.hip, built here for them)
 # and the gather, byte for byte; `moedec sweep` every row count 1 to 32 (`slow`).
+# ar1r: MAINLOBE ar2's ar_hc_write with one read of the peer's message (RADIANCE_AR_ONEREAD,
+# r4d_ar_1r.hip) on two emulated ranks at once, each an OS thread, against the two-read kernel's
+# arithmetic, byte for byte; the push check's wait with the peer's flags raised before its bytes.
+# And the rotated wire's write (r4d_ar_oneshot_2rank_wht6.hip, built here for it): today's kernel
+# against the one-read form, on both ranks and beside each other.
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec argemm
-                  cliff hcread prefetch i6a8 draft moedec)
+                  cliff hcread prefetch i6a8 draft moedec ar1r)
 set(R4D_EMU_BUILT OFF)
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   # No fiber switch for this ISA.
@@ -463,7 +468,8 @@ else()
                 ${R4D_EMU}/test_f32.cpp ${R4D_EMU}/test_mhc.cpp ${R4D_EMU}/test_fp8f32.cpp
                 ${R4D_EMU}/test_kda.cpp ${R4D_EMU}/test_moemx.cpp ${R4D_EMU}/test_mla.cpp
                 ${R4D_EMU}/test_moefuse.cpp ${R4D_EMU}/test_spec.cpp ${R4D_EMU}/test_argemm.cpp
-                ${R4D_EMU}/test_cliff.cpp ${R4D_EMU}/test_hcread.cpp ${R4D_EMU}/test_prefetch.cpp ${R4D_EMU}/test_i6a8.cpp ${R4D_EMU}/test_draft.cpp ${R4D_EMU}/test_moedec.cpp)
+                ${R4D_EMU}/test_cliff.cpp ${R4D_EMU}/test_hcread.cpp ${R4D_EMU}/test_prefetch.cpp ${R4D_EMU}/test_i6a8.cpp ${R4D_EMU}/test_draft.cpp ${R4D_EMU}/test_moedec.cpp
+                ${R4D_EMU}/test_ar1r.cpp)
       get_filename_component(stem ${src} NAME_WE)
       set(lang "")
       if(src MATCHES "\\.hip$")
@@ -501,7 +507,7 @@ else()
   endif()
 endif()
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec argemm cliff hcread prefetch i6a8 draft moedec)
+  foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec argemm cliff hcread prefetch i6a8 draft moedec ar1r)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The attention cases take about 11 s, 7 of them in the two long prefills on the WMMA kernel,
@@ -513,6 +519,7 @@ if(R4D_EMU_BUILT)
   set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
                        r4d_emu_spec r4d_emu_argemm r4d_emu_cliff r4d_emu_hcread r4d_emu_prefetch r4d_emu_i6a8 r4d_emu_draft r4d_emu_moedec
+                       r4d_emu_ar1r
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can
   # load one -- expand bit for bit, shrink to its bound. kda_update is held to libref's within
