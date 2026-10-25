@@ -229,10 +229,16 @@ Names used throughout:
 - **The decode step is kernel-bound.** The timeline gives 14.5 ms of kernel time in a ~15.1 ms step at 1 user and
   ~1,190 kernels a step. RefEngine's lead is in kernel time and bytes, not launches.
   - A per-packet timeline signal inflates the gaps (18.1 ms spans), so trust busy time and not idle time.
-- **Two skinny GEMMs take ~2.2 ms a 1-user step:** `gemm_nt` bf16 N=48 (`ssm_ab`, 36 a step, ~36 µs) and
-  `gemm_nt_q` i8a8 N=256 (attention k/v, 30 a step, ~30 µs).
-  - Production has no tune cache, so every shape runs its plugin's first variant or law. `rad-tune` (the skinny
-    GEMM's `sk` split-K axis among ~900 points) is the first thing to try.
+- **Retracted (window B): "two skinny GEMMs take ~2.2 ms a 1-user step".** The per-op table sums each kernel's own
+  duration, and played decode passes overlap independent dispatches. `gemm_nt` bf16 N=48 (`ssm_ab`) runs beside the
+  N=8192 in_proj and ends 3 µs after it; attention k/v run beside q. Neither is on the critical path.
+  - `rad-tune` found 6 µs variants for the N=48 shape in isolation, and the engine's step did not move.
+  - Rank ops by exclusive (critical-path) time, never by summed kernel time.
+- **A rad-tune cache (20 rows, about a minute to make) changes no decode step time here.** It does change T=0 text,
+  deterministically (another split-K rounds differently). Production keeps no cache.
+- **INT6 RTN fails the KL gate:** R0 0.02039 → 0.02698, paired +0.00659 [+0.00534, +0.00798] against a +0.003 budget,
+  worst in agentic and long text. The trunk's Grams are recorded (168 files, 1.0M tokens, 7 min) for the GPTQ
+  variant.
 - **INT6 (RTN) container:**
   - −3 to −5 % ms/step at 1-4 users and ~0 at 8 users verifying 32 rows.
   - The tiled i6a8 prefill GEMM is 18-19 % slower than int8 at M=2048.
