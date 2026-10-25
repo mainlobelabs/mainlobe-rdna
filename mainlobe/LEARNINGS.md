@@ -271,6 +271,15 @@ Names used throughout:
   engine. Prompt reading +4 %: the tiled i6a8 GEMM's microbenchmark loss does not show end to end. The promotion
   gates were run 2026-10-25 evening.
 
+## Reading timelines (2026-10-25)
+
+- **Don't infer a block from an op's shape label.** The `moe_gemm_q ... n_expert=510` rows were nine trunk layers that
+  keep two experts plain, not the MTP head. The head (blk.48) shows as `n_expert=512` with critpath.py's `[draft]`
+  tag, and its routed experts cost only 0.13 ms (1 user) and 0.45 ms (8 users) a step.
+  - The `RADIANCE_MTP_TOPK` knob (`mainlobe/mtpk`) can therefore save ≤ 0.9 %.
+  - Attribute by the record's step pass and weight name (the timeline JSONL carries `w` and the pass), not by the
+    shape string.
+
 ## Backlog
 
 - Draft-off v2: skip the history pass too, and measure acceptance after resume. v1 (`--draft-live-kv`, which keeps the history
