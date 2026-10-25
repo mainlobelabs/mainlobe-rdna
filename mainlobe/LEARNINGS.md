@@ -301,6 +301,23 @@ Names used throughout:
   - Batched T=0 cells scatter ±2 % run to run (a stalled run reaches +26-31 %), and the default arms stall too. Gate on the
     1-user cells and the multi-user mean, not on the worst single cell.
 
+## ar2 and moe2 (2026-10-26 night, `$ML_RESULTS/ar2/RESULTS.md`, `.../moe2/RESULTS.md`)
+
+- **`RADIANCE_AR_ONEREAD=1`** (one read of the peer's message, all loads in flight) is exact on the card.
+  - ar_hc_write: −7 % at 1 and 4 users, −16 % at 8 (the wht6 wire).
+  - The step: −0.3 to −0.5 % at 1-4 users, −1.2 % at 8. Small, because a call is mostly launch, flag and the wait for
+    the slower rank.
+- **Persistent expert grids (`RADIANCE_MOE_PERSIST`) lost in the engine** though `--perfmoe2` showed −4 to −7 %. Two
+  reasons:
+  1. **A grid that holds every CU starves the kernels that ran beside it.** Nine layers' unquantized bf16 experts
+     (`moe_gemm n_expert=2`, another queue) went 0.30 → 1.51 ms a step.
+  2. **Kernels 3x the size don't stream faster once they are fetched cold.** `--perfmoe2` runs warm, back to back.
+  - Before a persistent or whole-machine kernel, list what overlaps it in the timeline.
+- **Distinct experts a routed dispatch** (from /stats `experts.routed / experts.dispatches`): 25-27 / 62-70 / 87-109 at
+  1/4/8 users, about half of independent top-10 picks.
+- **Don't build images during a speed window.** The ar2 window ran beside the moe2 image builds; its later arms drifted
+  slower by ~1-3 %.
+
 ## Backlog
 
 - Draft-off v2: skip the history pass too, and measure acceptance after resume. v1 (`--draft-live-kv`, which keeps the history
