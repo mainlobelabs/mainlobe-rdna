@@ -258,6 +258,9 @@ struct MoeFP8 {
         /* MAINLOBE RADIANCE_MOE_PERSIST (rad_arch.h: moe_persist_mode): 2 also declares
          * `moe_dec_one` beside the pair (MoeFP8::op_dec_one); 0 and 1 declare nothing more. */
         int     persist      = 0;
+        /* MAINLOBE RADIANCE_MOE_PROT (rad_arch.h: moe_prot_mode): 1 also declares `moe_prot_one`
+         * beside the protected experts' three ops (MoeFP8::op_prot_one). */
+        int     prot         = 0;
     };
 
     /* Only the four planes with one row per (token, slot) are a pass tall; everything else has one
@@ -384,6 +387,7 @@ struct MoeFP8 {
      * w5nl64a8h) each projection of each layer takes its own experts'. */
     int                     fmt[2] = { 0, 0 };
     std::vector<rad_weight> w_pgu, w_pdn;
+    int64_t                 prot_w = 0;   /* a protected expert's width on this rank */
     rad_buf                 b_pgu = 0;
     ActFP8                  pff{};
     GateQuantFP8            gq_prot{};
@@ -409,6 +413,10 @@ struct MoeFP8 {
     /* MAINLOBE RADIANCE_MOE_PERSIST=2: the pair in one launch (moe_dec_one), issued in its place on
      * the same passes where it resolved, behind the protected experts' launches. */
     rad_op  op_dec_one = 0;
+    /* MAINLOBE RADIANCE_MOE_PROT=1: the protected experts' three launches as one (moe_prot_one),
+     * issued ahead of the routed experts' on the passes the pair takes, in place of the three. */
+    rad_op  op_prot_one = 0;
+    void declare_prot_one(RadBuilder* b, int64_t rows);
     int  declare_dec(RadBuilder* b, int64_t wq0, int64_t wq1);
     void declare_dec_one(RadBuilder* b, int64_t wq0, int64_t wq1, int64_t rows,
                          const std::vector<rad_weight>& wu, const std::vector<rad_weight>& wd);
@@ -1211,6 +1219,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         /* The gate_up and gate outputs, bf16, one sorted row each; regular experts' rows are
          * unused. */
+        prot_w = wp;
         b_pgu = decl_b(b, nm.f("blk.%d.moe_prot_gu", l), RAD_BF16, {c.rows * c.top_k, 2 * wp});
         pff.x = decl_b(b, nm.f("blk.%d.moe_prot_ff", l), RAD_BF16, {c.rows * c.top_k, wp});
         if (!b_pgu || !pff.x) return RAD_E_INVAL;
@@ -1869,7 +1878,52 @@ inline int MoeFP8::declare_dec(RadBuilder* b, int64_t wq0, int64_t wq1) {
     op_dec_down = down;
     dec_rows = rows;
     if (c.persist == 2) declare_dec_one(b, wq0, wq1, rows, wu, wd);
+    if (c.prot == 1) declare_prot_one(b, rows);
     return RAD_OK;
+}
+
+/* MAINLOBE RADIANCE_MOE_PROT=1: the protected experts' three ops as one launch (moe_prot_one), over
+ * their weights (gate_up's table, then the down's) and the buffers the three use. The block issues
+ * it ahead of the routed experts' first launch, which reads nothing it writes, so a recorded pass
+ * runs the two together; its buffers are taken out of the sharing pool (rad_buf_concurrent), since
+ * the planner places transients by declared order and the launch now runs beside the gate_up
+ * half, whose transients `edn` may otherwise share bytes with. Where it does not resolve, the
+ * three ops run as before (a note says why, once). */
+inline void MoeFP8::declare_prot_one(RadBuilder* b, int64_t rows) {
+    const char* why = nullptr;
+    const int64_t np = (int64_t)prot.size();
+    if (!op_pgu || !op_pdn || np < 1 || prot_w <= 0) return;   /* no protected experts */
+    if (!rad_op_declared(b, "moe_prot_one")) {
+        why = "no loaded library declares moe_prot_one";
+    } else {
+        std::vector<rad_weight> ws(w_pgu);
+        ws.insert(ws.end(), w_pdn.begin(), w_pdn.end());
+        op_prot_one = rad_decl_op(b, "moe_prot_one",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", 2 * prot_w),
+                                             RAD_INT("K", g.n_embd), RAD_INT("N_dn", g.n_embd),
+                                             RAD_INT("K_dn", prot_w), RAD_INT("n_expert", np),
+                                             RAD_INT("top_k", c.top_k), RAD_STR("dtype", "bf16")),
+                                  ws.data(), (int)ws.size());
+        if (op_prot_one) {
+            const rad_buf rd[4] = { w.h.x, w.sorted, w.eoff, w.edn };
+            const rad_buf wr[3] = { b_pgu, pff.x, w.edn };
+            rad_op_reads (b, op_prot_one, rd, 4);
+            rad_op_writes(b, op_prot_one, wr, 3);
+            if (rad_buf_concurrent(b, b_pgu) < 0 || rad_buf_concurrent(b, pff.x) < 0 ||
+                rad_buf_concurrent(b, w.edn) < 0) {
+                op_prot_one = 0;
+                why = "its buffers could not leave the sharing pool";
+            }
+        } else {
+            why = "moe_prot_one did not resolve";
+        }
+    }
+    if (why) {
+        static bool told = false;
+        if (!told) rad_note(b, "RADIANCE_MOE_PROT=1: layer %d keeps its protected experts' three "
+                               "launches: %s", layer, why);
+        told = true;
+    }
 }
 
 /* MAINLOBE RADIANCE_MOE_PERSIST=2: `moe_dec_one` over the pair's operands, declared after them (so
@@ -1934,10 +1988,21 @@ inline void MoeFP8::pass_dec(RadCtx* c_, int64_t r0, int64_t rows, bool gate_don
     else if (!gate_done)
         RAD_ISSUE_N(c_, op_sgate, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_sgate),
                     brow_slice(w.sgate, r0, rows, 1));
+    /* MAINLOBE RADIANCE_MOE_PROT=1: the protected experts in one launch, ahead of the routed
+     * experts' first: it reads the router's sort and the block input and writes only its own
+     * buffers and its rows of `edn`, so a recorded pass runs moe_dec_up (or the persistent
+     * gate_up) beside it; the down, which sums those rows, is ordered behind both. */
+    if (op_prot_one) {
+        const int64_t np = (int64_t)prot.size();
+        RAD_ISSUE_N(c_, op_prot_one, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                    RAD_WTAB(w_pgu[0], np), brows(w.sorted, rows * k),
+                    brow_slice(w.eoff, n_reg, np + 1, 1), brows(b_pgu, rows * k),
+                    RAD_WTAB(w_pdn[0], np), brows(pff.x, rows * k), brows(w.edn, rows * k));
+    }
     /* MAINLOBE RADIANCE_MOE_PERSIST=2: the protected experts first (they read the router's sort and
      * the block input, and the one launch sums their rows), then both halves in one launch. */
     if (op_dec_one) {
-        issue_prot(c_, r0, rows);
+        if (!op_prot_one) issue_prot(c_, r0, rows);
         RAD_ISSUE_N(c_, op_dec_one, rows,
                     brow_slice(w.hr.q, r0, rows, g.n_embd),
                     brow_slice(w.hr.s, r0, rows, g.n_embd / RAD_FP8_BLOCK),
@@ -1971,7 +2036,7 @@ inline void MoeFP8::pass_dec(RadCtx* c_, int64_t r0, int64_t rows, bool gate_don
                 RAD_W(sh_gate_up.w), RAD_W(sh_gate_up.ws),
                 brow_slice(w.sff.q8, r0, rows, fs),
                 brow_slice(w.sff.s8, r0, rows, fs / RAD_FP8_BLOCK));
-    issue_prot(c_, r0, rows);
+    if (!op_prot_one) issue_prot(c_, r0, rows);
     RAD_ISSUE_N(c_, op_dec_down, rows,
                 brows(w.eff.q, rows * k), brows(w.eff.s, rows * k),
                 RAD_WTAB(w_dn[0], half), RAD_WTAB(w_dns[0], half),

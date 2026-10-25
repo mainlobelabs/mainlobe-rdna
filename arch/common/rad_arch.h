@@ -725,6 +725,18 @@ inline int moe_persist_mode() {
     return -1;
 }
 
+/* MAINLOBE RADIANCE_MOE_PROT (mainlobe/MOE2.md, round 2): a layer's protected experts -- the three
+ * ops MoeFP8::issue_prot runs between the routed experts' two launches -- as one launch
+ * (`moe_prot_one`), which a decode pass issues ahead of the routed experts' first launch so the
+ * two run together. Needs RADIANCE_MOE_FUSED's decode passes. `1`: on. Unset, empty or `0`: 0.
+ * Anything else -1, which the architecture reports and treats as 0. Read at declare. */
+inline int moe_prot_mode() {
+    const char* e = std::getenv("RADIANCE_MOE_PROT");
+    if (!e || !*e || !std::strcmp(e, "0")) return 0;
+    if (!std::strcmp(e, "1")) return 1;
+    return -1;
+}
+
 /* One read: a `prefetch` of up to kPrefetchWeights weights, in the order the kernels after it
  * stream them, `bytes` in all (each weight gives at most what it holds), and where it goes
  * (prefetch_lane). `op` 0 is no read. */

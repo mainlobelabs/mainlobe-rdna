@@ -692,6 +692,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         std::getenv("RADIANCE_MOE_PERSIST"));
             mc.persist = 0;
         }
+        /* MAINLOBE RADIANCE_MOE_PROT=1: a layer's protected experts in one launch (moe_prot_one)
+         * on the passes the pair takes. */
+        mc.prot = moe_prot_mode();
+        if (mc.prot < 0) {
+            if (g.rank == 0)
+                fprintf(stderr, "radiance: qwen4exp: RADIANCE_MOE_PROT=%s is not 0 or 1: the "
+                                "protected experts keep their three launches\n",
+                        std::getenv("RADIANCE_MOE_PROT"));
+            mc.prot = 0;
+        }
         if (mc.n_expert <= 0 || mc.top_k <= 0 || mc.top_k > mc.n_expert) {
             fprintf(stderr, "radiance: qwen4exp: the container describes %lld expert(s) with "
                             "top_k %lld\n", (long long)mc.n_expert, (long long)mc.top_k);
@@ -1248,6 +1258,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     int n_fused = 0;
     int n_moe_dec = 0;   /* MAINLOBE RADIANCE_MOE_FUSED: blocks declaring the two launches */
     int n_moe_one = 0;   /* MAINLOBE RADIANCE_MOE_PERSIST=2: of those, blocks declaring moe_dec_one */
+    int n_prot = 0, n_prot_one = 0;   /* MAINLOBE RADIANCE_MOE_PROT=1: with protected experts, in one */
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
@@ -1448,6 +1459,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.hc_ffn.moe_fused_rows = lay.mlp.dec_rows;
             n_moe_dec += lay.mlp.dec_rows > 0;
             n_moe_one += lay.mlp.op_dec_one != 0;
+            n_prot += lay.mlp.dec_rows > 0 && lay.mlp.op_pgu != 0;
+            n_prot_one += lay.mlp.op_prot_one != 0;
         }
     }
 
@@ -1461,6 +1474,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.moecfg.persist == 2 && m.moecfg.fused_rows > 0 && g.rank == 0)
         fprintf(stderr, "radiance: qwen4exp: RADIANCE_MOE_PERSIST=2: %d of those %d run them in one "
                         "launch (moe_dec_one)\n", n_moe_one, n_moe_dec);
+    if (m.moecfg.prot == 1 && m.moecfg.fused_rows > 0 && g.rank == 0)
+        fprintf(stderr, "radiance: qwen4exp: RADIANCE_MOE_PROT=1: %d of the %d of those with "
+                        "protected experts run them in one launch (moe_prot_one) beside the "
+                        "routed experts\n",
+                n_prot_one, n_prot);
 
     if (ctx->fused_hc_ar && g.rank == 0)
         fprintf(stderr, "radiance: qwen4exp: --fused-hc-ar %s: %d of %lld blocks run their out "
