@@ -312,7 +312,8 @@ void r4d_ar_wht6_dims(int* group, int* bits, int* chunk_elems); // rotated-6-bit
 // words a thread at that geometry. r4d_ar_pin_oneread is the tests' switch: 1 on, 0 off, -1 the
 // environment again; r4d_ar_pin_oneread_here the same for the calling thread alone (over the
 // process's), so two rank threads can run one kernel each; r4d_ar_hc_write_1r_count the calling
-// thread's launches of it.
+// thread's launches of it. r4d_ar_hc_write_wht6 takes the rotated wire's one-read form (the plain
+// write; the gather keeps the two-read kernel) under the same switch.
 int  r4d_ar_hc_write_1r_launch(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                                long seq_ctrs, long slot_stride16, long y, long inj, long h,
                                long n16, long n, long hc, long irow, long hrow, long stream,
@@ -323,6 +324,8 @@ int  r4d_ar_oneread_on(void);
 void r4d_ar_pin_oneread(int on);
 void r4d_ar_pin_oneread_here(int on);
 long r4d_ar_hc_write_1r_count(void);
+// The rotated wire's one-read write (r4d_ar_oneshot_2rank_wht6.hip) counts its launches here too.
+void r4d_ar_1r_launched(void);
 
 // ---- all-gather: one-shot, push, exactly 2 ranks over P2P ----------------------------------
 // The push and per-block flag handshake of r4d_ar_oneshot_2rank_exact, with placement instead of

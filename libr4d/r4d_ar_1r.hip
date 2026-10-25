@@ -253,6 +253,8 @@ extern "C" void r4d_ar_pin_oneread_here(int on) { t_1r_pin = on < 0 ? -1 : (on ?
 
 extern "C" long r4d_ar_hc_write_1r_count(void) { return t_1r_count; }
 
+extern "C" void r4d_ar_1r_launched(void) { ++t_1r_count; }
+
 extern "C" int r4d_ar_hc_write_1r_words(long n16, long nb, long nt) {
   if (n16 < 1 || nb < 1 || nt < 1) return 0;
   const long w = (n16 + nb - 1) / nb;

@@ -286,15 +286,15 @@ int host_lora_expand(const RadArgs* a) {
     return RAD_OK;
 }
 
-/* ---- three host pieces of libr4d the emulated units call and r4d_emu does not build: the row
- * table's tuned-point readers (r4d_rows.cpp), the copy-engine row copy (r4d_ar_entry.hip) and the
- * all-reduce's block capacity (r4d_ar_oneshot_2rank_wht6.hip).
+/* ---- two host pieces of libr4d the emulated units call and r4d_emu does not build: the row
+ * table's tuned-point readers (r4d_rows.cpp) and the copy-engine row copy (r4d_ar_entry.hip).
  *
  * r4d_cfg_gemm answers the skinny GEMM's axis defaults (tGemmSkinny), what an untuned install runs:
  * r4d_moe.hip's fused router reads it through cfg_for. r4d_p2p_copy2d is `cast`'s copy
  * (r4d_model_bf16.hip): every launch here has finished before it returns, so a row-by-row memcpy is
- * the same copy. r4d_ar_max_blocks is linked for r4d_fused_quant_fp8.hip's fused all-reduce, which
- * MAINLOBE builds here for its gated quantisers (test_moedec) and no test runs. */
+ * the same copy. r4d_ar_max_blocks, which r4d_fused_quant_fp8.hip's fused all-reduce links (MAINLOBE
+ * builds that unit here for its gated quantisers, test_moedec), is now the real one: MAINLOBE ar2
+ * builds r4d_ar_oneshot_2rank_wht6.hip here too. */
 #include "r4d_args.h"
 extern "C" void r4d_cfg_gemm(const RadArgs*, R4dGemmCfg* out) {
     out->wv = 1;
@@ -316,4 +316,3 @@ extern "C" int r4d_p2p_copy2d(long dst, long src, long dpitch, long spitch, long
         std::memcpy((char*)dst + r * dpitch, (const char*)src + r * spitch, (size_t)width);
     return 0;
 }
-extern "C" int r4d_ar_max_blocks(void) { return 512; }   /* R4D_AR_MAX_BLOCKS */

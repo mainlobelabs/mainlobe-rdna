@@ -398,7 +398,7 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
                 ${R4D_DIR}/r4d_moe_mxfp4.hip ${R4D_DIR}/r4d_mla.hip ${R4D_DIR}/r4d_quant_act_fp8.hip
                 ${R4D_DIR}/r4d_spec_sample_f32.hip ${R4D_DIR}/r4d_gemm_fp8a8.hip
                 ${R4D_DIR}/r4d_model_bf16.hip ${R4D_DIR}/r4d_moe.hip ${R4D_DIR}/r4d_hc_bf16.hip ${R4D_DIR}/r4d_rowtopk_bf16.hip ${R4D_DIR}/r4d_sample_stages_f32.hip ${R4D_DIR}/r4d_moe_dec.hip ${R4D_DIR}/r4d_fused_quant_fp8.hip
-                ${R4D_DIR}/r4d_ar_1r.hip)
+                ${R4D_DIR}/r4d_ar_1r.hip ${R4D_DIR}/r4d_ar_oneshot_2rank_wht6.hip)
 # spec: MAINLOBE's sampled drafts (draft_sample, sample_pick_spec) against core/sample/spec_ref.cpp.
 # argemm: MAINLOBE's ar_gemm_hc_write (the int8 narrow tile with the all-reduce + hc write
 # epilogue) on two emulated ranks, against the unfused chain and its f32 model.
@@ -424,6 +424,8 @@ set(R4D_EMU_HOST ${R4D_DIR}/r4d_layout.cpp ${R4D_DIR}/r4d_fp8_layout.cpp)
 # ar1r: MAINLOBE ar2's ar_hc_write with one read of the peer's message (RADIANCE_AR_ONEREAD,
 # r4d_ar_1r.hip) on two emulated ranks at once, each an OS thread, against the two-read kernel's
 # arithmetic, byte for byte; the push check's wait with the peer's flags raised before its bytes.
+# And the rotated wire's write (r4d_ar_oneshot_2rank_wht6.hip, built here for it): today's kernel
+# against the one-read form, on both ranks and beside each other.
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse spec argemm
                   cliff hcread prefetch i6a8 draft moedec ar1r)
 set(R4D_EMU_BUILT OFF)

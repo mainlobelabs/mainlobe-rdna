@@ -23,10 +23,21 @@
  *   slots alternating over back-to-back launches of changing shapes on one instance, either rank
  *   arriving first;
  *   the shapes it refuses (hc other than 2 or 4, more than four words a thread) returning 1 with
- *   nothing launched, and the switch's pin. */
+ *   nothing launched, and the switch's pin.
+ *
+ * The rotated 6-bit wire's write (r4d_ar_oneshot_2rank_wht6.hip, the decode write past the 128 KiB
+ * floor: eight sequences' verify) runs here as today's kernel and as the one-read form, both through
+ * r4d_ar_hc_write_wht6 with each rank thread's pin (r4d_ar_pin_oneread_here): today's kernel on both
+ * ranks gives the reference bytes, then the one-read form on both ranks, and on one rank beside
+ * today's on the other each way, must give the same y and h on both ranks byte for byte (the same
+ * bytes on the wire, the same push check), and each rank's launch count must name its kernel. Then
+ * the one-read form with its peer's flags raised before the push lands. Shapes keep the group count
+ * a multiple of four: a wave's last groups past the message skip the rotation's cross-lane steps
+ * (as on the card), which this emulator reports as divergence. */
 #include "rad_abi.h"
 #include "r4d.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -250,6 +261,159 @@ void run_case(Inst& I, const Shape& s, int first, int late_ms, const char* how) 
     std::printf("ok   %s\n", tag);
 }
 
+/* ---- the rotated wire: r4d_ar_hc_write_wht6, today's kernel against the one-read form */
+
+/* The instance as build() makes it: a slot of slot_bytes per (parity) holds the packed payload and,
+ * from slot_bytes / 2, the bf16 scales; loc_pack this rank's own copy (scales as f32 from the same
+ * offset); flags and counters as the exact wire's. */
+struct Inst6 {
+    long slot_bytes;
+    Guarded* box[2];
+    Guarded* flags[2];
+    Guarded* ctr[2];
+    Guarded* loc[2];
+    explicit Inst6(long sb) : slot_bytes(sb) {
+        for (int r = 0; r < 2; ++r) {
+            box[r] = new Guarded((size_t)(2 * sb));
+            flags[r] = new Guarded((size_t)(3 * kNbw * 4));
+            ctr[r] = new Guarded((size_t)((2 * kNbw + 32) * 4));
+            loc[r] = new Guarded((size_t)(sb / 2 + sb / 32 + 4096));
+        }
+    }
+    ~Inst6() {
+        for (int r = 0; r < 2; ++r) { delete box[r]; delete flags[r]; delete ctr[r]; delete loc[r]; }
+    }
+    unsigned* fl(int r) const { return (unsigned*)flags[r]->p; }
+    unsigned* ct(int r) const { return (unsigned*)ctr[r]->p; }
+};
+
+struct Shape6 { long M, n, hc, ipad, hpad, nt; };
+
+/* r4d_ar_entry.hip's block count for the rotated wire: nb_for over the message at 48. */
+long nb6_rule(long M, long n) {
+    const long w16 = M * n * 2 / 16;
+    long nb = w16 / 1400;
+    if (nb < 4) nb = 4;
+    if (nb > 48) nb = 48;
+    return nb;
+}
+
+int launch6(const Inst6& I, int r, int pin, RankBufs& B, const Shape6& s, long* took) {
+    const int p = 1 - r;
+    r4d_ar_pin_oneread_here(pin);
+    const long c0 = r4d_ar_hc_write_1r_count();
+    const int rc = r4d_ar_hc_write_wht6(P(I.box[p]->p), P(I.box[r]->p), P(I.flags[p]->p),
+                                        P(I.flags[r]->p), P(I.ctr[r]->p), P(I.loc[r]->p), I.slot_bytes,
+                                        I.slot_bytes / 2, P(B.y->p), P(B.inj->p), P(B.h->p), s.M, s.n,
+                                        s.hc, s.hc + s.ipad, s.hc * s.n + s.hpad, 0, 0, 0, 0, 0, 0, 0,
+                                        0, 0, 0, 0, 0, nb6_rule(s.M, s.n), s.nt, 3, 0, 0, 0);
+    *took = r4d_ar_hc_write_1r_count() - c0;
+    r4d_ar_pin_oneread_here(-1);
+    return rc;
+}
+
+/* One pair of launches from the inputs in `B` (reset first): rank `first` launches, the other once
+ * `first`'s block 0 has raised its flag. `pins` per rank. With `late_ms`, `first`'s flags are raised
+ * and its slot (payload and scales) junk before it launches, as in run_case. Leaves y and h in
+ * B[r].y / B[r].h; false on a launch failure. */
+bool pair6(Inst6& I, const Shape6& s, RankBufs* B, const int pins[2], int first, int late_ms,
+           bool* waited, long took[2], std::string* err) {
+    for (int r = 0; r < 2; ++r) { B[r].y->from(B[r].y0); B[r].h->from(B[r].h0); }
+    const int other = 1 - first;
+    if (late_ms) {
+        /* the blocks this launch runs: r4d_ar_hc_write_wht6's clamp of the rule to the chunks */
+        const long chunks = (s.M * s.n / 64 + 7) / 8, nb = std::min(nb6_rule(s.M, s.n), chunks);
+        const unsigned* oc = I.ct(other);
+        for (long b = 0; b < nb; ++b) I.fl(first)[b] = oc[b] + 1u;
+        const unsigned slot = (oc[kNbw] + 1u) & 1u;
+        unsigned* box = (unsigned*)((char*)I.box[first]->p + (size_t)slot * I.slot_bytes);
+        for (long i = 0; i < I.slot_bytes / 4; ++i) box[i] = (unsigned)rnd();
+    }
+    const unsigned* raised = I.fl(other);
+    const unsigned before = __atomic_load_n(&raised[0], __ATOMIC_SEQ_CST);
+    std::atomic<int> rc0{ -100 };
+    std::atomic<bool> done{ false };
+    long t0 = 0, t1 = 0;
+    std::thread t([&] { rc0 = launch6(I, first, pins[first], B[first], s, &t0); done = true; });
+    while (__atomic_load_n(&raised[0], __ATOMIC_SEQ_CST) == before && !done.load())
+        std::this_thread::yield();
+    if (late_ms) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(late_ms));
+        *waited = !done.load();
+    }
+    const int rc1 = done.load() && rc0 != 0 ? -100 : launch6(I, other, pins[other], B[other], s, &t1);
+    t.join();
+    took[first] = t0; took[other] = t1;
+    if (rc0 != 0 || rc1 != 0) {
+        *err = "launch codes " + std::to_string(rc0.load()) + " / " + std::to_string(rc1);
+        return false;
+    }
+    return true;
+}
+
+void run_case6(Inst6& I, const Shape6& s, int late_first, const char* how) {
+    ++cases;
+    char tag[200];
+    std::snprintf(tag, sizeof tag, "wire 6: M=%ld n=%ld hc=%ld irow+%ld hrow+%ld nb=%ld nt=%ld%s", s.M, s.n,
+                  s.hc, s.ipad, s.hpad, nb6_rule(s.M, s.n), s.nt, how);
+    const long irow = s.hc + s.ipad, hrow = s.hc * s.n + s.hpad, E = s.M * s.n;
+    RankBufs B[2];
+    std::vector<uint16_t> inj((size_t)(s.M * irow)), h0((size_t)(s.M * hrow));
+    for (auto& v : inj) v = rne(0.05f + 1.9f * (float)(rnd() % 1000) / 1000.0f);
+    for (auto& v : h0) v = val();
+    for (int r = 0; r < 2; ++r) {
+        B[r].y0.resize((size_t)E);
+        for (auto& v : B[r].y0) v = val();
+        B[r].h0 = h0;
+        B[r].y = new Guarded((size_t)E * 2);
+        B[r].inj = new Guarded(inj.size() * 2);
+        B[r].h = new Guarded(h0.size() * 2);
+        B[r].inj->from(inj);
+    }
+    /* Today's kernel on both ranks: the reference. */
+    std::vector<uint16_t> yref[2], href[2];
+    bool waited = false;
+    long took[2];
+    std::string err;
+    const int off[2] = { 0, 0 };
+    if (!pair6(I, s, B, off, 0, 0, &waited, took, &err)) { check(false, std::string(tag) + ": today's kernel: " + err); return; }
+    check(took[0] == 0 && took[1] == 0, std::string(tag) + ": today's kernel on both ranks");
+    for (int r = 0; r < 2; ++r) {
+        yref[r].resize((size_t)E); href[r].resize(h0.size());
+        B[r].y->to(yref[r]); B[r].h->to(href[r]);
+    }
+    check(yref[0] == yref[1] && href[0] == href[1], std::string(tag) + ": today's kernel: both ranks the same");
+    /* The one-read form on both ranks, then beside today's each way; then (late_first >= 0) on both
+     * ranks with one rank's flags raised before the push lands. */
+    struct Run { int pins[2]; int first; int late; const char* what; };
+    std::vector<Run> runs = { { { 1, 1 }, 0, 0, "both ranks one-read" },
+                              { { 1, 1 }, 1, 0, "both ranks one-read, rank 1 first" },
+                              { { 1, 0 }, 0, 0, "rank 0 one-read beside rank 1 today's" },
+                              { { 0, 1 }, 1, 0, "rank 0 today's beside rank 1 one-read" } };
+    if (late_first >= 0) runs.push_back({ { 1, 1 }, late_first, 20, "both one-read, the first's flags raised early" });
+    for (const Run& u : runs) {
+        waited = false;
+        if (!pair6(I, s, B, u.pins, u.first, u.late, &waited, took, &err)) {
+            check(false, std::string(tag) + ", " + u.what + ": " + err);
+            continue;
+        }
+        if (u.late) check(waited, std::string(tag) + ", " + u.what + ": the early rank waited in its check");
+        check(took[0] == u.pins[0] && took[1] == u.pins[1],
+              std::string(tag) + ", " + u.what + ": each rank ran the kernel it was pinned to");
+        for (int r = 0; r < 2; ++r) {
+            std::vector<uint16_t> y((size_t)E), h(h0.size());
+            B[r].y->to(y); B[r].h->to(h);
+            size_t by = 0, bh = 0;
+            for (size_t i = 0; i < y.size(); ++i) by += y[i] != yref[r][i];
+            for (size_t i = 0; i < h.size(); ++i) bh += h[i] != href[r][i];
+            if (by || bh) std::printf("  %s, %s, rank %d: y %zu, h %zu elements differ\n", tag, u.what, r, by, bh);
+            check(by == 0 && bh == 0, std::string(tag) + ", " + u.what + ": rank " + std::to_string(r) +
+                                          " holds today's y and h");
+        }
+    }
+    std::printf("ok   %s\n", tag);
+}
+
 }  /* namespace */
 
 int main() {
@@ -330,6 +494,24 @@ int main() {
         check(r.first < 0 && r.second == 0, "a message larger than a slot is refused");
         check(r4d_ar_hc_write_1r_words(5120, 4, 1024) == 2 && r4d_ar_hc_write_1r_words(1280, 4, 1024) == 1 &&
               r4d_ar_hc_write_1r_words(5120, 4, 256) == 5, "words a thread");
+    }
+
+    /* The rotated wire. Eight sequences' verify (32 rows: two chunks a wave), four (16, as two, at
+     * the 128 KiB floor's other side when the floor is lowered), one (4: one chunk a wave), and
+     * narrower rows, hc 2, pitches, 256 threads. */
+    {
+        Inst6 I(64 * 2560 * 2);
+        const Shape6 s6[] = { { 32, 2560, 4, 0, 0, 512 }, { 16, 2560, 4, 0, 0, 512 },
+                              { 4, 2560, 4, 0, 0, 512 }, { 8, 1024, 2, 3, 8, 512 },
+                              { 24, 512, 4, 0, 16, 256 }, { 64, 2560, 4, 1, 8, 512 },
+                              { 2, 2560, 2, 0, 0, 512 },
+                              /* a chunk's second group-iteration past the message */
+                              { 1, 256, 4, 0, 0, 512 }, { 3, 256, 2, 1, 8, 512 } };
+        int k = 0;
+        for (const Shape6& s : s6) run_case6(I, s, (k++ % 3 == 0) ? (k & 1) : -1, "");
+        g_before = true;
+        run_case6(I, { 32, 2560, 4, 0, 0, 512 }, 1, ", guard pages before every buffer");
+        g_before = false;
     }
 
     std::printf("%s: %d failure(s) in %d two-rank cases\n", fails ? "FAIL" : "PASS", fails, cases);
