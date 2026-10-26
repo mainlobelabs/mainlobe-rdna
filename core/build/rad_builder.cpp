@@ -840,6 +840,15 @@ int Builder::buf_concurrent(rad_buf b) {
     return RAD_OK;
 }
 
+/* MAINLOBE: see rad_op_alternate. Only the stagers read the mark (core/place/stager.cpp); the
+ * weights' declared uses still count the op. */
+int Builder::op_alternate(rad_op h) {
+    if (finished_) { err(RAD_E_STATE, "op_alternate after declare finished"); return RAD_E_STATE; }
+    if (h == 0 || h >= prog_.ops.size()) return RAD_E_INVAL;
+    prog_.ops[h].alternate = true;
+    return RAD_OK;
+}
+
 /* See rad_weight_shard_span. Checked against the declaration here, where the plugin can be named;
  * the loader checks it against the container. */
 int Builder::weight_shard_span(rad_weight h, int64_t lo, int64_t hi) {
@@ -2332,6 +2341,11 @@ int rad_op_writes(RadBuilder* b, rad_op h, const rad_buf* bufs, int n) {
 int rad_buf_concurrent(RadBuilder* b, rad_buf buf) {
     if (!b) return RAD_E_INVAL;
     return B(b)->buf_concurrent(buf);
+}
+
+int rad_op_alternate(RadBuilder* b, rad_op h) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->op_alternate(h);
 }
 
 int rad_weight_shard_span(RadBuilder* b, rad_weight w, int64_t lo, int64_t hi) {

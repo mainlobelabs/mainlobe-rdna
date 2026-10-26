@@ -247,3 +247,62 @@ Build first (off-GPU, BuildKit): `mainlobe/build-image.sh -r mainlobe/moedec -T 
 - With the switch on, a step's routed block of 33+ tokens still uses the separate launches, and
   the separate ops stay declared (their buffers and tables are shared, nothing more is allocated
   but the counters and the fused shared gate_up's split partials in scratch).
+
+## 9. Prompt reading under the switch (`mainlobe/fusefix`)
+
+**The bug.** With `RADIANCE_MOE_FUSED=1`, prompts read 11 % slower at 2K and 13-27 % slower at
+17-87K (port/pfbisect/RESULTS.md, kbisect K4 against K3), though a prompt step issues exactly the
+switch-off ops (section 4's arch_test).
+
+**The mechanism: the prefill stager's layer span** (`core/place/stager.h`). For a step of more
+than 1024 tokens the stager copies each routed layer's pooled experts into a VRAM ring up to 3
+layers ahead. It times that by each layer's first and last op that reads the layer's experts: at
+the first it waits on the copies, behind the last it records the place free, and at the next
+layer's first op it gives a place back only if that last op ran (`p.read`). It took the span from
+the weights' declared uses (`MoveUnit::first_use_op`, `last_use_op`), which count every declared
+op. `declare_dec` declares `moe_dec_up` and `moe_dec_down` (and `moe_dec_one` under
+`RADIANCE_MOE_PERSIST=2`) after the block's GEMMs, over the same experts, so a layer's last op
+became `moe_dec_down` (`moe_dec_one`), which only steps of up to 32 tokens issue. So in a prompt
+step nothing was released, the ring filled with the first layers it held, and every later layer
+read its pooled experts in place over the link (`stage_overflow`).
+
+The weight-table sharing (`Ctx::ensure_weight_table`) is not involved: each weight is in one
+table with the switch on or off, and staging publishes through the residency table to every table
+holding the weight.
+
+| Evidence | Switch off | Switch on (combo3) |
+|---|---|---|
+| place_test, 8 layers, ring for 3.5, 3 passes: layers at copies when their gate_up runs | 24 of 24 | 9 of 24 (layers 0-2 of each pass), 12 units overflowed |
+| card timeline, 4096-token prompt step, rank 0 (port/fusediag): moe_gemm_q ms a layer | 2.9-3.2 in all 48 | 2.8-3.5 in layers 0-7, 7-19 in layers 8-47 |
+| the same: mover-queue packets / rad_wtab_patch a step | 240-255 / 808-836 | 46-58 / 180-472 |
+
+**The fix.** `rad_op_alternate(b, op)` (abi/rad_builder.h, additive): the op is issued in place
+of earlier ops that read the same weights. The stagers (`routed_layers`) now take a layer's span
+from the ops the run phase can issue (an unresolved op is never issued) that are not alternates,
+and let each alternate take either end's role (wait on the copies like a first op, record the
+release like a last one), so a prompt step stages exactly as with the switch off, and a step that
+issues the alternates is still ordered behind the copies and ahead of their reuse. The weights'
+declared uses are unchanged. `declare_dec`, `declare_dec_one` and `declare_prot_one` mark
+`moe_dec_up`, `moe_dec_down`, `moe_dec_one` and `moe_prot_one`. The file stager
+(`--weights-disk-tier`) takes the same spans, so a decode step under the switch now enters a layer
+at its `moe_dec_up` (before, only at `moe_gemm_q`, which that step does not issue).
+
+No kernel, buffer or launch changes; T=0 output is unchanged by construction (the staged copies
+hold the pool's bytes).
+
+**Tests.** place_test `the_stager_stages_a_prefill_pass_alike_with_decode_only_ops_declared`
+(the real planner, mover and stager: with the pair or the one launch marked, every layer at copies
+and the same copies, residency changes and counters as without them; unmarked, the stall above)
+and `the_stager_orders_a_pass_that_issues_the_alternates`; arch_test
+`flashnext_prefill_passes_issue_each_routed_layers_span_ends` (every switch combination, 1 and 2
+ranks: the added ops and only they are alternates; a prompt chunk and a mixed step issue no
+alternate and both span ends of every trunk layer, the same ops as switch off; fails on combo3's
+plugin, 576 checks).
+
+**Left as it is: `RADIANCE_MOE_PROT=1`'s arena.** `declare_prot_one` takes the protected experts'
+per-layer `moe_prot_gu`/`moe_prot_ff` and `moe_edn` out of the sharing pool, which grows the
+activation arena 1.36 → 1.73 GiB and costs 323 slab slots a rank (I6G: 9437 → 9114), in prompt
+and decode steps alike. That is in production's measured PROT gain, and with staging working the
+extra ~0.35 GB of pooled experts a step should hide behind compute (the OFF timeline's mover queue
+waits 564 ms of a 702 ms step), but it is the one difference left between production's switches
+and the switch off in a prompt step. Decode-sized buffers for `moe_prot_one` would remove it.

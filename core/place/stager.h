@@ -92,11 +92,15 @@
 
 namespace rad {
 
-/* One routed layer a stager serves: its units and the span of ops that read them. */
+/* One routed layer a stager serves: its units and the span of ops that read them. The span is
+ * taken over the issuable ops that are not alternates (rad_op_alternate); `alt` holds the
+ * alternates that read the layer, each of which may take either end's role on a pass that issues
+ * it (stager.cpp: routed_layers). */
 struct StagedLayer {
     int32_t              layer = -1;
     std::vector<int32_t> units;
     int32_t              first_op = -1, last_op = -1;
+    std::vector<int32_t> alt;
 };
 
 class PrefillStager final : public OpStager {

@@ -7,28 +7,92 @@ namespace rad {
 
 namespace {
 
+/* Whether the run phase can issue op `o`: an op that did not resolve was handed back as a null
+ * handle (Builder::decl_op, the same test as Builder::op_resolved), so it is never issued,
+ * whatever weights it names. */
+bool issuable(const OpInfo& o) {
+    if (o.bands.empty()) return false;
+    for (const Band& b : o.bands)
+        if (!b.dom[RAD_DOMAIN_DEVICE] && !b.dom[RAD_DOMAIN_HOST]) return false;
+    return true;
+}
+
 /* The units `take` accepts, grouped by layer, in first-op order. Sets `*clash` to the first layer
- * whose span starts inside the one before it, or 0 when no spans interleave. */
+ * whose ops start inside the ones before it, or 0 when no layers interleave.
+ *
+ * A layer's span is the first and last op that read its units, among the ops the run phase can
+ * issue that are not alternates (rad_op_alternate). The weights' declared uses
+ * (WeightInfo::first_use_op, last_use_op) are no guide here: they count every declared op, and
+ * MAINLOBE RADIANCE_MOE_FUSED declares moe_dec_up and moe_dec_down after each block's GEMMs, over
+ * the same experts, for passes of up to 32 tokens. A prefill pass never issues them, so with them
+ * as the layer's last op its copies were never released within a pass, and the ring stopped
+ * filling after the layers it first held (mainlobe/MOEDEC.md, section 9). An alternate is kept in
+ * `alt` instead, to take either end's role on a pass that does issue it; a layer only alternates
+ * read is spanned by them. The interleave check covers every reader, alternates included. */
 template <class Take>
-std::vector<StagedLayer> routed_layers(const Plan& plan, Take take, size_t* clash) {
+std::vector<StagedLayer> routed_layers(const Program& prog, const Plan& plan, Take take,
+                                       size_t* clash) {
     std::map<int32_t, StagedLayer> by_layer;
+    std::vector<char> taken(plan.units.size(), 0);
     for (size_t u = 0; u < plan.units.size(); ++u) {
         const MoveUnit& mu = plan.units[u];
         if (mu.layer < 0 || mu.first_use_op < 0 || mu.last_use_op < 0 || !take(mu)) continue;
         StagedLayer& L = by_layer[mu.layer];
         L.layer = mu.layer;
         L.units.push_back((int32_t)u);
-        L.first_op = L.first_op < 0 ? mu.first_use_op : std::min(L.first_op, mu.first_use_op);
-        L.last_op = std::max(L.last_op, mu.last_use_op);
+        taken[u] = 1;
+    }
+    /* Every reader of each layer, alternates included: the interleave check's extent. */
+    std::map<int32_t, std::pair<int32_t, int32_t>> hull;
+    std::vector<int32_t> seen;   /* the layers one op reads, usually one */
+    for (size_t oi = 0; oi < prog.ops.size(); ++oi) {
+        const OpInfo& o = prog.ops[oi];
+        if (o.weights.empty() || !issuable(o)) continue;
+        seen.clear();
+        for (rad_weight w : o.weights) {
+            if ((size_t)w >= plan.unit_of_weight.size()) continue;
+            const int32_t u = plan.unit_of_weight[w];
+            if (u < 0 || !taken[(size_t)u]) continue;
+            const int32_t l = plan.units[(size_t)u].layer;
+            if (std::find(seen.begin(), seen.end(), l) == seen.end()) seen.push_back(l);
+        }
+        for (int32_t l : seen) {
+            StagedLayer& L = by_layer[l];
+            const int32_t at = (int32_t)oi;
+            if (o.alternate) {
+                L.alt.push_back(at);
+            } else {
+                if (L.first_op < 0) L.first_op = at;
+                L.last_op = at;
+            }
+            auto h = hull.find(l);
+            if (h == hull.end()) hull.emplace(l, std::make_pair(at, at));
+            else h->second.second = at;
+        }
     }
     std::vector<StagedLayer> out;
-    for (auto& kv : by_layer) out.push_back(std::move(kv.second));
+    std::vector<std::pair<int32_t, int32_t>> ext;
+    for (auto& kv : by_layer) {
+        StagedLayer& L = kv.second;
+        if (L.first_op < 0 && !L.alt.empty()) {
+            L.first_op = L.alt.front();
+            L.last_op = L.alt.back();
+        }
+        if (L.first_op < 0) continue;   /* nothing the run phase issues reads it */
+        out.push_back(std::move(L));
+    }
     std::sort(out.begin(), out.end(),
               [](const StagedLayer& a, const StagedLayer& b) { return a.first_op < b.first_op; });
+    for (const StagedLayer& L : out) ext.push_back(hull[L.layer]);
     *clash = 0;
     for (size_t i = 1; i < out.size() && *clash == 0; ++i)
-        if (out[i].first_op <= out[i - 1].last_op) *clash = i;
+        if (ext[i].first <= ext[i - 1].second) *clash = i;
     return out;
+}
+
+/* Marks layer `li` at op `op` in a per-op table (first_of_, last_of_). */
+void mark(std::vector<int32_t>& by_op, int32_t op, int32_t li) {
+    if (op >= 0 && (size_t)op < by_op.size()) by_op[(size_t)op] = li;
 }
 
 }  /* namespace */
@@ -56,7 +120,7 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
                               ? (int32_t)prog.meta.n_layers : INT32_MAX;
     size_t c = 0;
     layers_ = routed_layers(
-        plan, [&](const MoveUnit& mu) { return mu.expert >= 0 && mu.layer < trunk; }, &c);
+        prog, plan, [&](const MoveUnit& mu) { return mu.expert >= 0 && mu.layer < trunk; }, &c);
     /* Two layers' spans must not overlap: a layer's copies are given back at the next layer's
      * first op, which must be past every op that reads them. */
     if (c > 0) {
@@ -72,8 +136,15 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
     first_of_.assign(prog.ops.size(), -1);
     last_of_.assign(prog.ops.size(), -1);
     for (size_t i = 0; i < layers_.size(); ++i) {
-        if ((size_t)layers_[i].first_op < first_of_.size()) first_of_[(size_t)layers_[i].first_op] = (int32_t)i;
-        if ((size_t)layers_[i].last_op < last_of_.size()) last_of_[(size_t)layers_[i].last_op] = (int32_t)i;
+        mark(first_of_, layers_[i].first_op, (int32_t)i);
+        mark(last_of_, layers_[i].last_op, (int32_t)i);
+        /* An alternate may be the first or the last reader of a pass that issues it (see
+         * routed_layers): it waits on the copies like a first op and records `free` like a last
+         * one, which a prefill pass, never issuing it, never sees. */
+        for (int32_t a : layers_[i].alt) {
+            mark(first_of_, a, (int32_t)i);
+            mark(last_of_, a, (int32_t)i);
+        }
     }
 
     mover_ = mover;
@@ -379,7 +450,7 @@ int FileStager::init(const Program& prog, const Plan& plan, Mover* mover) {
 
     /* A unit declared and never read has no op span and is left out. */
     size_t c = 0;
-    layers_ = routed_layers(plan, [](const MoveUnit& mu) {
+    layers_ = routed_layers(prog, plan, [](const MoveUnit& mu) {
         return mu.tier == Tier::SSD && mu.access == RAD_ACCESS_CONDITIONAL;
     }, &c);
     if (layers_.empty()) return RAD_OK;
@@ -404,9 +475,12 @@ int FileStager::init(const Program& prog, const Plan& plan, Mover* mover) {
         return RAD_E_STATE;
     }
     first_of_.assign(prog.ops.size(), -1);
-    for (size_t i = 0; i < layers_.size(); ++i)
-        if ((size_t)layers_[i].first_op < first_of_.size())
-            first_of_[(size_t)layers_[i].first_op] = (int32_t)i;
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        mark(first_of_, layers_[i].first_op, (int32_t)i);
+        /* A pass that runs an alternate in place of the layer's first op enters the layer there
+         * (MAINLOBE RADIANCE_MOE_FUSED's decode passes issue moe_dec_up, not moe_gemm_q). */
+        for (int32_t a : layers_[i].alt) mark(first_of_, a, (int32_t)i);
+    }
     mover_ = mover;
     for (int b = 0; b < 2; ++b)
         if (rad_event_create_local(&done_[b]) < 0 || rad_event_create_local(&free_[b]) < 0) {

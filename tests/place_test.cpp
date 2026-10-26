@@ -144,7 +144,9 @@ void build_moe(Fixture& f, int n, int64_t each, std::vector<rad_weight>* experts
 /* `layers` routed layers of `n` experts, each a unit of two weights (gate_up of `gu` bytes, down
  * of `dn`) read by two grouped ops per layer, as a routed block declares them: a unit whose
  * weights are not contiguous in memory as they are in a container. */
-void build_moe_layers(Fixture& f, int layers, int n, int64_t gu, int64_t dn) {
+/* With `alt`, each layer's two GEMMs are followed by an alternate over both (rad_op_alternate):
+ * MAINLOBE RADIANCE_MOE_PERSIST=2's moe_dec_one, which a decode pass issues in their place. */
+void build_moe_layers(Fixture& f, int layers, int n, int64_t gu, int64_t dn, bool alt = false) {
     const rad_weight m = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
     f.op("embed", {m}, false);
     for (int l = 0; l < layers; ++l) {
@@ -158,6 +160,11 @@ void build_moe_layers(Fixture& f, int layers, int n, int64_t gu, int64_t dn) {
         }
         f.op("moe_gemm", g, false);
         f.op("moe_gemm", d, false);
+        if (!alt) continue;
+        std::vector<rad_weight> both = g;
+        both.insert(both.end(), d.begin(), d.end());
+        f.op("moe_dec_one", both, false);
+        f.prog.ops.back().alternate = true;
     }
 }
 
@@ -1455,6 +1462,110 @@ TEST(the_file_stager_reads_each_routed_layer_from_the_container) {
     std::remove(path.c_str());
 }
 
+/* MAINLOBE fusefix: the file stager over layers whose GEMMs have an alternate (moe_dec_one). A
+ * pass that issues the GEMMs reads each layer as before; a pass that issues the alternates in
+ * their place (a decode step under RADIANCE_MOE_FUSED) enters each layer at its alternate, reads
+ * the next ahead and releases the one before. Before the fix only the GEMMs entered a layer, so
+ * such a pass read layer 0 alone and the later layers' file-tier experts had no address. */
+TEST(the_file_stager_enters_a_layer_at_its_alternate) {
+    Fixture f;
+    const int64_t gu = 14 * MiB + 1000, dn = 6 * MiB + 24;
+    const int L = 3;
+    build_moe_layers(f, L, 4, gu, dn, true);
+
+    int64_t off = 4 * (int64_t)RAD_ALIGN_UNIT;
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) {
+        WeightInfo& wi = f.prog.weights[w];
+        wi.stored_bytes = wi.logical_bytes;
+        wi.file_offset = (uint64_t)off;
+        off = align_up(off + wi.stored_bytes, RAD_ALIGN_UNIT);
+    }
+    std::vector<uint8_t> img((size_t)off);
+    for (int64_t i = 0; i < off; ++i) img[(size_t)i] = container_byte(i);
+    const std::string path = "place_test_file_tier_alt.rad";
+    {
+        FILE* fp = std::fopen(path.c_str(), "wb");
+        CHECK(fp != nullptr);
+        if (!fp) return;
+        CHECK_EQ(std::fwrite(img.data(), 1, img.size(), fp), img.size());
+        std::fclose(fp);
+    }
+    {
+        DirectFile probe;
+        if (probe.open(path.c_str(), RAD_DIO_READ) < 0) {
+            std::printf("  SKIP the working directory has no O_DIRECT\n");
+            std::remove(path.c_str());
+            return;
+        }
+    }
+    std::vector<RadFileProfile> prof;
+    for (int l = 0; l < L; ++l)
+        for (int e = 0; e < 4; ++e)
+            prof.push_back(RadFileProfile{l, e, e == 0 ? 0.5f : e == 2 ? 0.4f : 0.01f, 0.0f});
+    Config c = base_config();
+    c.placement = "expert_tiered";
+    c.deterministic = true;
+    c.vram_weights_mib = 210;
+    c.host_pool_mib = (4 * 21 * MiB + RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES) / MiB + 1;
+    c.weights_disk_tier = true;
+    PlannerInput in{&f.prog, &c, 0, 1, prof.data(), (int64_t)prof.size()};
+    Plan p;
+    CHECK_OK(Planner(in).plan(&p));
+    std::vector<std::vector<rad_weight>> file_w((size_t)L);
+    for (const MoveUnit& mu : p.units)
+        if (mu.expert >= 0 && mu.tier == Tier::SSD)
+            for (rad_weight w : mu.weights) file_w[(size_t)mu.layer].push_back(w);
+    for (int l = 0; l < L; ++l) REQUIRE(!file_w[(size_t)l].empty());
+
+    Mover m;
+    MoverConfig mc;
+    mc.container_path = path;
+    CHECK_OK(m.init(f.prog, p, mc));
+    RadStream s = nullptr;
+    CHECK_OK(rad_stream_create(&s, 0));
+    CHECK_OK(m.bind_compute_stream(s));
+    FileStager fs;
+    CHECK_OK(fs.init(f.prog, p, &m));
+    REQUIRE(fs.enabled());
+    CHECK_EQ(fs.n_layers(), (size_t)L);
+    auto all = [&](int l, bool want) {
+        int ok = 0;
+        for (rad_weight w : file_w[(size_t)l]) {
+            const WeightSlot* slot = m.residency()->lookup(w);
+            const bool have = slot && slot->ptr;
+            if (have != want) continue;
+            if (!want || published_matches(m, f.prog, w, img, s)) ++ok;
+        }
+        return ok == (int)file_w[(size_t)l].size();
+    };
+    /* Op 0 is the embedding; layer l's GEMMs are 3l+1 and 3l+2 and its alternate 3l+3. A prompt
+     * pass issues the GEMMs, a decode pass the alternates, each twice. */
+    for (int pass = 0; pass < 4; ++pass) {
+        const bool dec = pass % 2 == 1;
+        RadBatch b{};
+        CHECK(fs.begin_pass(&b));
+        bool resync = false;
+        CHECK_OK(fs.before_op(0, s, &resync));
+        CHECK(all(0, true) && all(1, false) && all(2, false));
+        for (int l = 0; l < L; ++l) {
+            const rad_op first = (rad_op)(3 * l + (dec ? 3 : 1));
+            CHECK_OK(fs.before_op(first, s, &resync));
+            for (int k = 0; k < L; ++k)
+                CHECK(all(k, k == l || k == l + 1));
+            CHECK_OK(fs.after_op(first, s));
+            if (!dec) {
+                CHECK_OK(fs.before_op(first + 1, s, &resync));
+                CHECK_OK(fs.after_op(first + 1, s));
+            }
+        }
+        CHECK_OK(fs.end_pass(s));
+        for (int l = 0; l < L; ++l) CHECK(all(l, false));
+    }
+    rad_stream_sync(m.transfer_stream());
+    rad_stream_destroy(s);
+    std::remove(path.c_str());
+}
+
 TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
     HeatFixture hf;
     HeatEngine h;
@@ -2693,6 +2804,241 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
     rad_stream_destroy(compute);
+}
+
+/* ---- MAINLOBE fusefix: a routed stack as qwen4exp declares it ----------------------------------
+ *
+ * Per layer an attention op, then the two grouped GEMMs: gate_up over every expert's gate_up
+ * weight and down over every expert's down weight, an expert's two weights being one movement
+ * unit. The variants add what RADIANCE_MOE_FUSED declares after them in each block, over the same
+ * experts, for passes a prefill step never runs:
+ *   kPair      moe_dec_up over the gate_up weights and moe_dec_down over the down weights
+ *   kOne       moe_dec_one over both (RADIANCE_MOE_PERSIST=2)
+ * `mark` makes the decode ops alternates (rad_op_alternate), as the plugin now declares them. */
+enum StackKind { kSeparate, kPair, kOne };
+
+struct RoutedStack {
+    Fixture f;
+    int kL = 0, kE = 0;
+    std::vector<std::vector<rad_weight>> gu, dn;
+    std::vector<rad_op> op_attn, op_gu, op_dn, op_dec_up, op_dec_dn;
+    rad_op op_embed = 0;
+
+    RoutedStack(int layers, int experts, StackKind kind, bool mark) : kL(layers), kE(experts) {
+        const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+        op_embed = (rad_op)f.prog.ops.size();
+        f.op("embed", {emb}, false);
+        gu.resize((size_t)kL);
+        dn.resize((size_t)kL);
+        for (int l = 0; l < kL; ++l) {
+            const std::string p = "blk." + std::to_string(l);
+            for (int e = 0; e < kE; ++e)
+                gu[(size_t)l].push_back(f.weight(p + ".ffn_gate_up_exps." + std::to_string(e) +
+                                                     ".weight", 1 * MiB, RAD_ACCESS_CONDITIONAL,
+                                                 l, e));
+            for (int e = 0; e < kE; ++e)
+                dn[(size_t)l].push_back(f.weight(p + ".ffn_down_exps." + std::to_string(e) +
+                                                     ".weight", 512 * KiB, RAD_ACCESS_CONDITIONAL,
+                                                 l, e));
+        }
+        auto decl = [&](const char* name, const std::vector<rad_weight>& ws) {
+            const rad_op h = (rad_op)f.prog.ops.size();
+            f.op(name, ws, false);
+            f.prog.ops.back().alternate = mark;
+            return h;
+        };
+        for (int l = 0; l < kL; ++l) {
+            op_attn.push_back((rad_op)f.prog.ops.size());
+            f.op("attn", {}, false);
+            op_gu.push_back((rad_op)f.prog.ops.size());
+            f.op("moe_gemm_q", gu[(size_t)l], false);
+            op_dn.push_back((rad_op)f.prog.ops.size());
+            f.op("moe_gemm_q", dn[(size_t)l], false);
+            std::vector<rad_weight> both = gu[(size_t)l];
+            both.insert(both.end(), dn[(size_t)l].begin(), dn[(size_t)l].end());
+            if (kind == kPair) {
+                op_dec_up.push_back(decl("moe_dec_up", gu[(size_t)l]));
+                op_dec_dn.push_back(decl("moe_dec_down", dn[(size_t)l]));
+            } else if (kind == kOne) {
+                op_dec_up.push_back(decl("moe_dec_one", both));
+                op_dec_dn.push_back(op_dec_up.back());
+            }
+        }
+    }
+};
+
+/* What `passes` passes of the stack do to its pooled experts, op by op: at each layer's first
+ * reader, whether every pooled unit of the layer is read from a copy holding the pool's bytes,
+ * and the mover's staging counters afterwards. A prefill pass issues the separate GEMMs, once per
+ * piece of the step; `decode` issues the decode ops instead (a pass the stager is armed for
+ * here, though the engine arms it only for prompt steps). */
+struct StageTrace {
+    std::vector<int> at_copies;             /* by layer and pass: 1 when the pooled units were */
+    std::vector<int> resync;                /* by issued op: whether before_op changed residency */
+    uint64_t layers = 0, units = 0, bytes = 0, copies = 0, overflow = 0;
+};
+
+void stage_trace(RoutedStack& s, int passes, int pieces, bool decode, StageTrace* out) {
+    StageTrace& t = *out;
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 24;
+    cfg.host_pool_mib = 256;
+    Plan plan;
+    PlannerInput in{&s.f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    REQUIRE(plan.dynamic);
+
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(s.f.prog, plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+
+    std::vector<std::vector<rad_weight>> pooled((size_t)s.kL);
+    int64_t most = 0;
+    for (int l = 0; l < s.kL; ++l) {
+        int64_t bytes = 0;
+        for (int e = 0; e < s.kE; ++e) {
+            const rad_weight a = s.gu[(size_t)l][(size_t)e], d = s.dn[(size_t)l][(size_t)e];
+            if (plan.weight[a].tier != Tier::HostPinned) continue;
+            pooled[(size_t)l].push_back(a);
+            pooled[(size_t)l].push_back(d);
+            bytes += align_up(3 * MiB / 2, RAD_ALIGN_UNIT);
+        }
+        most = std::max(most, bytes);
+    }
+    REQUIRE(most > 0);
+    std::vector<void*> home(s.f.prog.weights.size(), nullptr);
+    for (rad_weight w = 1; (size_t)w < s.f.prog.weights.size(); ++w)
+        home[w] = m.residency()->lookup(w)->ptr;
+
+    /* Room for 3.5 of the heaviest layers, so the ring laps within a pass. */
+    const int64_t ring = most * 7 / 2 / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
+    std::vector<char> region((size_t)ring);
+    PrefillStager st;
+    CHECK_OK(st.init(s.f.prog, plan, &m, region.data(), nullptr, ring, 64));
+    REQUIRE(st.enabled());
+    REQUIRE_EQ(st.n_layers(), (size_t)s.kL);
+
+    auto at_copies = [&](int l) {
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        for (rad_weight w : pooled[(size_t)l]) {
+            const char* p = (const char*)m.residency()->lookup(w)->ptr;
+            if (p < region.data() || p >= region.data() + ring) return false;
+            if (std::memcmp(p, home[w], (size_t)s.f.prog.weights[w].logical_bytes) != 0)
+                return false;
+        }
+        return true;
+    };
+    auto issue = [&](rad_op h, int l) {
+        bool resync = false;
+        CHECK_OK(st.before_op(h, compute, &resync));
+        t.resync.push_back(resync ? 1 : 0);
+        if (l >= 0) t.at_copies.push_back(at_copies(l) ? 1 : 0);
+        CHECK_OK(st.after_op(h, compute));
+    };
+
+    RadBatch b{};
+    b.n_tok = 128;
+    st.set_ring(st.ring_full());
+    for (int pass = 0; pass < passes; ++pass) {
+        st.set_next_prefill(pass + 1 < passes);
+        CHECK(st.begin_pass(&b));
+        issue(s.op_embed, -1);
+        for (int l = 0; l < s.kL; ++l) {
+            issue(s.op_attn[(size_t)l], -1);
+            for (int p = 0; p < pieces; ++p) {
+                const size_t i = (size_t)l;
+                if (!decode) {
+                    issue(s.op_gu[i], p == 0 ? l : -1);
+                    issue(s.op_dn[i], -1);
+                } else {
+                    issue(s.op_dec_up[i], p == 0 ? l : -1);
+                    if (s.op_dec_dn[i] != s.op_dec_up[i]) issue(s.op_dec_dn[i], -1);
+                }
+            }
+        }
+        CHECK_OK(st.end_pass(compute));
+        /* Only the next pass's first layers stay at copies past a pass's end. */
+        const int early = pass + 1 < passes ? (int)PrefillStager::lead() : 0;
+        for (int l = early; l < s.kL; ++l)
+            for (rad_weight w : pooled[(size_t)l]) CHECK(m.residency()->lookup(w)->ptr == home[w]);
+    }
+    const MoverStats& ms = m.stats();
+    t.layers = ms.stage_layers;
+    t.units = ms.staged_units;
+    t.bytes = ms.staged_bytes;
+    t.copies = ms.stage_copies;
+    t.overflow = ms.stage_overflow;
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    rad_stream_destroy(compute);
+}
+
+/* A prefill pass stages exactly as without the decode-only ops: every layer's pooled experts are
+ * at copies when its gate_up runs, through the same copies and the same residency changes, with
+ * the decode ops marked as alternates (the pair, and the one launch).
+ *
+ * Unmarked, the decode ops end each layer's span; a prefill pass never issues them, so no layer
+ * is given back within the pass and the ring stops after the layers it first holds. That was
+ * RADIANCE_MOE_FUSED's 11-27 % on prompt reading (port/pfbisect/RESULTS.md; mainlobe/MOEDEC.md,
+ * section 9). */
+TEST(the_stager_stages_a_prefill_pass_alike_with_decode_only_ops_declared) {
+    constexpr int kL = 8, kE = 16, kPasses = 3, kPieces = 2;
+    RoutedStack off(kL, kE, kSeparate, false);
+    StageTrace ref;
+    stage_trace(off, kPasses, kPieces, false, &ref);
+    REQUIRE_EQ(ref.at_copies.size(), (size_t)(kPasses * kL));
+    for (int x : ref.at_copies) CHECK_EQ(x, 1);
+    CHECK_EQ(ref.overflow, (uint64_t)0);
+    CHECK(ref.layers > 0);
+
+    struct Case { StackKind kind; bool mark; const char* what; };
+    const Case cases[] = { { kPair, true, "moe_dec_up + moe_dec_down, alternates" },
+                           { kOne, true, "moe_dec_one, an alternate" } };
+    for (const Case& c : cases) {
+        RoutedStack on(kL, kE, c.kind, c.mark);
+        StageTrace t;
+        stage_trace(on, kPasses, kPieces, false, &t);
+        if (!(t.at_copies == ref.at_copies && t.resync == ref.resync))
+            std::fprintf(stderr, "    differs with %s\n", c.what);
+        CHECK(t.at_copies == ref.at_copies);
+        CHECK(t.resync == ref.resync);
+        CHECK_EQ(t.layers, ref.layers);
+        CHECK_EQ(t.units, ref.units);
+        CHECK_EQ(t.bytes, ref.bytes);
+        CHECK_EQ(t.copies, ref.copies);
+        CHECK_EQ(t.overflow, (uint64_t)0);
+    }
+
+    /* The mechanism, unmarked: only the layers the ring first holds are read from copies, and the
+     * rest of each pass overflows to reads in place. */
+    RoutedStack bare(kL, kE, kPair, false);
+    StageTrace t;
+    stage_trace(bare, kPasses, kPieces, false, &t);
+    REQUIRE_EQ(t.at_copies.size(), ref.at_copies.size());
+    int n_copies = 0;
+    for (int x : t.at_copies) n_copies += x;
+    CHECK(n_copies < kPasses * kL);
+    CHECK(t.layers < ref.layers);
+    CHECK(t.overflow > 0);
+}
+
+/* The alternates' roles, on a pass that issues them in place of the GEMMs (a decode pass, which
+ * the engine never stages; armed here to check the roles): each layer's first decode op waits on
+ * its copies, and its last records the release, so the ring laps over three passes with every
+ * layer read from copies holding the pool's bytes and nothing read in place. */
+TEST(the_stager_orders_a_pass_that_issues_the_alternates) {
+    constexpr int kL = 8, kE = 16;
+    for (StackKind kind : { kPair, kOne }) {
+        RoutedStack on(kL, kE, kind, true);
+        StageTrace t;
+        stage_trace(on, 3, 2, true, &t);
+        REQUIRE_EQ(t.at_copies.size(), (size_t)(3 * kL));
+        for (int x : t.at_copies) CHECK_EQ(x, 1);
+        CHECK_EQ(t.overflow, (uint64_t)0);
+    }
 }
 
 TEST(mover_reserves_from_the_weight_pool_rather_than_beside_it) {

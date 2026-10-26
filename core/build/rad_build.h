@@ -141,6 +141,8 @@ public:
     int op_reads (rad_op h, const rad_buf* b, int n);
     int op_writes(rad_op h, const rad_buf* b, int n);
     int buf_concurrent(rad_buf b);
+    /* MAINLOBE: rad_op_alternate; sets OpInfo::alternate. */
+    int op_alternate(rad_op h);
     int weight_shard_span(rad_weight w, int64_t lo, int64_t hi);
     int weight_shard_span_parts(rad_weight w, const int64_t* lo, const int64_t* hi,
                                 const int64_t* total, int n);

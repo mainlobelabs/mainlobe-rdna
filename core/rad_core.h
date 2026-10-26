@@ -286,6 +286,10 @@ struct OpInfo {
      * follow): recorded unresolved and never handed to the plugin, so it is never issued and the
      * reference-kernel gate does not count it. */
     bool                  lora_declined = false;
+    /* MAINLOBE rad_op_alternate: issued in place of earlier ops that read the same weights, on the
+     * passes that issue it. The stagers take a routed layer's span from its other readers and let
+     * this one take either end's role (core/place/stager.cpp). */
+    bool                  alternate = false;
 };
 
 struct KVGroupInfo {

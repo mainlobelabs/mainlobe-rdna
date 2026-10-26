@@ -440,6 +440,19 @@ int rad_op_resolved(RadBuilder* b, rad_op h);
  * library defines, and emits the chain when the answer is 0. Additive export. */
 int rad_op_declared(RadBuilder* b, const char* op);
 
+/* MAINLOBE: op `h` is an alternate form of ops declared before it that read the same weights: a
+ * pass that issues it issues it in their place (a fused decode form of a block whose separate ops
+ * stay declared for larger steps). Its weights still count it as a use, so their declared
+ * lifetimes still cover it. A weight stager, which times its copies by the ops that read a routed
+ * layer (core/place/stager.h), takes the layer's first and last op from its other readers and
+ * treats `h` as possibly either, so a pass that never issues `h` is staged exactly as if `h` were
+ * not declared, and a pass that does is still ordered behind the copies and ahead of their reuse.
+ * Without it, an op declared after a layer's readers and never issued on a staged pass is the
+ * layer's last op, nothing is released within the pass, and the stager's ring stops filling.
+ * Timing only: marking any op is safe. Call it after the op is declared and resolved. Additive
+ * export; RAD_ABI_VERSION does not move. */
+int rad_op_alternate(RadBuilder* b, rad_op h);
+
 /* ================================================================== checkpoint name map */
 /* The plugin owns the map from checkpoint tensor names to declared weight names, including
  * convert-time fusions (q/k/v into one qkv, gate and up into gate_up). It is the only component

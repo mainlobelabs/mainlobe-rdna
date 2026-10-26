@@ -1834,6 +1834,10 @@ inline int MoeFP8::declare_dec(RadBuilder* b, int64_t wq0, int64_t wq1) {
     wu.push_back(sh_gate_up.ws);
     wd.push_back(sh_down.w);
     wd.push_back(sh_down.ws);
+    /* Both are alternates of the separate launches (rad_op_alternate), marked as soon as they
+     * resolve, even if the other does not: they read the separate GEMMs' experts after them in
+     * declared order, and an op a prefill pass never issues must not end a layer's span for the
+     * prefill stager (mainlobe/MOEDEC.md, section 9). */
     const rad_op up = rw(b, rad_decl_op(b, "moe_dec_up",
                                 RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", 2 * wq0),
                                            RAD_INT("K", g.n_embd), RAD_INT("n_expert", n_reg),
@@ -1860,6 +1864,8 @@ inline int MoeFP8::declare_dec(RadBuilder* b, int64_t wq0, int64_t wq1) {
                                                RAD_STR("act",
                                                        c.shared_ungated ? "none" : "sigmoid")),
                                     wd.data(), (int)wd.size());
+    if (up) RAD_ARCH_TRY(rad_op_alternate(b, up));
+    if (down) RAD_ARCH_TRY(rad_op_alternate(b, down));
     if (down) {
         const rad_buf rd[9] = { w.eff.q, w.eff.s, w.sorted, w.eoff, w.ew, w.sff.q8, w.sff.s8,
                                 w.sgate, w.edn };
@@ -1904,6 +1910,8 @@ inline void MoeFP8::declare_prot_one(RadBuilder* b, int64_t rows) {
                                              RAD_INT("K_dn", prot_w), RAD_INT("n_expert", np),
                                              RAD_INT("top_k", c.top_k), RAD_STR("dtype", "bf16")),
                                   ws.data(), (int)ws.size());
+        /* An alternate of the three launches (rad_op_alternate); see declare_dec. */
+        if (op_prot_one && rad_op_alternate(b, op_prot_one) < 0) op_prot_one = 0;
         if (op_prot_one) {
             const rad_buf rd[4] = { w.h.x, w.sorted, w.eoff, w.edn };
             const rad_buf wr[3] = { b_pgu, pff.x, w.edn };
@@ -1957,6 +1965,9 @@ inline void MoeFP8::declare_dec_one(RadBuilder* b, int64_t wq0, int64_t wq1, int
                                             RAD_INT("K_sh", c.n_ff_shared),
                                             RAD_STR("act", c.shared_ungated ? "none" : "sigmoid")),
                                  ws.data(), (int)ws.size());
+        /* An alternate of the pair and of the separate launches (rad_op_alternate); see
+         * declare_dec. */
+        if (op_dec_one && rad_op_alternate(b, op_dec_one) < 0) op_dec_one = 0;
         if (op_dec_one) {
             const rad_buf rd[9] = { w.hr.q, w.hr.s, w.sorted, w.eoff, w.h.q8, w.h.s8, w.ew,
                                     w.sgate, w.edn };

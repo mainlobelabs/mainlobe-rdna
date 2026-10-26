@@ -62,6 +62,7 @@ struct RecOp {
     std::vector<rad_buf>    reads, writes;
     bool                    resolved = true;
     bool                    uses_declared = false;   /* rad_op_reads/writes were called */
+    bool                    alternate = false;       /* MAINLOBE rad_op_alternate */
 };
 struct RecMap {
     std::string              declared;
@@ -220,6 +221,14 @@ extern "C" int rad_op_writes(RadBuilder* b, rad_op h, const rad_buf* bufs, int n
 
 extern "C" int rad_op_resolved(RadBuilder* b, rad_op h) {
     return h != RAD_NULL_HANDLE && b->ops[h - 1].resolved;
+}
+
+/* MAINLOBE: recorded, for the stager contract (flashnext_prefill_passes_issue_each_routed_layers_
+ * span_ends). The real builder refuses a null handle; so does this. */
+extern "C" int rad_op_alternate(RadBuilder* b, rad_op h) {
+    if (!b || h == RAD_NULL_HANDLE || h > b->ops.size()) return RAD_E_INVAL;
+    b->ops[h - 1].alternate = true;
+    return RAD_OK;
 }
 
 extern "C" int rad_op_declared(RadBuilder* b, const char* op) {
@@ -9517,6 +9526,145 @@ TEST(flashnext_moe_prot_one_runs_the_protected_experts_ahead_of_the_routed_launc
         CHECK(issues_of(b, *v[0], "moe_prot_one").empty());
         CHECK(!issues_of(b, *v[0], "moe_gemm").empty());
     }
+}
+
+/* MAINLOBE fusefix (mainlobe/MOEDEC.md, section 9): what the prefill stager relies on. It times a
+ * routed layer's copies by the layer's first and last reader that is not an alternate
+ * (rad_op_alternate; core/place/stager.cpp: routed_layers): it waits on the copies at the first
+ * and releases them behind the last. So under every combination of production's MoE switches
+ * (RADIANCE_MOE_FUSED, RADIANCE_MOE_PROT=1, RADIANCE_MOE_PERSIST=2), at one rank and two:
+ *   - every op the switches add (moe_dec_up, moe_dec_down, moe_dec_one, moe_prot_one) is an
+ *     alternate, and no other op is;
+ *   - a prompt chunk and a mixed step, the passes the stager stages, issue no alternate, and
+ *     issue the first and the last non-alternate reader of every trunk layer's experts, the same
+ *     ops as with the switches off.
+ * Before the fix the switches' ops were unmarked, so moe_dec_down (moe_dec_one under PERSIST=2)
+ * was every layer's last reader, a prompt pass never issued it, and the stager released nothing
+ * within a pass: RADIANCE_MOE_FUSED cost prompt reading 11-27 % (port/pfbisect/RESULTS.md). */
+TEST(flashnext_prefill_passes_issue_each_routed_layers_span_ends) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    RadEncoding cb;
+    rad_enc_clear(&cb);
+    rad_enc_copy_str(cb.scheme, "affine");
+    rad_enc_copy_str(cb.transform, "fwht128");
+    rad_enc_add_plane(&cb, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&cb, "scale", RAD_F8E4M3, 1, 64);
+    rad_enc_add_plane(&cb, "scale.1", RAD_F32, 0, 0);
+    rad_enc_add_table(&cb, "table", RAD_F32, 1, 16);
+    REQUIRE(rad_enc_valid(&cb));
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    auto encs = [&](RadBuilder& b) {
+        b.encs = { { "draft_head", u2_head() }, { "qsa_qk", plain },
+                   { "blk.1.ffn_gate_up_exps.3.weight", plain },
+                   { "blk.1.ffn_down_exps.3.weight", plain },
+                   { "blk.1.ffn_gate_up_exps.10.weight", plain },
+                   { "blk.1.ffn_down_exps.10.weight", plain } };
+        for (const char* t : { "attn_qg.weight", "attn_k.weight", "attn_v.weight",
+                               "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                               "ffn_gate_up_shexp.weight", "ffn_down_shexp.weight" })
+            b.encs.push_back({ t, i8 });
+        b.encs.push_back({ "ffn_gate_up_exps", cb });
+        b.encs.push_back({ "ffn_down_exps", cb });
+    };
+    const int L = (int)meta.n_layers;
+    const std::set<std::string> added = { "moe_dec_up", "moe_dec_down", "moe_dec_one",
+                                          "moe_prot_one" };
+    auto n_op_named = [](const RadBuilder& b, const char* name) {
+        int n = 0;
+        for (const RecOp& o : b.ops) n += o.resolved && o.op == name;
+        return n;
+    };
+    /* The trunk layers' expert readers, by declared order: the first and last that are not
+     * alternates, and the alternates. */
+    struct Span { size_t first = SIZE_MAX, last = SIZE_MAX; std::vector<size_t> alt; };
+    auto spans = [&](const RadBuilder& b) {
+        std::vector<Span> s((size_t)L);
+        for (size_t i = 0; i < b.ops.size(); ++i) {
+            const RecOp& o = b.ops[i];
+            if (!o.resolved) continue;
+            std::set<int> ls;
+            for (rad_weight w : o.w) {
+                const RadWeightDecl& d = b.weights[w - 1].d;
+                if (d.group.expert >= 0 && d.group.layer >= 0 && d.group.layer < L)
+                    ls.insert(d.group.layer);
+            }
+            for (int l : ls) {
+                Span& x = s[(size_t)l];
+                if (o.alternate) { x.alt.push_back(i); continue; }
+                if (x.first == SIZE_MAX) x.first = i;
+                x.last = i;
+            }
+        }
+        return s;
+    };
+    /* A prompt chunk and a mixed step's issued op indices. */
+    auto wide = [&](RadBuilder& b, int rank, int world) {
+        std::vector<std::set<size_t>> out;
+        std::vector<std::unique_ptr<Kit>> ks;
+        ks.push_back(kit(b, {}, { 64 }, 300));
+        ks.push_back(kit(b, { 1, 4 }, { 40 }, 300));
+        for (const auto& k : ks) {
+            const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, rank, world);
+            CHECK_PASSES(b, v);
+            for (const auto& c : v) {
+                std::set<size_t> at;
+                for (const RecIssue& is : c->issues) at.insert((size_t)is.op - 1);
+                out.push_back(at);
+            }
+        }
+        return out;
+    };
+    struct Sw { const char* fused; const char* prot; const char* persist; };
+    const Sw sws[] = { { nullptr, nullptr, nullptr }, { "1", nullptr, nullptr },
+                       { "1", "1", nullptr }, { "1", nullptr, "2" }, { "1", "1", "2" } };
+    for (int world : { 1, 2 })
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuildCtx ctx = q4_ctx(rank, world);
+            ctx.tp_wire_lossy = 1;
+            ctx.tp_wire_min_bytes = 128 << 10;
+            /* The switch-off graph's span ends, by op name, for comparison. */
+            std::vector<std::pair<std::string, std::string>> ref_ends;
+            for (const Sw& sw : sws) {
+                RadBuilder b;
+                encs(b);
+                {
+                    ScopedEnv e("RADIANCE_MOE_FUSED", sw.fused);
+                    ScopedEnv e2("RADIANCE_MOE_PROT", sw.prot);
+                    ScopedEnv e3("RADIANCE_MOE_PERSIST", sw.persist);
+                    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+                }
+                int n_added = 0;
+                for (const RecOp& o : b.ops) {
+                    if (!o.resolved) continue;
+                    CHECK_EQ(o.alternate, added.count(o.op) != 0);
+                    n_added += added.count(o.op) != 0;
+                }
+                if (sw.fused) CHECK(n_added >= L);
+                if (sw.persist) CHECK(n_op_named(b, "moe_dec_one") > 0);
+                if (sw.prot) CHECK(n_op_named(b, "moe_prot_one") > 0);
+                const std::vector<Span> s = spans(b);
+                std::vector<std::pair<std::string, std::string>> ends;
+                for (int l = 0; l < L; ++l) {
+                    const Span& x = s[(size_t)l];
+                    REQUIRE(x.first != SIZE_MAX && x.last != SIZE_MAX);
+                    CHECK(x.first < x.last);
+                    for (size_t a : x.alt) CHECK(a > x.first);
+                    if (sw.fused) CHECK(!x.alt.empty());
+                    ends.emplace_back(b.ops[x.first].op, b.ops[x.last].op);
+                }
+                if (!sw.fused) ref_ends = ends;
+                CHECK(ends == ref_ends);
+                for (const std::set<size_t>& at : wide(b, rank, world))
+                    for (int l = 0; l < L; ++l) {
+                        const Span& x = s[(size_t)l];
+                        CHECK(at.count(x.first) == 1);
+                        CHECK(at.count(x.last) == 1);
+                        for (size_t a : x.alt) CHECK(at.count(a) == 0);
+                    }
+            }
+        }
 }
 
 /* Sparse attention issues one row per query, chunked by the split-KV scratch it declared, never
