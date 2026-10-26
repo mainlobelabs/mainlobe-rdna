@@ -351,6 +351,19 @@ Names used throughout:
 - **Concurrent-reading cells (`longconc oversub`) vary ±10 % between windows** (3,574 vs 4,109 for the same config).
   Compare them within one window, with replicates.
 
+## Fixed, deployed, measured (2026-10-26 afternoon)
+
+- **The MOE_FUSED prompt-reading bug** (`mainlobe/fusefix` @d30d602, deployed 13:29).
+  - The cause: the prefill stager spanned a layer by every declared op. The fused decode ops are declared last and never
+    issued on prompt steps, so no layer was released, the staging ring held the first layers, and the rest read experts
+    over PCIe.
+  - The fix: `rad_op_alternate()`. Lone prompts +22-33 %, 87K context +41 %, decode unchanged, T=0 identical
+    (`port/fixval/RESULTS.md`).
+  - The contract: any new op that stands in for a layer's expert ops must be marked an alternate. arch_test checks it.
+- **Speed test 3** (`port/speedtest3/RESULTS.md`): production against ORCA +8 to +29 %, against R0 (sd4) +6 to +17 %,
+  against RefEngine level at 8 users and −5 to −9 % at 1-4.
+- **The handoff with everything to pick up from:** `$ML_RESULTS/HANDOFF.md`.
+
 ## Backlog
 
 - Draft-off v2: skip the history pass too, and measure acceptance after resume. v1 (`--draft-live-kv`, which keeps the history
