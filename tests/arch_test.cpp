@@ -9537,7 +9537,8 @@ TEST(flashnext_moe_prot_one_runs_the_protected_experts_ahead_of_the_routed_launc
  *     alternate, and no other op is;
  *   - a prompt chunk and a mixed step, the passes the stager stages, issue no alternate, and
  *     issue the first and the last non-alternate reader of every trunk layer's experts, the same
- *     ops as with the switches off.
+ *     ops as with the switches off;
+ *   - every reader of a layer, alternates included, comes before the next layer's first.
  * Before the fix the switches' ops were unmarked, so moe_dec_down (moe_dec_one under PERSIST=2)
  * was every layer's last reader, a prompt pass never issued it, and the stager released nothing
  * within a pass: RADIANCE_MOE_FUSED cost prompt reading 11-27 % (port/pfbisect/RESULTS.md). */
@@ -9653,6 +9654,14 @@ TEST(flashnext_prefill_passes_issue_each_routed_layers_span_ends) {
                     for (size_t a : x.alt) CHECK(a > x.first);
                     if (sw.fused) CHECK(!x.alt.empty());
                     ends.emplace_back(b.ops[x.first].op, b.ops[x.last].op);
+                }
+                /* Layers do not interleave, alternates included (else the stager turns staging off,
+                 * routed_layers' clash). */
+                for (int l = 0; l + 1 < L; ++l) {
+                    const Span& x = s[(size_t)l];
+                    size_t end = x.last;
+                    for (size_t a : x.alt) end = std::max(end, a);
+                    CHECK(end < s[(size_t)l + 1].first);
                 }
                 if (!sw.fused) ref_ends = ends;
                 CHECK(ends == ref_ends);
