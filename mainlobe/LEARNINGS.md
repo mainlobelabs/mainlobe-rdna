@@ -336,6 +336,21 @@ Names used throughout:
 - **Effective step time** (tokens a step x users / tok/s, the same formula for both): RefEngine 9-10 % shorter at 1 user,
   7-8 % at 4, and ours shorter at 8. RefEngine's reported step is GPU-only; it adds 1.8-3.5 ms a step of host work.
 
+## A decode switch slowed prompt reading (2026-10-26, `$ML_RESULTS/pfbisect/RESULTS.md`)
+
+- **`RADIANCE_MOE_FUSED`** (KALL's fused routed decode passes, in production from 2026-10-25 13:03) makes lone prompts
+  read 11-27 % slower (17K 5,766 → 4,280 tok/s; 87K context 5,977 → 4,391), though it only declares ops for steps of
+  ≤ 32 tokens.
+  - Found by bisect: production images on R0 with no switches (all ~5,700), then the switches (KALL alone slow), then
+    KALL's four alone.
+  - Lead: shared weight tables (`core/runtime/issue.cpp`) against the prefill staging. `mainlobe/fusefix` investigates.
+- **Every switch must be checked on prompt reading as well as decode**, even one documented as decode-only.
+  - Cells: port/tools/prefill.py and deepdecode.py.
+  - KALL's window checked decode, T=0 and 8 x 58K live (where decode dominates). It missed −25 % on a lone long prompt.
+  - The INT6 suspicion was wrong, and checking the R0 container on the same engine took ten minutes.
+- **Concurrent-reading cells (`longconc oversub`) vary ±10 % between windows** (3,574 vs 4,109 for the same config).
+  Compare them within one window, with replicates.
+
 ## Backlog
 
 - Draft-off v2: skip the history pass too, and measure acceptance after resume. v1 (`--draft-live-kv`, which keeps the history
