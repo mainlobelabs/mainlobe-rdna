@@ -109,6 +109,8 @@ int rv_barrier(int world) {
 struct ArInst {
     int  rank = 0, world = 0;
     long my_scratch = 0, my_flags = 0, my_seq = 0, locpack = 0;
+    /* A 2-rank host-mailbox instance's VRAM mirror of its slots, 0 otherwise (r4d_ar_seq.h). */
+    long my_stage = 0;
     long peer_scratch[R4D_MAX_PEERS] = { 0 };
     long peer_flags  [R4D_MAX_PEERS] = { 0 };
     long slot_bytes = 0;      /* per-slot capacity, 16-byte aligned                  */
@@ -304,6 +306,29 @@ int ar8_settle(ArInst* in, int rank, int world) {
     return RAD_OK;
 }
 
+/* MAINLOBE pffix: RADIANCE_AR_STAGE, read once a process. Unset or 1: a two-rank host-mailbox
+ * instance (--p2p off) keeps a VRAM mirror of its slots, which the push check fills as it reads
+ * the slot from host memory and the reduce reads, so the slot crosses the link once instead of
+ * twice (upstream #323; r4d_ar_seq.h). 0: no mirror is allocated and every kernel gets `stage` 0,
+ * which is the two-read path of 1573abfa unchanged. It only matters with a host mailbox; over P2P
+ * the slots are VRAM already and nothing is allocated either way. Every rank of a process reads the
+ * same value, and the choice is per rank, not a protocol: the check words and flags are the same. */
+static int ar_stage_on() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_AR_STAGE");
+        if (!e || !*e || !std::strcmp(e, "1")) return 1;
+        if (!std::strcmp(e, "0")) {
+            std::fprintf(stderr, "[r4d] RADIANCE_AR_STAGE=0: the host mailbox is read twice (the "
+                                 "push check, then the reduce), no VRAM mirror\n");
+            return 0;
+        }
+        std::fprintf(stderr, "[r4d] RADIANCE_AR_STAGE=\"%s\" ignored (1 or 0): the host mailbox "
+                             "is read once, through a VRAM mirror\n", e);
+        return 1;
+    }();
+    return v;
+}
+
 /* Sequence counter allocation in words: 2 * nbw (r4d_ar_seq.h), then r4d_ar_link_landed's block
  * counter, padded to a cache line. */
 long kSeqWords(long nbw) { return 2L * nbw + 32; }
@@ -319,7 +344,8 @@ long kSeqWords(long nbw) { return 2L * nbw + 32; }
  *
  * Cost: at a 4096-token chunk on a 5120-wide residual, 40 MiB a slot and 80 MiB for the pair. One
  * set serves every op with the same (rank, world, dtype, bound); see the cache below. */
-int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, int host) {
+int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, int host,
+          int stage) {
     if (world < 2 || world > R4D_MAX_RANKS) return RAD_E_SHAPE;
     if (rank < 0 || rank >= world) return RAD_E_INVAL;
     if (max_numel <= 0) return RAD_E_INVAL;
@@ -412,6 +438,29 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
         }
         sq = r4d_ar_ipc_alloc(kSeqWords(maxb) * 4, 1, handle, &hlen));
 
+    /* A host mailbox is read over the link past every cache, so the 2-rank kernels' push check
+     * copies what it reads into this VRAM mirror for the reduce, crossing the link once
+     * (r4d_ar_seq.h). Coarse-grained: only this rank's kernels touch it, each block its own words.
+     * The wide family has no push check and reads its slots once, and the ar_gemm_hc_write
+     * instance (`stage` 0) has its own protocol. Costs nslots * slot_bytes of VRAM a rank, outside
+     * the VRAM budget like the other scratch (RADIANCE_AR_STAGE=0 allocates none). */
+    long stg = 0;
+    if (host && world == 2 && stage && ar_stage_on()) {
+        /* A mirror that does not fit is not an error: this rank runs the two-read path (the
+         * protocol is the same, `stage` is this rank's own business). */
+        try {
+            stg = r4d_ar_ipc_alloc((long)nslots * in->slot_bytes, 0, handle, &hlen);
+            std::fprintf(stderr, "[r4d] ar rank %d: host-mailbox VRAM mirror %.1f MiB (slot %.1f MiB x %d)\n",
+                         rank, (double)((long)nslots * in->slot_bytes) / 1048576.0,
+                         (double)in->slot_bytes / 1048576.0, nslots);
+        } catch (const std::exception& e_) {
+            (void)hipGetLastError();
+            stg = 0;
+            std::fprintf(stderr, "[r4d] ar rank %d: no VRAM mirror for the host mailbox (%s); the "
+                                 "slot is read twice\n", rank, e_.what());
+        }
+    }
+
     /* This rank's own packed copy, for the rotated 6-bit wire only: the reduce must fold exactly
      * the bytes it sent. The 6-bit payload is 3/8 of the bf16 message and the scales 1/64, so half
      * the message plus a thirty-second plus a page is ample. */
@@ -425,6 +474,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     in->my_flags   = fl;
     in->my_seq     = sq;
     in->locpack    = lp;
+    in->my_stage   = stg;
     in->gate_ctr   = sq + 2L * maxb * 4;   /* the word after the sequence counters (r4d_ar_seq.h) */
 
     {
@@ -475,9 +525,10 @@ struct CacheKey {
     int       rank, world, dtype;
     long long numel;
     int       host;
+    int       stage = 1;   /* 0: no VRAM mirror of the host mailbox (the ar_gemm_hc_write instance) */
     bool operator==(const CacheKey& o) const {
         return rank == o.rank && world == o.world && dtype == o.dtype && numel == o.numel &&
-               host == o.host;
+               host == o.host && stage == o.stage;
     }
 };
 
@@ -501,7 +552,7 @@ int acquire(const CacheKey& k, ArInst** out) {
      * rank has one declare thread, so no two builders race for one key. */
     ArInst* in = new (std::nothrow) ArInst();
     if (!in) return RAD_E_NOMEM;
-    int rc = build(in, k.rank, k.world, k.numel, k.dtype, k.host);
+    int rc = build(in, k.rank, k.world, k.numel, k.dtype, k.host, k.stage);
     if (rc != RAD_OK) { delete in; return rc; }
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
@@ -532,6 +583,7 @@ void release(ArInst* in) {
     }
     r4d_ar_ipc_free(in->my_seq);
     r4d_ar_ipc_free(in->locpack);
+    r4d_ar_ipc_free(in->my_stage);
     delete in;
 }
 
@@ -556,7 +608,7 @@ static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, vo
     if (numel <= 0) return RAD_E_INVAL;
 
     ArInst* in = nullptr;
-    int rc = acquire(CacheKey{ rank, world, dt, numel, host }, &in);
+    int rc = acquire(CacheKey{ rank, world, dt, numel, host, 1 }, &in);
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
@@ -578,7 +630,7 @@ static int ar_mn_acquire(const RadParam* p, int n_p, int rank, int world, int ho
     if (M <= 0 || K <= 0) return RAD_E_INVAL;
 
     ArInst* in = nullptr;
-    int rc = acquire(CacheKey{ rank, world, 0 /* bf16 */, M * K, host }, &in);
+    int rc = acquire(CacheKey{ rank, world, 0 /* bf16 */, M * K, host, 1 }, &in);
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
@@ -658,7 +710,7 @@ static int ar_gemm_init(const RadParam* p, int n_p, int rank, int world, int hos
      * every standalone all-reduce of a different bound. */
     const long long numel = (need + 1) / 2;
     ArInst* in = nullptr;
-    int rc = acquire(CacheKey{ rank, world, 0 /* bf16 */, numel, host }, &in);
+    int rc = acquire(CacheKey{ rank, world, 0 /* bf16 */, numel, host, 0 /* no mirror */ }, &in);
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
@@ -841,7 +893,7 @@ extern "C" int r4d_rad_ar_gather_2rank(const RadArgs* a, RadStream s) {
         r4d_ar_gather_2rank(in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags,
                             in->my_seq, in->slot16, c.inp, c.out, c.numel, in->dtype, in->rank,
                             (long)row, (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain,
-                            c.acq));
+                            c.acq, in->my_stage));
     return RAD_OK;
 }
 
@@ -908,7 +960,8 @@ extern "C" int r4d_rad_ar_oneshot_2rank_exact(const RadArgs* a, RadStream s) {
         r4d_ar_oneshot_2rank_exact(c.in->peer_scratch[0], c.in->my_scratch,
                                    c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
                                    c.in->slot16, c.inp, c.out, c.numel, c.in->dtype,
-                                   (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq));
+                                   (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
+                                   c.in->my_stage));
     return RAD_OK;
 }
 
@@ -950,7 +1003,8 @@ extern "C" int r4d_rad_ar_oneshot_2rank_wht6(const RadArgs* a, RadStream s) {
             r4d_ar_oneshot_2rank_exact(c.in->peer_scratch[0], c.in->my_scratch,
                                        c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
                                        c.in->slot16, c.inp, c.out, c.numel, c.in->dtype,
-                                       (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq));
+                                       (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
+                                       c.in->my_stage));
         return RAD_OK;
     }
 
@@ -967,7 +1021,8 @@ extern "C" int r4d_rad_ar_oneshot_2rank_wht6(const RadArgs* a, RadStream s) {
                                   c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
                                   c.in->locpack, c.in->slot_bytes, c.in->slot_bytes / 2,
                                   c.inp, c.out, c.numel, c.in->dtype,
-                                  (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq));
+                                  (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
+                                  c.in->my_stage));
     return RAD_OK;
 }
 
@@ -1268,7 +1323,7 @@ extern "C" int r4d_rad_ar_ln_had_quant_i8(const RadArgs* a, RadStream s) {
                                r4d_addr(q), r4d_addr(sc),
                                (int)M, (int)K, (int)had, eps, wadd,
                                (long)(uintptr_t)s, nblocks, nthreads, cfgv.drain, cfgv.acq,
-                               wire));
+                               wire, in->my_stage));
     return RAD_OK;
 }
 
@@ -1376,7 +1431,7 @@ extern "C" int r4d_rad_ar_rmsnorm_quant_fp8(const RadArgs* a, RadStream s) {
         r4d_addr(sc), (int)M, (int)K, eps, wadd, w_f32,
         (int)rp, (int)yp, (int)qp, (int)sp,
         (long)(uintptr_t)s, nblocks, nthreads, cfgv.drain, cfgv.acq, wire,
-        in->locpack, in->slot_bytes / 2, wpo ? r4d_addr(wpo) : 0);
+        in->locpack, in->slot_bytes / 2, wpo ? r4d_addr(wpo) : 0, in->my_stage);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
@@ -1430,7 +1485,7 @@ extern "C" int r4d_rad_ar_rmsnorm_quant_i8(const RadArgs* a, RadStream s) {
         in->slot16, r4d_addr(x), r4d_addr(rs), r4d_addr(w), r4d_addr(wp), r4d_addr(sl),
         sl ? (sl->dtype == RAD_F32) : 0, r4d_addr(ob), r4d_addr(q), r4d_addr(sc), (int)M, (int)K,
         (float)r4d_getf(a, "eps", 1e-6), (float)r4d_getf(a, "wadd", 0.0), w->dtype == RAD_F32,
-        (int)rp, (int)yp, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq);
+        (int)rp, (int)yp, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq, in->my_stage);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
@@ -1559,7 +1614,7 @@ extern "C" int r4d_rad_ar_gather_hc_write(const RadArgs* a, RadStream s) {
             r4d_addr(ew), r4d_addr(so), sh ? r4d_addr(sh) : 0L, sh ? r4d_addr(sg) : 0L,
             (long)ye_ld, (long)ew_ld, (long)sh_ld, (long)sg_ld, (long)top_k, (long)sig,
             (long)(uintptr_t)s, nblocks, R4D_AR_WHT6_FUSED_THREADS, cfgv.drain, cfgv.acq,
-            early, early ? in->gate_ctr : 0L);
+            early, early ? in->gate_ctr : 0L, in->my_stage);
         if (rc != 0) return RAD_E_SHAPE;
         return early ? RAD_LINK_ENDED : RAD_OK;
     }
@@ -1574,7 +1629,7 @@ extern "C" int r4d_rad_ar_gather_hc_write(const RadArgs* a, RadStream s) {
         sh ? r4d_addr(sh) : 0L, sh ? r4d_addr(sg) : 0L, (long)ye_ld, (long)ew_ld, (long)sh_ld,
         (long)sg_ld, (long)top_k, (long)sig, (long)(uintptr_t)s, nblocks, cfgv.nthreads,
         cfgv.drain, cfgv.acq, has_inv ? (long)(uintptr_t)a->scratch : 0L, early,
-        early ? in->gate_ctr : 0L);
+        early ? in->gate_ctr : 0L, in->my_stage);
     if (rc != 0) return RAD_E_SHAPE;
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
@@ -1690,7 +1745,7 @@ extern "C" int r4d_rad_ar_hc_write(const RadArgs* a, RadStream s) {
             in->locpack, in->slot_bytes, in->slot_bytes / 2, r4d_addr(y), r4d_addr(inj),
             r4d_addr(h), (long)M, (long)n, (long)hc, (long)irow, (long)hrow, 0L, 0L, 0L, 0L, 0L,
             0L, 0L, 0L, 0L, 0L, 0L, (long)(uintptr_t)s, nblocks, R4D_AR_WHT6_FUSED_THREADS,
-            cfgv.drain, cfgv.acq, early, early ? in->gate_ctr : 0L);
+            cfgv.drain, cfgv.acq, early, early ? in->gate_ctr : 0L, in->my_stage);
         if (rc != 0) return RAD_E_SHAPE;
         return early ? RAD_LINK_ENDED : RAD_OK;
     }
@@ -1703,7 +1758,7 @@ extern "C" int r4d_rad_ar_hc_write(const RadArgs* a, RadStream s) {
                         in->my_seq, in->slot16, r4d_addr(y), r4d_addr(inj), r4d_addr(h),
                         (long)M, (long)n, (long)hc, (long)irow, (long)hrow, (long)(uintptr_t)s,
                         nblocks, cfgv.nthreads, cfgv.drain, cfgv.acq, early,
-                        early ? in->gate_ctr : 0L));
+                        early ? in->gate_ctr : 0L, in->my_stage));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 

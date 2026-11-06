@@ -33,7 +33,17 @@
  * bytes on the wire, the same push check), and each rank's launch count must name its kernel. Then
  * the one-read form with its peer's flags raised before the push lands. Shapes keep the group count
  * a multiple of four: a wave's last groups past the message skip the rotation's cross-lane steps
- * (as on the card), which this emulator reports as divergence. */
+ * (as on the card), which this emulator reports as divergence.
+ *
+ * MAINLOBE pffix (RADIANCE_AR_STAGE, upstream #323): an instance with the host mailbox's VRAM mirror
+ * (`stage`, r4d_ar_seq.h), the rotated wire's two-read kernel handing its push check's bytes on
+ * through it. Against the reference run without the mirror: the same y and h on both ranks byte for
+ * byte, on both ranks two-read, beside the one-read kernel (which must leave the mirror alone), and
+ * with a flag raised before the push lands; the mirror (poisoned before each launch) holds exactly
+ * the slot's final bytes wherever it was written, so a failed try's junk was overwritten. The exact
+ * wire's, the gather's and the int8 kernels carry the same three helpers but their translation
+ * units are not built into r4d_emu (triple-chevron launches, hipMalloc), and the fp8 norm's is built
+ * but has no two-rank case here: they are compiled by the image and exercised on cards only. */
 #include "rad_abi.h"
 #include "r4d.h"
 
@@ -272,8 +282,10 @@ struct Inst6 {
     Guarded* flags[2];
     Guarded* ctr[2];
     Guarded* loc[2];
-    explicit Inst6(long sb) : slot_bytes(sb) {
+    Guarded* stg[2] = { nullptr, nullptr };   /* the host mailbox's VRAM mirror (r4d_ar_seq.h), if staged */
+    explicit Inst6(long sb, bool staged = false) : slot_bytes(sb) {
         for (int r = 0; r < 2; ++r) {
+            if (staged) stg[r] = new Guarded((size_t)(2 * sb));
             box[r] = new Guarded((size_t)(2 * sb));
             flags[r] = new Guarded((size_t)(3 * kNbw * 4));
             ctr[r] = new Guarded((size_t)((2 * kNbw + 32) * 4));
@@ -281,7 +293,7 @@ struct Inst6 {
         }
     }
     ~Inst6() {
-        for (int r = 0; r < 2; ++r) { delete box[r]; delete flags[r]; delete ctr[r]; delete loc[r]; }
+        for (int r = 0; r < 2; ++r) { delete box[r]; delete flags[r]; delete ctr[r]; delete loc[r]; delete stg[r]; }
     }
     unsigned* fl(int r) const { return (unsigned*)flags[r]->p; }
     unsigned* ct(int r) const { return (unsigned*)ctr[r]->p; }
@@ -298,15 +310,20 @@ long nb6_rule(long M, long n) {
     return nb;
 }
 
+/* Whether a launch hands its kernel the mirror (`stage`) of an instance that has one. */
+bool g_stage_on = false;
+constexpr unsigned kPoison = 0xA5A5A5A5u;
+
 int launch6(const Inst6& I, int r, int pin, RankBufs& B, const Shape6& s, long* took) {
     const int p = 1 - r;
+    const long stage = (g_stage_on && I.stg[r]) ? P(I.stg[r]->p) : 0L;
     r4d_ar_pin_oneread_here(pin);
     const long c0 = r4d_ar_hc_write_1r_count();
     const int rc = r4d_ar_hc_write_wht6(P(I.box[p]->p), P(I.box[r]->p), P(I.flags[p]->p),
                                         P(I.flags[r]->p), P(I.ctr[r]->p), P(I.loc[r]->p), I.slot_bytes,
                                         I.slot_bytes / 2, P(B.y->p), P(B.inj->p), P(B.h->p), s.M, s.n,
                                         s.hc, s.hc + s.ipad, s.hc * s.n + s.hpad, 0, 0, 0, 0, 0, 0, 0,
-                                        0, 0, 0, 0, 0, nb6_rule(s.M, s.n), s.nt, 3, 0, 0, 0);
+                                        0, 0, 0, 0, 0, nb6_rule(s.M, s.n), s.nt, 3, 0, 0, 0, stage);
     *took = r4d_ar_hc_write_1r_count() - c0;
     r4d_ar_pin_oneread_here(-1);
     return rc;
@@ -319,6 +336,9 @@ int launch6(const Inst6& I, int r, int pin, RankBufs& B, const Shape6& s, long* 
 bool pair6(Inst6& I, const Shape6& s, RankBufs* B, const int pins[2], int first, int late_ms,
            bool* waited, long took[2], std::string* err) {
     for (int r = 0; r < 2; ++r) { B[r].y->from(B[r].y0); B[r].h->from(B[r].h0); }
+    if (g_stage_on)
+        for (int r = 0; r < 2; ++r)
+            if (I.stg[r]) std::memset(I.stg[r]->p, 0xA5, (size_t)(2 * I.slot_bytes));
     const int other = 1 - first;
     if (late_ms) {
         /* the blocks this launch runs: r4d_ar_hc_write_wht6's clamp of the rule to the chunks */
@@ -376,6 +396,7 @@ void run_case6(Inst6& I, const Shape6& s, int late_first, const char* how) {
     long took[2];
     std::string err;
     const int off[2] = { 0, 0 };
+    g_stage_on = false;   /* the reference reads the host slot twice, as before the mirror */
     if (!pair6(I, s, B, off, 0, 0, &waited, took, &err)) { check(false, std::string(tag) + ": today's kernel: " + err); return; }
     check(took[0] == 0 && took[1] == 0, std::string(tag) + ": today's kernel on both ranks");
     for (int r = 0; r < 2; ++r) {
@@ -391,6 +412,18 @@ void run_case6(Inst6& I, const Shape6& s, int late_first, const char* how) {
                               { { 1, 0 }, 0, 0, "rank 0 one-read beside rank 1 today's" },
                               { { 0, 1 }, 1, 0, "rank 0 today's beside rank 1 one-read" } };
     if (late_first >= 0) runs.push_back({ { 1, 1 }, late_first, 20, "both one-read, the first's flags raised early" });
+    /* An instance with a mirror (RADIANCE_AR_STAGE): today's two-read kernel hands its check's bytes
+     * on through it, on both ranks and beside the one-read kernel (which does not use it), and with
+     * a flag raised before the push lands (the check's failed tries copy junk the passing one
+     * overwrites). The bytes must be the unstaged reference's. */
+    const bool staged = I.stg[0] != nullptr;
+    if (staged) {
+        runs.push_back({ { 0, 0 }, 0, 0, "both two-read, through the mirror" });
+        runs.push_back({ { 0, 0 }, 1, 0, "both two-read, through the mirror, rank 1 first" });
+        if (late_first >= 0)
+            runs.push_back({ { 0, 0 }, late_first, 20, "both two-read, through the mirror, the first's flags raised early" });
+    }
+    g_stage_on = staged;
     for (const Run& u : runs) {
         waited = false;
         if (!pair6(I, s, B, u.pins, u.first, u.late, &waited, took, &err)) {
@@ -409,8 +442,26 @@ void run_case6(Inst6& I, const Shape6& s, int late_first, const char* how) {
             if (by || bh) std::printf("  %s, %s, rank %d: y %zu, h %zu elements differ\n", tag, u.what, r, by, bh);
             check(by == 0 && bh == 0, std::string(tag) + ", " + u.what + ": rank " + std::to_string(r) +
                                           " holds today's y and h");
+            if (staged) {
+                /* The mirror, poisoned before the launch: a rank on the two-read kernel filled it
+                 * with what its check read from the slot (every copied word is the slot's final
+                 * word, so a failed try's junk was overwritten); a rank on the one-read kernel
+                 * left it alone. */
+                const unsigned* m = (const unsigned*)I.stg[r]->p;
+                const unsigned* bx = (const unsigned*)I.box[r]->p;
+                size_t copied = 0, wrong = 0;
+                for (long i = 0; i < 2 * I.slot_bytes / 4; ++i)
+                    if (m[i] != kPoison) { ++copied; wrong += m[i] != bx[i]; }
+                if (wrong) std::printf("  %s, %s, rank %d: %zu mirror words differ from the slot\n", tag, u.what, r, wrong);
+                check(wrong == 0, std::string(tag) + ", " + u.what + ": rank " + std::to_string(r) +
+                                      "'s mirror holds the slot's bytes");
+                check(u.pins[r] ? copied == 0 : copied > 0,
+                      std::string(tag) + ", " + u.what + ": rank " + std::to_string(r) +
+                          (u.pins[r] ? " left the mirror alone" : " filled the mirror"));
+            }
         }
     }
+    g_stage_on = false;
     std::printf("ok   %s\n", tag);
 }
 
@@ -511,6 +562,20 @@ int main() {
         for (const Shape6& s : s6) run_case6(I, s, (k++ % 3 == 0) ? (k & 1) : -1, "");
         g_before = true;
         run_case6(I, { 32, 2560, 4, 0, 0, 512 }, 1, ", guard pages before every buffer");
+        g_before = false;
+    }
+
+    /* The same shapes on an instance with the host mailbox's mirror (RADIANCE_AR_STAGE on). */
+    {
+        Inst6 I(64 * 2560 * 2, true);
+        const Shape6 s6[] = { { 32, 2560, 4, 0, 0, 512 }, { 16, 2560, 4, 0, 0, 512 },
+                              { 4, 2560, 4, 0, 0, 512 }, { 8, 1024, 2, 3, 8, 512 },
+                              { 24, 512, 4, 0, 16, 256 }, { 64, 2560, 4, 1, 8, 512 },
+                              { 1, 256, 4, 0, 0, 512 }, { 3, 256, 2, 1, 8, 512 } };
+        int k = 0;
+        for (const Shape6& s : s6) run_case6(I, s, (k++ % 2 == 0) ? (k & 1) : -1, ", mirror");
+        g_before = true;
+        run_case6(I, { 32, 2560, 4, 0, 0, 512 }, 1, ", mirror, guard pages before every buffer");
         g_before = false;
     }
 

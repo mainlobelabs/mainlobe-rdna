@@ -247,6 +247,10 @@ int r4d_p2p_fence(long stream);
 int r4d_p2p_copy2d(long dst, long src, long dpitch, long spitch, long width, long height,
                    long stream);
 void r4d_ar_ipc_free(long p);
+// `stage` on the two-rank kernels below: the VRAM mirror of a host-memory instance's slots (the
+// same layout as `my_scratch`, 2 slots), 0 for none. The push check copies the peer's bytes it read
+// into it and the reduce reads the copy, so the host slot crosses the link once (r4d_ar_seq.h,
+// upstream #323). 0 is today's two reads of the slot.
 void r4d_ar_ipc_enable_peer(long peer);
 // Exchange buffers in pinned, fine-grained host memory, for cards that cannot reach each other's
 // VRAM. Zeroed; the address is valid on every card and the CPU. Startup-only.
@@ -256,14 +260,15 @@ void r4d_ar_host_free(long p);
 void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                                 long seq_ctrs, long slot_stride16, long inp, long out, long n_elem,
                                 long dtype, long stream, long nblocks, long nthreads, long drain,
-                                long acq);
+                                long acq, long stage = 0);
 // Same topology, with the wire payload Walsh-Hadamard rotated and quantised to 6 bits per element
 // in groups of 64 (plus a bf16 scale per group). Lossy; bf16 / fp16 payload only. loc_pack is this
 // rank's own packed copy, so the reduce folds exactly the bytes it sent.
 void r4d_ar_oneshot_2rank_wht6(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                                long seq_ctrs, long loc_pack, long slot_stride_bytes,
                                long scale_off_bytes, long inp, long out, long n_elem, long dtype,
-                               long stream, long nblocks, long nthreads, long drain, long acq);
+                               long stream, long nblocks, long nthreads, long drain, long acq,
+                               long stage = 0);
 // The exact all-reduce of `y` [M][n] bf16 with hc_write as its epilogue: h[r][c*n + i] +=
 // inj[r][c] * y[r][i] over the reduced y, byte-identical to all_reduce then hc_write. `irow` and
 // `hrow` are the pitches of inj [M][hc] and h [M][hc*n] in elements; y is tight. A non-zero `gate`
@@ -272,7 +277,7 @@ void r4d_ar_oneshot_2rank_wht6(long peer_scratch, long my_scratch, long peer_fla
 void r4d_ar_hc_write(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                      long seq_ctrs, long slot_stride16, long y, long inj, long h, long M, long n,
                      long hc, long irow, long hrow, long stream, long nblocks, long nthreads,
-                     long drain, long acq, long gate, long gate_ctr);
+                     long drain, long acq, long gate, long gate_ctr, long stage = 0);
 // The same with the MoE gather as its prologue: y is produced, not read, from the routed experts'
 // rows `ye` [M*top_k][ye_ld] summed to token order by weights `ew` [M][ew_ld] and `sorted`
 // [M*top_k], with the shared arm `sh` [M][sh_ld] and its gate `sg` folded when both are non-zero.
@@ -284,7 +289,8 @@ int  r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags,
                             long n, long hc, long irow, long hrow, long ye, long ew, long sorted,
                             long sh, long sg, long ye_ld, long ew_ld, long sh_ld, long sg_ld,
                             long top_k, long sig, long stream, long nblocks, long nthreads,
-                            long drain, long acq, long inv, long gate, long gate_ctr);
+                            long drain, long acq, long inv, long gate, long gate_ctr,
+                            long stage = 0);
 // r4d_ar_hc_write and r4d_ar_gather_hc_write on the rotated 6-bit wire (r4d_ar_oneshot_2rank_wht6's
 // format, loc_pack and scratch split): byte-identical to all_reduce on that wire then hc_write,
 // with `ye` non-zero preceded by moe_gather. Gather operands as r4d_ar_gather_hc_write; its slot
@@ -297,7 +303,7 @@ int  r4d_ar_hc_write_wht6(long peer_scratch, long my_scratch, long peer_flags, l
                           long irow, long hrow, long ye, long ew, long sorted, long sh, long sg,
                           long ye_ld, long ew_ld, long sh_ld, long sg_ld, long top_k, long sig,
                           long stream, long nblocks, long nthreads, long drain, long acq,
-                          long gate, long gate_ctr);
+                          long gate, long gate_ctr, long stage = 0);
 int  r4d_ar_max_blocks(void);                                   // the two 2-rank kernels
 void r4d_ar_wht6_dims(int* group, int* bits, int* chunk_elems); // rotated-6-bit payload only
 // MAINLOBE ar2 (r4d_ar_1r.hip; mainlobe/WORKLOG.md, "mainlobe/ar2"): r4d_ar_hc_write's all-reduce
@@ -335,7 +341,7 @@ void r4d_ar_1r_launched(void);
 void r4d_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                          long seq_ctrs, long slot_stride16, long inp, long out, long n_elem,
                          long dtype, long rank, long row_elems, long stream, long nblocks,
-                         long nthreads, long drain, long acq);
+                         long nthreads, long drain, long acq, long stage = 0);
 
 // ---- all-reduce: one-shot, push, 4 or 8 ranks over P2P -------------------------------------
 // The same algorithm at width (r4d_ar_oneshot_Nrank_exact.hip). Peer arguments are in ascending
@@ -819,7 +825,7 @@ int  r4d_ar_rmsnorm_quant_fp8(long peer_scratch, long my_scratch, long peer_flag
                               int M, int n, float eps, float wadd, int w_f32,
                               int r_ld, int y_ld, int q_ld, int s_ld, long stream,
                               int nblocks, int nthreads, int drain, int acq, int wire,
-                              long loc_pack, long loc_scale_off, long wp = 0);
+                              long loc_pack, long loc_scale_off, long wp = 0, long stage = 0);
 int  r4d_ar_rmsnorm_quant_fp8_chunk_elems(void);
 
 // The same IPC with the sandwich-norm junction after it (r4d_rmsnorm_quant_i8.hip): post-norm of
@@ -829,7 +835,7 @@ int  r4d_ar_rmsnorm_quant_i8(long peer_scratch, long my_scratch, long peer_flags
                              long seq_ctrs, long slot_stride16, long x, long res, long w, long wp,
                              long sc, int sc_f32, long y, long q, long s, int M, int n, float eps,
                              float wadd, int w_f32, int r_ld, int y_ld, long stream, int nblocks,
-                             int drain, int acq);
+                             int drain, int acq, long stage = 0);
 
 // ---- sampling ----------------------------------------------------------------------------------
 //
@@ -886,7 +892,7 @@ void r4d_ar_ln_had_quant_i8(long peer_scratch, long my_scratch, long peer_flags,
                             long x, long residual, long wgain, long out_bf16, long q, long s,
                             int M, int K, int had, float eps, float wadd,
                             long stream, int nblocks, int nthreads, int drain, int acq,
-                            int wire = 0);
+                            int wire = 0, long stage = 0);
 // An elementwise gated product, then the same Hadamard and int8 quantiser. Mode 0 is silu(a)*b
 // (down_proj's input, vLLM's silu_and_mul); mode 1 is sigmoid(a)*b (o_proj's input, since
 // Qwen3_5Attention computes attn_output * sigmoid(gate)). Strides are in elements and may be 0 for
