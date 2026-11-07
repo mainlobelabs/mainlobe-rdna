@@ -139,6 +139,7 @@ struct Plugin {
      * explains why the wave count cannot be compared any other way. */
     void (*pin_mw)(int) = nullptr;
     void (*pin_nt)(int) = nullptr;
+    void (*pin_stage)(int) = nullptr;
     void (*pin_qsa)(int) = nullptr;
     void (*pin_moe)(int) = nullptr;
     void (*pin_fk)(int) = nullptr;
@@ -186,6 +187,7 @@ static bool load(Plugin* pl, const char* path) {
     okall &= sym(pl->h, "rad_kernel_at", &pl->kernel_at);
     okall &= sym(pl->h, "r4d_gemm_fp8a8_pin_mw", &pl->pin_mw);
     okall &= sym(pl->h, "r4d_gemm_fp8a8_pin_nt", &pl->pin_nt);
+    okall &= sym(pl->h, "r4d_gemm_fp8a8_pin_stage", &pl->pin_stage);
     okall &= sym(pl->h, "r4d_qsa_score_pin_form", &pl->pin_qsa);
     okall &= sym(pl->h, "r4d_moe_gemm_pin_prefill", &pl->pin_moe);
     okall &= sym(pl->h, "r4d_moe_gemm_pin_fk", &pl->pin_fk);
@@ -6048,6 +6050,33 @@ static void i6a8_numeric(const Plugin& pl, const char* row, const char* twin, in
         const std::string what = std::string(row) + " == " + twin + " over the widened codes, M=" +
                                  std::to_string(M) + " N=" + std::to_string(N) + " K=" + std::to_string(K);
         ok(what.c_str(), differ == 0, std::to_string(differ) + " outputs differ");
+    }
+    /* MAINLOBE RADIANCE_GEMM_NARROW_STAGE (r4d_gemm_fp8a8.hip, STG): the staged int8 and i6a8 narrow
+     * tiles (scales through LDS, split finisher in quads) against the unstaged ones, byte for byte,
+     * in one process through the hook. Both rows, both forced each way, so a shape the staged form
+     * does not serve (K % 256) must still agree with itself. */
+    if (pl.pin_stage && std::string(row) == "gemm_i6a8_nt_m16") {
+        std::vector<uint16_t> off6((size_t)(M * N)), on6((size_t)(M * N)), off8((size_t)(M * N)),
+                              on8((size_t)(M * N));
+        std::string why;
+        for (int pass = 0; pass < 2; ++pass) {
+            pl.pin_stage(pass == 0 ? 1 : 2);
+            void* const y6 = d_y6; void* const y8 = d_y8;
+            st_memset(y6, 0xA5, hy6.size() * 2);
+            st_memset(y8, 0xA5, hy8.size() * 2);
+            const int c6 = gemm(r, d_w6, RAD_I6, y6, "i6a8");
+            const int c8 = gemm(r8, d_w8, RAD_I8, y8, "i8a8");
+            if (c6 != RAD_OK || c8 != RAD_OK) { why = "rc " + std::to_string(c6) + "/" + std::to_string(c8); break; }
+            st_memcpy((pass == 0 ? off6 : on6).data(), y6, hy6.size() * 2, hipMemcpyDeviceToHost);
+            st_memcpy((pass == 0 ? off8 : on8).data(), y8, hy8.size() * 2, hipMemcpyDeviceToHost);
+        }
+        pl.pin_stage(0);
+        if (why.empty() && (off6 != on6)) why = "i6a8 staged differs from unstaged";
+        if (why.empty() && (off8 != on8)) why = "i8a8 staged differs from unstaged";
+        const std::string what = std::string("gemm_i6a8_nt_m16 / gemm_i8a8_nt_m16 staged scales and finisher "
+                                             "are byte-identical to unstaged, M=") + std::to_string(M) +
+                                 " N=" + std::to_string(N) + " K=" + std::to_string(K);
+        ok(what.c_str(), why.empty(), why);
     }
     const int64_t nstep = N > 96 ? N / 96 : 1;
     double num = 0, den = 0;
@@ -27547,6 +27576,13 @@ static void device_phase(const Plugin& pl) {
         i6a8_numeric(pl, "gemm_i6a8_nt_m16", "gemm_i8a8_nt_m16", 32, 2560, 3072);
         i6a8_numeric(pl, "gemm_i6a8_nt_m16", "gemm_i8a8_nt_m16", 16, 256, 2048);
         i6a8_numeric(pl, "gemm_i6a8_nt_m16", "gemm_i8a8_nt_m16", 64, 512, 640);
+        /* the staged form's own shapes (RADIANCE_GEMM_NARROW_STAGE): k/v's N = 256 split five ways at
+         * 4 and 32 rows (the quad finisher, NT 1 and 2), a ragged 40 rows (NT 3, not Full), and
+         * M = 64 (NT 4); trunk N = 6144 / K = 2560 unsplit */
+        i6a8_numeric(pl, "gemm_i6a8_nt_m16", "gemm_i8a8_nt_m16", 4, 256, 2560);
+        i6a8_numeric(pl, "gemm_i6a8_nt_m16", "gemm_i8a8_nt_m16", 32, 256, 2560);
+        i6a8_numeric(pl, "gemm_i6a8_nt_m16", "gemm_i8a8_nt_m16", 40, 512, 2560);
+        i6a8_numeric(pl, "gemm_i6a8_nt_m16", "gemm_i8a8_nt_m16", 64, 6144, 2560);
         i6a8_numeric(pl, "gemm_i6a8_tiled", "gemm_i8a8_tiled", 200, 256, 640);
         i6a8_numeric(pl, "gemm_i6a8_tiled", "gemm_i8a8_tiled", 2048, 6144, 2560);
         /* The bias GEMM: three shapes on the 128 x 128 kernel (ragged N with an unaligned pitch;

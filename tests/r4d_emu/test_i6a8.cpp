@@ -187,6 +187,32 @@ void narrow_case(int M, int K, int N) {
         if (d8) std::printf("  %s%s: %zu elements differ from gemm_i8a8_nt_m16 over the widened codes\n",
                             tag, split ? " split" : "", d8);
         check(d8 == 0, "gemm_i6a8_nt_m16 == gemm_i8a8_nt_m16 over the widened codes, byte for byte");
+        /* RADIANCE_GEMM_NARROW_STAGE (STG in r4d_gemm_fp8a8.hip): the staged scales and the quad
+         * finisher against the unstaged kernels, i6a8 and its int8 twin, byte for byte, through the
+         * hook. At K % 256 shapes only (the 128-byte K step has no staged form, and must agree with
+         * itself). */
+        {
+            std::vector<uint16_t> o6((size_t)M * N, 0x1111), o8((size_t)M * N, 0x2222),
+                                  n6((size_t)M * N, 0x3333), n8((size_t)M * N, 0x4444);
+            int ec = 0;
+            for (int pass = 0; pass < 2; ++pass) {
+                r4d_gemm_fp8a8_pin_stage(pass == 0 ? 1 : 2);
+                std::vector<uint16_t>& a6 = pass == 0 ? o6 : n6;
+                std::vector<uint16_t>& a8 = pass == 0 ? o8 : n8;
+                ec |= r4d_gemm_i6a8_nt_m16(P(f.a.data()), P(f.as.data()), P(f.w6.data()), P(f.ws6.data()),
+                                           P(a6.data()), M, K, N, 0, 0, 0, 0,
+                                           split ? P(scr6.data()) : 0, split ? sbytes : 0, 0);
+                ec |= r4d_gemm_i8a8_nt_m16(P(f.a.data()), P(f.as.data()), P(f.w8.data()), P(f.ws8.data()),
+                                           P(a8.data()), M, K, N, 0, 0, 0, 0,
+                                           split ? P(scr8.data()) : 0, split ? sbytes : 0, 0);
+            }
+            r4d_gemm_fp8a8_pin_stage(0);
+            check(ec == 0, "the staged and unstaged launches");
+            const size_t d6 = differ(o6, n6), d8s = differ(o8, n8);
+            if (d6 || d8s) std::printf("  %s%s: staged differs from unstaged: i6a8 %zu, i8a8 %zu\n",
+                                       tag, split ? " split" : "", d6, d8s);
+            check(d6 == 0 && d8s == 0, "RADIANCE_GEMM_NARROW_STAGE: staged == unstaged, byte for byte");
+        }
         if (!split) {
             const size_t dr = differ(y6, ref);
             if (dr) std::printf("  %s: %zu elements differ from the reference\n", tag, dr);
