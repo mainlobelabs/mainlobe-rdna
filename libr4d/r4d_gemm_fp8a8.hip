@@ -152,7 +152,8 @@ constexpr uint32_t kSplitThinCap = 64u;
  * tuned at (the NT accumulators and K-step unroll are sized against it), so a compiler release
  * cannot change occupancy. Shapes with one or two waves per block are LDS-bound and use that
  * count. */
-constexpr uint32_t f8_waves(bool full, uint32_t nt, uint32_t mw, uint32_t fk, bool i8) {
+constexpr uint32_t f8_waves(bool full, uint32_t nt, uint32_t mw, uint32_t fk, bool i8,
+                            bool stg = false) {
     if (mw == 1u) return nt == 1u ? 8u : nt == 2u ? 4u : nt == 3u ? 3u : 2u;
     if (mw == 2u) return nt == 1u ? 12u : nt == 2u ? 8u : nt == 3u ? 5u : 4u;
     if (!i8) {
@@ -164,7 +165,11 @@ constexpr uint32_t f8_waves(bool full, uint32_t nt, uint32_t mw, uint32_t fk, bo
     if (fk == 128u)
         return nt == 1u ? 16u : nt == 2u ? (full ? 10u : 12u) : nt == 3u ? (full ? 9u : 10u)
              : full ? 7u : 9u;
-    if (nt == 1u) return 12u;
+    /* STG (the LDS-staged scales, RADIANCE_GEMM_NARROW_STAGE) needs a few more registers a thread
+     * than 12 waves' 120 leave; gfx12 allocates them 24 at a time, so 11 waves leave 120 too and 10
+     * is the next step (144). Upstream #326's pin. No decode shape puts more than 8 of these waves
+     * on a SIMD. */
+    if (nt == 1u) return stg ? 10u : 12u;
     if (nt == 2u) return full ? 9u : mw == 4u ? 9u : 10u;
     if (nt == 3u) return full ? (mw == 16u ? 8u : 7u) : (mw == 4u ? 8u : 9u);
     return full ? (mw == 4u ? 5u : 6u) : (mw == 4u ? 7u : 8u);
@@ -275,8 +280,8 @@ __device__ __forceinline__ void arhc_store_drain() {
 // tile over a 6-bit weight in r4d_i6_frag.h's tile order; see W6Reg.
 template <bool Full, uint32_t NT, uint32_t MW, uint32_t FK,
           bool GATED = false, bool I8 = false, bool BIAS = false, bool ARHC = false,
-          bool W6 = false>
-__global__ __launch_bounds__(MW * kWave) R4D_WAVES(f8_waves(Full, NT, MW, FK, I8))
+          bool W6 = false, bool STG = false>
+__global__ __launch_bounds__(MW * kWave) R4D_WAVES(f8_waves(Full, NT, MW, FK, I8, STG))
 void gemm_fp8a8_kernel(
     const uint8_t* __restrict__ Ap, const void* __restrict__ Sa,
     const uint8_t* __restrict__ Bp, const void* __restrict__ Sb,
@@ -328,6 +333,7 @@ void gemm_fp8a8_kernel(
     static_assert(!BIAS || (!GATED && !I8), "the bias epilogue is the fp8 narrow tile's");
     static_assert(!W6 || (I8 && !GATED && !BIAS && !ARHC), "the 6-bit weight is the int8 tile's");
     static_assert(!W6 || FK % r4d_i6::kGroupK == 0u, "a staged K tile is whole 6-bit tiles");
+    static_assert(!STG || (I8 && !GATED && !BIAS && !ARHC), "staged scales are the plain int8 tile's");
 
     f8v raw[NT], out[NT];
 #pragma unroll
@@ -405,11 +411,67 @@ void gemm_fp8a8_kernel(
     }
     }
 
+    /* STG (MAINLOBE, RADIANCE_GEMM_NARROW_STAGE; upstream Radiance #326): the fold's scales are
+     * staged through LDS a K tile ahead, beside the B tile. Unstaged, the fold loads them itself
+     * after the next tile's prefetch has been issued; loads return in order, so each fold waits
+     * for that whole prefetch, twice a tile at FK = 256, and the "one tile ahead" overlaps nothing.
+     * Staged, each thread loads one weight-scale dword and one activation scale of tile c0+FK with
+     * its B prefetch and stores them at the top of the next pass with the B tile, so a fold reads
+     * LDS. Two registers a thread (holding a tile's scales a lane, 8 + 2*NT, spilled at the decode
+     * pins). The same values are read and folded in the same order: bit-identical. A dead wave's
+     * scale reads as 0 instead of the plane row past the end; its rows are never stored.
+     *
+     * A tile holds kFolds = FK / kBlock scale blocks, and the fold at `ks` uses block ks / kBlock
+     * of its tile. s_ws: each wave's 16 bf16 row scales a block, [MW][kFolds][8] dwords
+     * (r4d_fp8_layout.cpp's tile-major plane); s_as: each B row's f32 scale a block, [kFolds][FN].
+     * Only the int8 tile (and W6) has this form: the fp8 tile's scale fold is not on the INT6 path. */
+    constexpr uint32_t kFolds = STG ? (FK + kBlock - 1) / kBlock : 1u;
+    constexpr uint32_t kWS = STG ? MW * kFolds * 8u : 0u;     // no LDS, no registers unstaged
+    constexpr uint32_t kAS = STG ? kFolds * FN : 0u;
+    constexpr uint32_t kWSPer = STG ? (kWS + MW * kWave - 1) / (MW * kWave) : 1u;
+    constexpr uint32_t kASPer = STG ? (kAS + MW * kWave - 1) / (MW * kWave) : 1u;
+    __shared__ __attribute__((aligned(16))) uint32_t s_ws[kWS ? kWS : 1u];
+    __shared__ float s_as[kAS ? kAS : 1u];
+    auto load_ws = [&](uint32_t c, uint32_t i) -> uint32_t {
+        if (i >= kWS) return 0u;
+        const uint32_t nkb8 = (cols + kBlock - 1) / kBlock;
+        const uint32_t tr = (m0 + (i / (kFolds * 8u)) * 16u) / 16u;
+        const uint32_t kb = c / kBlock + (i / 8u) % kFolds;
+        return ((Full || tr * 16u < rows) && kb < nkb8)
+            ? ((const uint32_t*)Sa)[((size_t)tr * nkb8 + kb) * 8u + i % 8u] : 0u;
+    };
+    auto load_as = [&](uint32_t c, uint32_t i) -> float {
+        if (i >= kAS) return 0.0f;
+        const uint32_t nkb8 = (cols + kBlock - 1) / kBlock;
+        const uint32_t tok = n0 + i % FN, kb = c / kBlock + i / FN;
+        return ((Full || tok < nb) && kb < nkb8) ? ((const float*)Sb)[(size_t)tok * sb_ld + kb]
+                                                 : 0.0f;
+    };
+    uint32_t qws[kWSPer];
+    float qas[kASPer];
+    auto load_q = [&](uint32_t c) {
+#pragma unroll
+        for (uint32_t r = 0; r < kWSPer; ++r) qws[r] = load_ws(c, tid + r * MW * kWave);
+#pragma unroll
+        for (uint32_t r = 0; r < kASPer; ++r) qas[r] = load_as(c, tid + r * MW * kWave);
+    };
+    if constexpr (STG) load_q(kbeg);
+    // The B rows this lane owns within the tile (STG), one per N tile.
+    const uint32_t bl0 = wn + frag_c(lane);
+
     for (uint32_t c0 = kbeg; c0 < kend; c0 += FK) {
 #pragma unroll
         for (uint32_t p = 0; p < kBP; ++p) {
             const uint32_t r = sn + p * kRPP;
             if (r < FN) stage8_store<FK>(s_b, r, sk, pb[p]);
+        }
+        if constexpr (STG) {
+#pragma unroll
+            for (uint32_t r = 0; r < kWSPer; ++r)
+                if (tid + r * MW * kWave < kWS) s_ws[tid + r * MW * kWave] = qws[r];
+#pragma unroll
+            for (uint32_t r = 0; r < kASPer; ++r)
+                if (tid + r * MW * kWave < kAS) s_as[tid + r * MW * kWave] = qas[r];
         }
         __syncthreads();
         const uint32_t c1 = c0 + FK;
@@ -438,6 +500,7 @@ void gemm_fp8a8_kernel(
                     alive && st < ksuper);
             }
             }
+            if constexpr (STG) load_q(c1);
         }
 
 #pragma unroll
@@ -471,6 +534,8 @@ void gemm_fp8a8_kernel(
             // the register live range of the fold; see libr4d/isa/README.md.
             if ((c0 + ks + kK) % kBlock == 0 || c0 + ks + kK >= kend) {
                 const uint32_t kb = (c0 + ks) / kBlock;
+                /* STG: this tile's scale block for `ks`, staged with the tile. */
+                const uint32_t f = STG ? (ks / kBlock < kFolds ? ks / kBlock : kFolds - 1u) : 0u;
                 if constexpr (I8) {
                     // A is the int8 weight with a bf16 scale per row. A lane's eight accumulator
                     // slots are eight consecutive rows of one 16-row tile, adjacent in the
@@ -478,11 +543,15 @@ void gemm_fp8a8_kernel(
                     const uint32_t nkb8 = (cols + kBlock - 1) / kBlock;
                     float wsr[8];
                     {
-                        const uint32_t tr = wrow0 / 16u;
                         uint4 w8 = make_uint4(0u, 0u, 0u, 0u);
-                        if (Full || tr * 16u < rows)
-                            w8 = *(const uint4*)((const uint16_t*)Sa +
-                                                 ((size_t)tr * nkb8 + kb) * 16u + (lane >> 4) * 8u);
+                        if constexpr (STG) {
+                            w8 = *(const uint4*)&s_ws[(wave * kFolds + f) * 8u + (lane >> 4) * 4u];
+                        } else {
+                            const uint32_t tr = wrow0 / 16u;
+                            if (Full || tr * 16u < rows)
+                                w8 = *(const uint4*)((const uint16_t*)Sa +
+                                                     ((size_t)tr * nkb8 + kb) * 16u + (lane >> 4) * 8u);
+                        }
                         const uint32_t d[4] = { w8.x, w8.y, w8.z, w8.w };
 #pragma unroll
                         for (uint32_t t = 0; t < 8; ++t)
@@ -496,9 +565,14 @@ void gemm_fp8a8_kernel(
                     }
 #pragma unroll
                     for (uint32_t j = 0; j < NT; ++j) {
-                        const uint32_t tok = brow0 + j * 16;
-                        const float s = (Full || tok < nb)
-                                            ? ((const float*)Sb)[(size_t)tok * sb_ld + kb] : 0.0f;
+                        float s;
+                        if constexpr (STG) {
+                            s = s_as[f * FN + bl0 + j * 16u];
+                        } else {
+                            const uint32_t tok = brow0 + j * 16;
+                            s = (Full || tok < nb)
+                                    ? ((const float*)Sb)[(size_t)tok * sb_ld + kb] : 0.0f;
+                        }
 #pragma unroll
                         for (uint32_t t = 0; t < 8; ++t) {
                             out[j][t] += acc_val<I8>(raw[j][t]) * (wsr[t] * s);
@@ -835,12 +909,64 @@ void gemm_fp8a8_kernel(
             const uint32_t rlo = m0, rhi = min(m0 + FM, rows);
             const float* const w0 = (const float*)Y;
             uint16_t* const cy = (uint16_t*)C;
-            for (uint32_t idx = tid; idx < (rhi - rlo) * nb; idx += MW * kWave) {
-                const uint32_t r = rlo + idx / nb, col = idx % nb;
-                const size_t o = (size_t)col * rows + r;
-                float acc = 0.0f;
-                for (uint32_t z = 0; z < gridDim.z; ++z) acc += w0[(size_t)z * rows * nb + o];
-                cy[o] = f32_to_bf16(acc);
+            if constexpr (!STG) {
+                for (uint32_t idx = tid; idx < (rhi - rlo) * nb; idx += MW * kWave) {
+                    const uint32_t r = rlo + idx / nb, col = idx % nb;
+                    const size_t o = (size_t)col * rows + r;
+                    float acc = 0.0f;
+                    for (uint32_t z = 0; z < gridDim.z; ++z) acc += w0[(size_t)z * rows * nb + o];
+                    cy[o] = f32_to_bf16(acc);
+                }
+            } else {
+                const uint32_t nr = rhi - rlo;
+                const size_t zs = (size_t)rows * nb;
+                if ((rows & 3u) == 0u && (nr & 3u) == 0u && ((uintptr_t)C & 7u) == 0u
+                    && ((uintptr_t)Y & 15u) == 0u) {
+                    /* STG (RADIANCE_GEMM_NARROW_STAGE, upstream #326): consecutive threads take
+                     * consecutive weight rows, which are adjacent in a partial plane ([nb][rows]), four
+                     * rows a thread as one 16-byte load and kFinU quads in flight at each z. The loop
+                     * below walks the token index fastest, `rows` floats apart, one element a thread:
+                     * a cache line a load and a round trip each. Each element is still summed from 0.0f
+                     * in ascending z and rounded by the same rule: bit-identical. */
+                    constexpr uint32_t kFinU = 4;
+                    const uint32_t nq = nr / 4u, total = nq * nb;
+                    for (uint32_t b = tid; b < total; b += kFinU * MW * kWave) {
+                        size_t o[kFinU];
+                        float4 acc[kFinU];
+    #pragma unroll
+                        for (uint32_t u = 0; u < kFinU; ++u) {
+                            const uint32_t idx = b + u * MW * kWave;
+                            o[u] = idx < total ? (size_t)(idx / nq) * rows + rlo + (idx % nq) * 4u : 0u;
+                            acc[u] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        }
+                        for (uint32_t z = 0; z < gridDim.z; ++z) {
+                            float4 v[kFinU];
+    #pragma unroll
+                            for (uint32_t u = 0; u < kFinU; ++u)
+                                v[u] = b + u * MW * kWave < total ? *(const float4*)(w0 + z * zs + o[u])
+                                                                  : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    #pragma unroll
+                            for (uint32_t u = 0; u < kFinU; ++u) {
+                                acc[u].x += v[u].x; acc[u].y += v[u].y;
+                                acc[u].z += v[u].z; acc[u].w += v[u].w;
+                            }
+                        }
+    #pragma unroll
+                        for (uint32_t u = 0; u < kFinU; ++u) {
+                            if (b + u * MW * kWave >= total) continue;
+                            *(uint2*)(cy + o[u]) = make_uint2(bf16x2_rne(acc[u].x, acc[u].y),
+                                                              bf16x2_rne(acc[u].z, acc[u].w));
+                        }
+                    }
+                } else {
+                    for (uint32_t idx = tid; idx < nr * nb; idx += MW * kWave) {
+                        const uint32_t r = rlo + idx / nb, col = idx % nb;
+                        const size_t o = (size_t)col * rows + r;
+                        float acc = 0.0f;
+                        for (uint32_t z = 0; z < gridDim.z; ++z) acc += w0[(size_t)z * rows * nb + o];
+                        cy[o] = f32_to_bf16(acc);
+                    }
+                }
             }
         }
     }
@@ -1194,6 +1320,19 @@ unsigned int* split_ctr(RadStream s, const void* out) {
  * both settings in one process. */
 std::atomic<uint32_t> g_mw_force{0u};
 
+/* MAINLOBE, RADIANCE_GEMM_NARROW_STAGE (upstream Radiance #326; see STG in gemm_fp8a8_kernel): the
+ * int8 and 6-bit narrow tile at the 256-wide K step stages its fold scales through LDS a tile ahead
+ * and finishes a split-K sum a 16-byte quad at a time. Unset or 0 is today's kernels; 1 is the
+ * staged ones. Read once a process; bit-identical either way (same values, same order). The hook
+ * pins it for one comparison in-process: 0 is the switch, 1 forces off, 2 forces on. */
+std::atomic<uint32_t> g_stage_force{0u};
+bool narrow_stage_on() {
+    static const bool env = [] { const char* v = std::getenv("RADIANCE_GEMM_NARROW_STAGE");
+                                 return v && std::strtoul(v, nullptr, 10) != 0; }();
+    const uint32_t f = g_stage_force.load(std::memory_order_relaxed);
+    return f == 0u ? env : f == 2u;
+}
+
 uint32_t narrow_mw(uint32_t n, uint32_t m) {
     uint32_t mw = 4u;
     if (m > 16u && (n % 128u) == 0u) mw = 8u;
@@ -1286,6 +1425,12 @@ extern "C" void r4d_gemm_fp8a8_pin_mw(int mw) {
  * is how many token columns the epilogue writes, so a lower pin would drop rows. */
 std::atomic<uint32_t> g_nt_force{0u};
 
+/* Test hook for RADIANCE_GEMM_NARROW_STAGE: 0 restores the switch, 1 forces the unstaged kernels, 2
+ * the staged ones. r4d_selftest compares the two byte for byte. */
+extern "C" void r4d_gemm_fp8a8_pin_stage(int v) {
+    g_stage_force.store(v == 1 || v == 2 ? (uint32_t)v : 0u, std::memory_order_relaxed);
+}
+
 extern "C" void r4d_gemm_fp8a8_pin_nt(int nt) {
     const uint32_t v = (nt == 1 || nt == 2 || nt == 3 || nt == 4) ? (uint32_t)nt : 0u;
     g_nt_force.store(v, std::memory_order_relaxed);
@@ -1367,9 +1512,9 @@ static int gemm_fp8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
     unsigned int* const ctr =
         (ksplit > 1 && gx <= kMaxCtr) ? split_ctr(stream, (const void*)c) : nullptr;
 
-#define R4D_F8D(f, mw_, nt_, fk_, i8_, w6_)                                                    \
+#define R4D_F8D(f, mw_, nt_, fk_, i8_, w6_, stg_)                                              \
     emit_rc = R4D_EMIT(stream,                                                                 \
-                       (gemm_fp8a8_kernel<f, nt_, mw_, fk_, false, i8_, false, false, w6_>),   \
+                       (gemm_fp8a8_kernel<f, nt_, mw_, fk_, false, i8_, false, false, w6_, stg_>), \
                        grid, dim3(mw_ * kWave),                                                \
                        0, (const uint8_t*)wq, (const void*)ws,                                 \
                        (const uint8_t*)a, (const void*)ascale, dst, (void*)c, ctr,              \
@@ -1382,38 +1527,42 @@ static int gemm_fp8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
                        (uint8_t*)nullptr, (float*)nullptr, (uint16_t*)nullptr,                  \
                        (uint32_t)0, (uint32_t)0, (uint32_t)0, (const uint16_t*)nullptr,          \
                        (uint32_t)0, ArHcEpi{})
-#define R4D_F8D_NT(f, mw_, fk_, i8_, w6_)                                                      \
-    do { if (nt == 4u)      R4D_F8D(f, mw_, 4u, fk_, i8_, w6_);                                \
-         else if (nt == 3u) R4D_F8D(f, mw_, 3u, fk_, i8_, w6_);                                \
-         else if (nt == 2u) R4D_F8D(f, mw_, 2u, fk_, i8_, w6_);                                \
-         else               R4D_F8D(f, mw_, 1u, fk_, i8_, w6_); } while (0)
-#define R4D_F8D_MW(fk_, i8_, w6_)                                                              \
+#define R4D_F8D_NT(f, mw_, fk_, i8_, w6_, stg_)                                                \
+    do { if (nt == 4u)      R4D_F8D(f, mw_, 4u, fk_, i8_, w6_, stg_);                          \
+         else if (nt == 3u) R4D_F8D(f, mw_, 3u, fk_, i8_, w6_, stg_);                          \
+         else if (nt == 2u) R4D_F8D(f, mw_, 2u, fk_, i8_, w6_, stg_);                          \
+         else               R4D_F8D(f, mw_, 1u, fk_, i8_, w6_, stg_); } while (0)
+#define R4D_F8D_MW(fk_, i8_, w6_, stg_)                                                        \
     do { if (full) {                                                                           \
-             if (mw == 4u)      R4D_F8D_NT(true, 4u, fk_, i8_, w6_);                           \
-             else if (mw == 8u) R4D_F8D_NT(true, 8u, fk_, i8_, w6_);                           \
-             else               R4D_F8D_NT(true, 16u, fk_, i8_, w6_);                          \
+             if (mw == 4u)      R4D_F8D_NT(true, 4u, fk_, i8_, w6_, stg_);                     \
+             else if (mw == 8u) R4D_F8D_NT(true, 8u, fk_, i8_, w6_, stg_);                     \
+             else               R4D_F8D_NT(true, 16u, fk_, i8_, w6_, stg_);                    \
          } else {                                                                              \
-             if (mw == 4u)      R4D_F8D_NT(false, 4u, fk_, i8_, w6_);                          \
-             else if (mw == 8u) R4D_F8D_NT(false, 8u, fk_, i8_, w6_);                          \
-             else               R4D_F8D_NT(false, 16u, fk_, i8_, w6_);                         \
+             if (mw == 4u)      R4D_F8D_NT(false, 4u, fk_, i8_, w6_, stg_);                    \
+             else if (mw == 8u) R4D_F8D_NT(false, 8u, fk_, i8_, w6_, stg_);                    \
+             else               R4D_F8D_NT(false, 16u, fk_, i8_, w6_, stg_);                   \
          } } while (0)
     const uint32_t fk = narrow_fk((uint32_t)K);
     if (mw == 1u || mw == 2u) {
         /* Only the selftest's pin reaches these (narrow_mw answers 4, 8 or 16), and only the fp8
          * set at the 256-wide K step builds them, to keep the object size down. */
         if (i8 || fk != kFKNarrow) return -4;
-        if (full) { if (mw == 1u) R4D_F8D_NT(true, 1u, kFKNarrow, false, false);
-                    else          R4D_F8D_NT(true, 2u, kFKNarrow, false, false); }
-        else      { if (mw == 1u) R4D_F8D_NT(false, 1u, kFKNarrow, false, false);
-                    else          R4D_F8D_NT(false, 2u, kFKNarrow, false, false); }
+        if (full) { if (mw == 1u) R4D_F8D_NT(true, 1u, kFKNarrow, false, false, false);
+                    else          R4D_F8D_NT(true, 2u, kFKNarrow, false, false, false); }
+        else      { if (mw == 1u) R4D_F8D_NT(false, 1u, kFKNarrow, false, false, false);
+                    else          R4D_F8D_NT(false, 2u, kFKNarrow, false, false, false); }
     } else if (fk == kFKNarrow) {
-        if (w6)      R4D_F8D_MW(kFKNarrow, true, true);
-        else if (i8) R4D_F8D_MW(kFKNarrow, true, false);
-        else         R4D_F8D_MW(kFKNarrow, false, false);
+        /* RADIANCE_GEMM_NARROW_STAGE: the staged int8 and 6-bit forms, at the 256-wide K step only
+         * (every trunk, k/v and MTP shape; the 128-wide set and the fp8 set stay as they were). */
+        if (w6 && narrow_stage_on())      R4D_F8D_MW(kFKNarrow, true, true, true);
+        else if (w6)                      R4D_F8D_MW(kFKNarrow, true, true, false);
+        else if (i8 && narrow_stage_on()) R4D_F8D_MW(kFKNarrow, true, false, true);
+        else if (i8)                      R4D_F8D_MW(kFKNarrow, true, false, false);
+        else                              R4D_F8D_MW(kFKNarrow, false, false, false);
     } else {
-        if (w6)      R4D_F8D_MW(128u, true, true);
-        else if (i8) R4D_F8D_MW(128u, true, false);
-        else         R4D_F8D_MW(128u, false, false);
+        if (w6)      R4D_F8D_MW(128u, true, true, false);
+        else if (i8) R4D_F8D_MW(128u, true, false, false);
+        else         R4D_F8D_MW(128u, false, false, false);
     }
 #undef R4D_F8D_MW
 #undef R4D_F8D_NT

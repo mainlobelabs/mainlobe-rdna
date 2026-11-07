@@ -643,6 +643,10 @@ int  r4d_gemm_fp8a8_nt_m16_split(int M, int K, int N, int* ck);
 // output element, not the order of the K tiles it accumulates, and the split derives from
 // `gx * mw`, which the rule keeps invariant. r4d_selftest compares bytes at every legal count.
 void r4d_gemm_fp8a8_pin_mw(int mw);
+// MAINLOBE test hook for RADIANCE_GEMM_NARROW_STAGE (the int8 / 6-bit narrow tile's scales staged
+// through LDS and its split finisher coalesced; upstream #326). 0 restores the switch, 1 forces the
+// unstaged kernels, 2 the staged ones. The two are bit-identical; r4d_selftest compares bytes.
+void r4d_gemm_fp8a8_pin_stage(int v);
 // Test hook: pins the QSA score's form. 0 is the launcher's rule, 1 the scalar decode form, 2 the
 // matrix form (which refuses a shape it is not built for). The two sum in different orders, so
 // r4d_selftest --perfqsa compares them to a tolerance.
