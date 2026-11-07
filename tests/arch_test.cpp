@@ -9528,6 +9528,426 @@ TEST(flashnext_moe_prot_one_runs_the_protected_experts_ahead_of_the_routed_launc
     }
 }
 
+/* MAINLOBE RADIANCE_MOE_PROT_SMALL (mainlobe/MOEDEC.md, section 10): `moe_prot_one` writes buffers of
+ * its own, sized for the largest pass the pair takes (the fused rows x top_k), and the three
+ * launches' whole-program buffers (a prefill chunk's rows x top_k) go back to the planner's sharing
+ * pool. Memory layout only. For production's switches (FUSED, PROT, with and without PERSIST=2), at
+ * one rank and two, with several layers keeping protected experts:
+ *   - sizes: each layer's two buffers are fused_rows x top_k rows of the three launches' widths,
+ *     the launch writes those and not the others, and only those (and `edn`) are concurrent;
+ *   - the same steps: every pass issues the same ops with the same operands as with the switch
+ *     unset, the launch's two buffer operands aside, which name the small buffers at the same rows;
+ *   - no overrun at any width: a verify of up to eight sequences x four rows (32, the bound) with
+ *     the head's history pass and rounds, one row more (the three launches), a prompt chunk and a
+ *     mixed step; the lint's span check refuses an operand past its buffer;
+ *   - a pass that did not fit the buffers fails the step by name (the guard in pass_dec);
+ *   - the plan (a mirror of core/build/rad_bufplan.cpp) is smaller than with PROT_SMALL unset by
+ *     about the buffers that left the pool, and no larger than the switch off's plus the small ones. */
+namespace {
+
+/* core/build/rad_bufplan.cpp, mirrored: the device arena of a recorded declare. Persist buffers
+ * at the bottom; transients packed by first fit, largest first, ties by start then index; live
+ * ranges as liveness() has them. */
+int64_t mirror_arena(const RadBuilder& b) {
+    struct Item { size_t idx; int64_t bytes; int32_t lo, hi; int64_t off; };
+    const std::vector<Live> L = liveness(b);
+    auto bytes_of = [](const RadBufDecl& d) {
+        int64_t n = 1;
+        for (uint32_t i = 0; i < d.rank; ++i) n *= d.shape[i];
+        return (rad_dtype_bytes(d.dtype, n) + 255) / 256 * 256;
+    };
+    int64_t fixed = 0;
+    std::vector<Item> tr;
+    for (size_t i = 0; i < b.bufs.size(); ++i) {
+        const RadBufDecl& d = b.bufs[i].d;
+        if (d.domain == RAD_DOMAIN_HOST) continue;
+        if (d.kind != RAD_BUF_TRANSIENT) { fixed += bytes_of(d); continue; }
+        tr.push_back({ i, bytes_of(d), L[i + 1].lo, L[i + 1].hi, -1 });
+    }
+    std::sort(tr.begin(), tr.end(), [](const Item& a, const Item& c) {
+        if (a.bytes != c.bytes) return a.bytes > c.bytes;
+        if (a.lo != c.lo) return a.lo < c.lo;
+        return a.idx < c.idx;
+    });
+    int64_t end = 0;
+    for (Item& it : tr) {
+        std::vector<std::pair<int64_t, int64_t>> occ;
+        for (const Item& p : tr)
+            if (p.off >= 0 && p.lo <= it.hi && it.lo <= p.hi) occ.emplace_back(p.off, p.off + p.bytes);
+        std::sort(occ.begin(), occ.end());
+        int64_t off = 0;
+        for (auto& [s, e] : occ) {
+            if (s >= off + it.bytes) break;
+            off = std::max(off, (e + 255) / 256 * 256);
+        }
+        it.off = off;
+        end = std::max(end, off + it.bytes);
+    }
+    return fixed + end;
+}
+
+rad_buf buf_handle(const RadBuilder& b, const std::string& name) {
+    const RecBuf* p = find_b(b, name);
+    return p ? (rad_buf)(p - b.bufs.data() + 1) : (rad_buf)0;
+}
+
+int64_t buf_bytes(const RadBuilder& b, rad_buf h) {
+    const RadBufDecl& d = b.bufs[h - 1].d;
+    int64_t n = 1;
+    for (uint32_t i = 0; i < d.rank; ++i) n *= d.shape[i];
+    return rad_dtype_bytes(d.dtype, n);
+}
+
+/* The experts the container keeps plain (bf16), by layer: production's 26 in its 11 layers, or a
+ * few of the small fixture's. */
+struct ProtSet { std::vector<std::pair<int, std::vector<int>>> layers; };
+
+void prot_encs(RadBuilder& b, const ProtSet& ps, const RadEncoding& plain, const RadEncoding& i8,
+               const RadEncoding& cb, const RadEncoding& head) {
+    b.encs = { { "draft_head", head }, { "qsa_qk", plain } };
+    for (const auto& [l, es] : ps.layers)
+        for (int e : es)
+            for (const char* w : { "ffn_gate_up_exps", "ffn_down_exps" })
+                b.encs.push_back({ "blk." + std::to_string(l) + "." + w + "." + std::to_string(e) +
+                                       ".weight", plain });
+    for (const char* t : { "attn_qg.weight", "attn_k.weight", "attn_v.weight",
+                           "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                           "ffn_gate_up_shexp.weight", "ffn_down_shexp.weight" })
+        b.encs.push_back({ t, i8 });
+    b.encs.push_back({ "ffn_gate_up_exps", cb });
+    b.encs.push_back({ "ffn_down_exps", cb });
+}
+
+RadEncoding codebook_encoding() {
+    RadEncoding cb;
+    rad_enc_clear(&cb);
+    rad_enc_copy_str(cb.scheme, "affine");
+    rad_enc_copy_str(cb.transform, "fwht128");
+    rad_enc_add_plane(&cb, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&cb, "scale", RAD_F8E4M3, 1, 64);
+    rad_enc_add_plane(&cb, "scale.1", RAD_F32, 0, 0);
+    rad_enc_add_table(&cb, "table", RAD_F32, 1, 16);
+    return cb;
+}
+
+}  /* namespace */
+
+TEST(flashnext_moe_prot_small_gives_moe_prot_one_decode_sized_buffers) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    const RadEncoding cb = codebook_encoding();
+    REQUIRE(rad_enc_valid(&cb));
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    /* Layers 1, 3 and 5 keep two (layer 5 four) plain experts; the head's layer (8) two. */
+    const ProtSet ps{ { { 1, { 3, 10 } }, { 3, { 4, 9 } }, { 5, { 2, 6, 11, 20 } }, { 8, { 3, 10 } } } };
+    auto n_op = [](const RadBuilder& b, const char* name) {
+        int n = 0;
+        for (const RecOp& o : b.ops) n += o.op == name;
+        return n;
+    };
+    auto has = [](const std::vector<rad_buf>& v, rad_buf x) {
+        return std::find(v.begin(), v.end(), x) != v.end();
+    };
+    for (int persist : { 0, 2 })
+        for (int world : { 1, 2 })
+            for (int rank = 0; rank < world; ++rank) {
+                RadBuildCtx ctx = q4_ctx(rank, world);
+                ctx.tp_wire_lossy = 1;
+                ctx.tp_wire_min_bytes = 128 << 10;
+                const char* pv = persist ? "2" : nullptr;
+                auto declare = [&](RadBuilder& b, const char* prot, const char* small) {
+                    prot_encs(b, ps, plain, i8, cb, u2_head());
+                    ScopedEnv e("RADIANCE_MOE_FUSED", "1");
+                    ScopedEnv e2("RADIANCE_MOE_PERSIST", pv);
+                    ScopedEnv e3("RADIANCE_MOE_PROT", prot);
+                    ScopedEnv e4("RADIANCE_MOE_PROT_SMALL", small);
+                    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+                };
+                /* The switch off, PROT alone (the whole-program buffers), and PROT_SMALL. */
+                RadBuilder off, big, sm;
+                declare(off, nullptr, nullptr);
+                declare(big, "1", nullptr);
+                CHECK_EQ(qwen4exp_fp8::g_model[rank].moecfg.prot_small, 0);
+                /* ---- the same steps (run before the next declare replaces the model). The widths: 1 and 4 rows, a verify of 8 x 4 = 32 (the bound)
+                 * with the head's history pass and rounds, a mixed step of 33 rows (past it), a prompt chunk, a
+                 * mixed step of 45. */
+                struct Steps {
+                    std::vector<std::unique_ptr<Kit>> k;
+                    std::vector<std::vector<std::unique_ptr<RadCtx>>> v;
+                    std::vector<bool> takes;   /* the step's pair-sized passes */
+                };
+                auto run_all = [&](RadBuilder& b) {
+                    Steps s;
+                    s.k.push_back(kit(b, { 1 }, {}));
+                    s.k.push_back(kit(b, { 1, 1, 1, 1 }, {}));
+                    s.k.push_back(kit(b, std::vector<int>(3, 4), {}));
+                    s.k.push_back(kit(b, std::vector<int>(8, 4), {}));
+                    s.k.push_back(history_pass(b, *s.k[3]));
+                    s.k.push_back(round_pass(b, 8, 2));
+                    s.k.push_back(kit(b, { 4, 4, 4, 4, 4, 4, 4 }, { 5 }, 300));   /* 33 rows, mixed */
+                    s.k.push_back(kit(b, {}, { 64 }, 300));
+                    s.k.push_back(kit(b, { 1, 4 }, { 40 }, 300));
+                    for (size_t i : { 0, 1, 2 }) s.v.push_back(run_passes(b, qwen4exp_fp8::step,
+                                                          { s.k[i].get() }, rank, world));
+                    s.v.push_back(run_passes(b, qwen4exp_fp8::step,
+                                             { s.k[3].get(), s.k[4].get(), s.k[5].get() }, rank, world));
+                    for (size_t i = 6; i < s.k.size(); ++i)
+                        s.v.push_back(run_passes(b, qwen4exp_fp8::step, { s.k[i].get() }, rank, world));
+                    return s;
+                };
+                const Steps rs = run_all(big);
+                declare(sm, "1", "1");
+                int blocks = 0;
+                const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+                CHECK_EQ(m.moecfg.prot, 1);
+                CHECK_EQ(m.moecfg.prot_small, 1);
+                const int64_t rows_dec = 32, k = m.moecfg.top_k;
+                CHECK_EQ(m.moecfg.fused_rows, rows_dec);
+                CHECK_EQ(m.moecfg.rows, (int64_t)2048);
+
+                /* ---- sizes */
+                int64_t sm_dec_bytes = 0, freed = 0;
+                auto sized = [&](const rad::arch::MoeFP8& mlp, int l) {
+                    if (!mlp.op_pgu) {
+                        CHECK(mlp.b_pgu_d == 0 && mlp.pff_d == 0 && mlp.prot_rows == 0);
+                        return;
+                    }
+                    ++blocks;
+                    REQUIRE(mlp.op_prot_one != 0);
+                    const int64_t wp = mlp.prot_w;
+                    CHECK_EQ(mlp.prot_rows, rows_dec * k);
+                    const RecBuf* gu = &sm.bufs[mlp.b_pgu_d - 1];
+                    const RecBuf* ff = &sm.bufs[mlp.pff_d - 1];
+                    CHECK_EQ(gu->d.rank, 2u);
+                    CHECK_EQ(gu->d.shape[0], rows_dec * k);
+                    CHECK_EQ(gu->d.shape[1], 2 * wp);
+                    CHECK_EQ(ff->d.shape[0], rows_dec * k);
+                    CHECK_EQ(ff->d.shape[1], wp);
+                    CHECK(gu->d.dtype == RAD_BF16 && ff->d.dtype == RAD_BF16);
+                    /* The three launches' buffers are still the whole-program size. */
+                    CHECK_EQ(sm.bufs[mlp.b_pgu - 1].d.shape[0], m.moecfg.rows * k);
+                    CHECK_EQ(sm.bufs[mlp.pff.x - 1].d.shape[0], m.moecfg.rows * k);
+                    const RecOp* po = sm.op_of(mlp.op_prot_one);
+                    REQUIRE(po);
+                    CHECK(has(po->writes, mlp.b_pgu_d) && has(po->writes, mlp.pff_d));
+                    CHECK(!has(po->writes, mlp.b_pgu) && !has(po->writes, mlp.pff.x));
+                    CHECK(has(po->writes, mlp.w.edn));
+                    for (rad_buf x : { mlp.b_pgu_d, mlp.pff_d, mlp.w.edn })
+                        CHECK(has(sm.concurrent, x));
+                    for (rad_buf x : { mlp.b_pgu, mlp.pff.x }) CHECK(!has(sm.concurrent, x));
+                    sm_dec_bytes += buf_bytes(sm, mlp.b_pgu_d) + buf_bytes(sm, mlp.pff_d);
+                    freed += buf_bytes(sm, mlp.b_pgu) + buf_bytes(sm, mlp.pff.x);
+                    /* The same names and widths as the unswitched declare's, so the sizing declare
+                     * (which names the same buffers at a smaller max_tok) lines up. */
+                    CHECK(find_b(sm, "blk." + std::to_string(l) + ".moe_prot_gu_dec"));
+                    CHECK(find_b(sm, "blk." + std::to_string(l) + ".moe_prot_ff_dec"));
+                    CHECK(!find_b(big, "blk." + std::to_string(l) + ".moe_prot_gu_dec"));
+                };
+                for (int l = 0; l < (int)meta.n_layers; ++l) sized(m.layers[(size_t)l].mlp, l);
+                sized(m.mtp.mlp, (int)meta.n_layers);
+                CHECK(blocks >= 3);
+                CHECK_EQ(n_op(sm, "moe_prot_one"), blocks);
+                CHECK_EQ(n_op(big, "moe_prot_one"), blocks);
+                CHECK_EQ(sm.bufs.size(), big.bufs.size() + 2 * (size_t)blocks);
+                CHECK_EQ(sm.concurrent.size(), big.concurrent.size());
+                /* Concurrent bytes: the whole-program pair of each layer became the small one. */
+                int64_t cb_big = 0, cb_sm = 0;
+                for (rad_buf x : big.concurrent) cb_big += buf_bytes(big, x);
+                for (rad_buf x : sm.concurrent) cb_sm += buf_bytes(sm, x);
+                CHECK_EQ(cb_big - cb_sm, freed - sm_dec_bytes);
+                CHECK(sm_dec_bytes * 8 < freed);
+                CHECK(cb_sm < cb_big);
+
+                /* ---- the plan */
+                const int64_t a_off = mirror_arena(off), a_big = mirror_arena(big),
+                              a_sm = mirror_arena(sm);
+                fprintf(stderr, "    persist %d world %d rank %d: arena %lld off, %lld PROT, %lld "
+                                "PROT_SMALL (%lld KiB of decode buffers, %lld KiB left the pool)\n",
+                        persist, world, rank, (long long)a_off, (long long)a_big, (long long)a_sm,
+                        (long long)(sm_dec_bytes >> 10), (long long)(freed >> 10));
+                CHECK(a_sm < a_big);
+                CHECK(a_sm <= a_off + sm_dec_bytes + buf_bytes(sm, m.layers[1].mlp.w.edn));
+
+                const Steps ss = run_all(sm);
+                REQUIRE_EQ(rs.v.size(), ss.v.size());
+                size_t prot_issues = 0, widest = 0;
+                for (size_t s = 0; s < ss.v.size(); ++s) {
+                    CHECK_PASSES(big, rs.v[s]);
+                    CHECK_PASSES(sm, ss.v[s]);
+                    REQUIRE_EQ(rs.v[s].size(), ss.v[s].size());
+                    for (size_t p = 0; p < ss.v[s].size(); ++p) {
+                        const RadCtx& a = *rs.v[s][p];
+                        const RadCtx& c = *ss.v[s][p];
+                        REQUIRE_EQ(a.issues.size(), c.issues.size());
+                        for (size_t i = 0; i < c.issues.size(); ++i) {
+                            const RecOp* oa = big.op_of(a.issues[i].op);
+                            const RecOp* oc = sm.op_of(c.issues[i].op);
+                            REQUIRE(oa && oc);
+                            CHECK(oa->op == oc->op);
+                            CHECK_EQ(a.issues[i].n, c.issues[i].n);
+                            CHECK_EQ(a.issues[i].lane, c.issues[i].lane);
+                            REQUIRE_EQ(a.issues[i].opd.size(), c.issues[i].opd.size());
+                            const bool po = oc->op == "moe_prot_one";
+                            if (po) ++prot_issues;
+                            for (size_t d = 0; d < c.issues[i].opd.size(); ++d) {
+                                const RadOperand& x = a.issues[i].opd[d];
+                                const RadOperand& y = c.issues[i].opd[d];
+                                CHECK_EQ((int)x.kind, (int)y.kind);
+                                CHECK_EQ(x.rows, y.rows);
+                                CHECK_EQ(x.cols, y.cols);
+                                CHECK_EQ(x.offset, y.offset);
+                                if (x.kind != RAD_OPK_BUF) {
+                                    if (x.kind != RAD_OPK_RAW) CHECK_EQ(x.handle, y.handle);
+                                    continue;
+                                }
+                                const std::string nx = big.bufs[x.handle - 1].name;
+                                const std::string ny = sm.bufs[y.handle - 1].name;
+                                if (po && (d == 4 || d == 6)) {
+                                    /* The launch's gate_up and gate: the small buffers, at the rows
+                                     * of the pass, which fit. */
+                                    CHECK(ny == nx + "_dec");
+                                    const RadBufDecl& bd = sm.bufs[y.handle - 1].d;
+                                    CHECK(y.rows > 0 && y.rows <= bd.shape[0]);
+                                    widest = std::max<size_t>(widest, (size_t)y.rows);
+                                } else {
+                                    CHECK(nx == ny);
+                                }
+                            }
+                        }
+                    }
+                }
+                /* The 32-row verify and its history pass reach the buffers' last row, no further. */
+                CHECK_EQ((int64_t)widest, rows_dec * k);
+                CHECK(prot_issues > 0);
+                /* The 33-row verify, the prompt chunk and the mixed step issue no moe_prot_one. */
+                for (size_t s : { (size_t)4, (size_t)5, (size_t)6 })
+                    for (const auto& c : ss.v[s]) CHECK(issues_of(sm, *c, "moe_prot_one").empty());
+                for (size_t s : { (size_t)0, (size_t)1, (size_t)2, (size_t)3 })
+                    CHECK(!issues_of(sm, *ss.v[s][0], "moe_prot_one").empty());
+
+                /* ---- a pass that would not fit fails the step, naming the cause, and issues no
+                 * launch: shrink the buffers' rows under a four-row step (the guard in pass_dec). */
+                {
+                    qwen4exp_fp8::Model& mm = const_cast<qwen4exp_fp8::Model&>(m);
+                    const int64_t keep = mm.layers[1].mlp.prot_rows;
+                    mm.layers[1].mlp.prot_rows = 2 * k;
+                    const auto kd = kit(sm, { 1, 1, 1, 1 }, {});
+                    const auto v = run_passes(sm, qwen4exp_fp8::step, { kd.get() }, rank, world);
+                    mm.layers[1].mlp.prot_rows = keep;
+                    REQUIRE_EQ(v.size(), (size_t)1);
+                    CHECK(v[0]->step_fail.find("moe_prot_one") != std::string::npos);
+                    CHECK(v[0]->step_fail.find("RADIANCE_MOE_PROT_SMALL") != std::string::npos);
+                }
+            }
+
+    /* The arena's levels (Engine::probe_arena_levels): the sizing declare at a smaller max_tok names
+     * the same buffers, changes only rows, and never makes one taller (plan_level), the decode
+     * buffers included, whose rows are a constant. */
+    for (int64_t R : { 256, 1024 })
+        for (int world : { 1, 2 }) {
+            RadBuildCtx ctx = q4_ctx(0, world);
+            ctx.max_tok = 4096;
+            RadBuildCtx pr = ctx;
+            pr.max_tok = R;
+            pr.shape_probe = 1;
+            RadBuilder full, small;
+            for (RadBuilder* b : { &full, &small }) prot_encs(*b, ps, plain, i8, cb, u2_head());
+            ScopedEnv e("RADIANCE_MOE_FUSED", "1");
+            ScopedEnv e3("RADIANCE_MOE_PROT", "1");
+            ScopedEnv e4("RADIANCE_MOE_PROT_SMALL", "1");
+            REQUIRE_EQ(qwen4exp_fp8::declare(&full, &meta, &ctx), RAD_OK);
+            REQUIRE_EQ(qwen4exp_fp8::declare(&small, &meta, &pr), RAD_OK);
+            REQUIRE_EQ(small.bufs.size(), full.bufs.size());
+            int dec = 0;
+            for (size_t i = 0; i < full.bufs.size(); ++i) {
+                const RadBufDecl& f = full.bufs[i].d;
+                const RadBufDecl& q = small.bufs[i].d;
+                CHECK(full.bufs[i].name == small.bufs[i].name);
+                CHECK_EQ(q.rank, f.rank);
+                for (uint32_t d = 1; d < f.rank; ++d) CHECK_EQ(q.shape[d], f.shape[d]);
+                CHECK(q.shape[0] <= f.shape[0]);
+                if (full.bufs[i].name.find("moe_prot_") != std::string::npos &&
+                    full.bufs[i].name.find("_dec") != std::string::npos) {
+                    ++dec;
+                    CHECK_EQ(f.shape[0], (int64_t)320);   /* 32 rows x top_k 10 */
+                    CHECK_EQ(q.shape[0], (int64_t)320);
+                }
+            }
+            CHECK(dec >= 6);
+        }
+
+    /* An unknown value, and PROT_SMALL without PROT: the whole-program buffers, as before. */
+    for (int how = 0; how < 2; ++how) {
+        RadBuilder b;
+        prot_encs(b, ps, plain, i8, cb, u2_head());
+        RadBuildCtx ctx = q4_ctx(0, 2);
+        ScopedEnv e("RADIANCE_MOE_FUSED", "1");
+        ScopedEnv e3("RADIANCE_MOE_PROT", how == 0 ? "1" : nullptr);
+        ScopedEnv e4("RADIANCE_MOE_PROT_SMALL", how == 0 ? "2" : "1");
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].moecfg.prot_small, how == 0 ? 0 : 1);
+        for (const RecBuf& x : b.bufs) CHECK(x.name.find("_dec") == std::string::npos ||
+                                             x.name.find("moe_prot") == std::string::npos);
+        CHECK_EQ(n_op(b, "moe_prot_one") > 0, how == 0);
+    }
+}
+
+/* The same at production's size, for the numbers (run on demand: `arch_test perf_flashnext_moe_prot_
+ * small`; ctest leaves out `perf_`): Flash-Next's 48 layers, 512 experts, the 26 plain experts of
+ * R0-I6G in their 11 layers, two ranks, 8 sequences x 3 drafts, the budgets 4096 and 6144. Prints the
+ * device plan (the mirror) with the switches off, PROT alone and PROT_SMALL, in MiB. The reference
+ * points are the engine's own lines, port/hl/sweep: "activation arena" 1.36 / 1.73 GiB at 4096 with
+ * PROT off / on, which count the plan and two scratch regions of 47.08 MiB. */
+TEST(perf_flashnext_moe_prot_small_production_arena) {
+    MetaKV mk(qwen4exp_meta());
+    mk.m.n_layers = 48;
+    std::string lt;
+    for (int i = 0; i < 12; ++i) lt += "linear_attention linear_attention linear_attention full_attention ";
+    mk.set("layer_types", lt.c_str());
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    const RadEncoding cb = codebook_encoding();
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    const ProtSet ps{ { { 2, { 322, 413 } }, { 4, { 108, 143, 373, 424 } }, { 9, { 368, 372 } },
+                        { 14, { 86, 169 } }, { 25, { 368, 511 } }, { 30, { 86, 169 } },
+                        { 34, { 407, 416 } }, { 42, { 388, 402 } }, { 44, { 315, 350 } },
+                        { 46, { 290, 357 } }, { 47, { 122, 143, 399, 445 } } } };
+    for (int64_t max_tok : { 4096, 6144 })
+        for (int rank = 0; rank < 2; ++rank) {
+            RadBuildCtx ctx = q4_ctx(rank, 2);
+            ctx.max_tok = max_tok;
+            ctx.max_ctx = 262144;
+            ctx.tp_wire_lossy = 1;
+            ctx.tp_wire_min_bytes = 128 << 10;
+            int64_t a[3] = {};
+            int64_t cbytes[3] = {};
+            int layers = 0;
+            for (int mode = 0; mode < 3; ++mode) {
+                RadBuilder b;
+                prot_encs(b, ps, plain, i8, cb, u2_head());
+                ScopedEnv e("RADIANCE_MOE_FUSED", "1");
+                ScopedEnv e2("RADIANCE_MOE_PERSIST", "2");
+                ScopedEnv e3("RADIANCE_MOE_PROT", mode ? "1" : nullptr);
+                ScopedEnv e4("RADIANCE_MOE_PROT_SMALL", mode == 2 ? "1" : nullptr);
+                REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+                a[mode] = mirror_arena(b);
+                for (rad_buf x : b.concurrent) cbytes[mode] += buf_bytes(b, x);
+                const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+                layers = 0;
+                for (int l = 0; l < (int)meta.n_layers; ++l) layers += m.layers[(size_t)l].mlp.op_prot_one != 0;
+            }
+            fprintf(stderr, "    max_tok %lld rank %d: plan %.1f MiB off, %.1f PROT, %.1f PROT_SMALL "
+                            "(PROT_SMALL returns %.1f MiB of %.1f; concurrent buffers %.1f / %.1f MiB; "
+                            "%d protected blocks)\n",
+                    (long long)max_tok, rank, a[0] / 1048576.0, a[1] / 1048576.0, a[2] / 1048576.0,
+                    (a[1] - a[2]) / 1048576.0, (a[1] - a[0]) / 1048576.0, cbytes[1] / 1048576.0,
+                    cbytes[2] / 1048576.0, layers);
+            CHECK(a[2] < a[1]);
+            CHECK(layers == 11);
+        }
+}
+
 /* MAINLOBE fusefix (mainlobe/MOEDEC.md, section 9): what the prefill stager relies on. It times a
  * routed layer's copies by the layer's first and last reader that is not an alternate
  * (rad_op_alternate; core/place/stager.cpp: routed_layers): it waits on the copies at the first

@@ -702,6 +702,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         std::getenv("RADIANCE_MOE_PROT"));
             mc.prot = 0;
         }
+        /* MAINLOBE RADIANCE_MOE_PROT_SMALL=1: moe_prot_one's buffers sized for a decode pass. */
+        mc.prot_small = moe_prot_small_mode();
+        if (mc.prot_small < 0) {
+            if (g.rank == 0)
+                fprintf(stderr, "radiance: qwen4exp: RADIANCE_MOE_PROT_SMALL=%s is not 0 or 1: "
+                                "moe_prot_one keeps whole-program buffers\n",
+                        std::getenv("RADIANCE_MOE_PROT_SMALL"));
+            mc.prot_small = 0;
+        }
         if (mc.n_expert <= 0 || mc.top_k <= 0 || mc.top_k > mc.n_expert) {
             fprintf(stderr, "radiance: qwen4exp: the container describes %lld expert(s) with "
                             "top_k %lld\n", (long long)mc.n_expert, (long long)mc.top_k);

@@ -306,3 +306,76 @@ and decode steps alike. That is in production's measured PROT gain, and with sta
 extra ~0.35 GB of pooled experts a step should hide behind compute (the OFF timeline's mover queue
 waits 564 ms of a 702 ms step), but it is the one difference left between production's switches
 and the switch off in a prompt step. Decode-sized buffers for `moe_prot_one` would remove it.
+
+## 10. `moe_prot_one`'s buffers sized for decode (`RADIANCE_MOE_PROT_SMALL`, `mainlobe/next-pb`)
+
+Section 9 left `RADIANCE_MOE_PROT=1`'s arena as it was. This is the follow-up. Opt-in, default off, no
+rebuild: `RADIANCE_MOE_PROT_SMALL=1` beside `RADIANCE_MOE_FUSED=1` and `RADIANCE_MOE_PROT=1`.
+
+**What the buffers are.** A layer with protected experts declares `blk.L.moe_prot_gu` [rows x top_k,
+2 wp] and `blk.L.moe_prot_ff` [rows x top_k, wp], bf16, for the three launches (`moe_gemm`, `silu_mul`,
+`moe_gemm`) that run the protected experts on every pass the pair does not take. `rows` is
+`min(max_tok, 2048)` and does not grow with the budget: 20480 x 640 x 2 B = 25 MiB and 12.5 MiB at TP2
+(wp 320), 37.5 MiB a layer, in 11 layers. `declare_prot_one` took both out of the sharing pool
+(`rad_buf_concurrent`) so `moe_prot_one`, which runs beside `moe_dec_up`, could use them: 11 x 37.5 = 412
+MiB live for the whole program, where the pool had one 37.5 MiB slot they timeshared (the layers' live
+ranges are disjoint). `edn` is the third buffer; it is one buffer for the whole model and already live
+across every routed layer, so keeping it out of the pool costs nothing (below).
+
+**Why prefill shares them, and whether it could do without.** It is the other way round: prefill is why
+they are whole-program. A prompt step, a mixed step and any step over 32 tokens never issue
+`moe_prot_one` (`dec_takes(T, rows)`: `T <= dec_rows && rows == T`; fusefix, section 9: the decode ops are
+alternates); they run the three launches, over `rows x top_k` of the pass, into these two buffers. So
+they must stay whole-program-sized. `moe_prot_one` only ever runs at 1-32 tokens and never needed that.
+
+**The change.** With the switch, a layer also declares `blk.L.moe_prot_gu_dec` and `_ff_dec`, 
+`fused_rows x top_k` = 320 rows of the same widths (0.586 MiB a layer). `moe_prot_one` reads and writes
+those, and only those and `edn` are concurrent. The three launches' `b_pgu` and `pff` return to the
+sharing pool, as with the switch off. They are declared whether or not the op resolves, so the sizing
+declare names the same buffers (`plan_level`: same names and extents, rows only smaller; a constant is
+fine). Nothing else changes: same ops, same parameters, same operand rows, same kernels.
+
+**Nothing reads or writes past a decode buffer.**
+- The kernel takes every extent from its operands: `T` is the gate_up operand's rows (`rows x top_k`), the
+  gate and `y` must have at least `T`, and a row index is always below the live count, itself clamped to
+  `T`. The zeroing of dropped slots runs `live..T`. Padding rows of a 16-row tile are not touched (the
+  stores are guarded by `row < re`).
+- The operand is `rows x top_k` with `rows = T <= dec_rows`. `dec_rows` is `min(fused_rows, c.rows)` = 32 =
+  `--max-num-seqs 8` x (1 + 3 drafts): the widest verify, 4n rows for n sequences up to 8, fills the buffer
+  exactly (320 of 320 rows). A wider step (a larger `--max-num-seqs`, a prompt, a mixed step) fails
+  `dec_takes` and runs the three launches. The MTP head's history pass has the trunk's rows, so the same
+  rule applies to it; its rounds are one row a sequence.
+- `pass_dec` refuses a pass over `prot_rows` (`rad_step_fail`, by name) before issuing. If it did not, the
+  runtime would: core/runtime/issue.cpp aborts the step on any operand that reaches past its buffer.
+
+**The plan, at production's flags (arch_test `perf_flashnext_moe_prot_small_production_arena`, a mirror
+of rad_bufplan.cpp over the real declare: 48 layers, 512 experts, R0-I6G's 11 layers of protected
+experts, two ranks).** The mirror reproduces the engine's own line: PROT=1 at 6144 is 2962.6 MiB =
+2.89 GiB, as logged (`activation arena: ... of 2.89 GiB`).
+
+| max_tok 6144, MiB | switches off | PROT=1 | PROT=1 + PROT_SMALL |
+|---|---|---|---|
+| plan, rank 0 / rank 1 | 2587.6 / 2581.5 | 2962.6 / 2956.5 | 2594.0 / 2588.0 |
+| against PROT=1 | | | -368.6 / -368.5 |
+| against switches off | | +375.0 | +6.4 (the 11 decode buffer pairs) |
+
+The same -369 MiB at 4096. So `edn`'s exemption costs nothing: the plan with the switch is the switch-off
+plan plus exactly the new buffers. A slab slot is 1.148 MiB (the engine's PROT on/off, `port/hl/sweep`:
++375.5 MiB of plan for -327 slots), so 368.6 MiB is about **321 slots a rank** back, of 7916 / 7965 at
+6144 and `--host-pool-mib 22528` (+4.1 %), and the same count out of the pinned pool.
+
+**What that buys: the prefill expert hit rate decides it, and it is small.** Every step over 1024 tokens
+copies the pooled experts onto the card (the staging ring): at 6144 / 22528 a rank's pool is 17.2K
+slots (19 GiB), and 321 slots resident that were not is 1.9 % less of that copy, at most. The fixval
+residual (8 x 58K 4,213-4,232 against 4,486 without the three switches, 6 %) is therefore not all this:
+slots alone are worth at most 1.9 % of the copy time, and the copies are partly hidden behind compute, so
+expect between 0 and about 2 % on 8 x 58K and 6 x 145K, and nothing measurable on a lone prompt or on
+decode (+4 % of the slab is under a point of decode hit rate). The rest of the residual is something else.
+
+**Tests.** arch_test `flashnext_moe_prot_small_gives_moe_prot_one_decode_sized_buffers`: sizes and
+concurrent sets (small buffers in, `b_pgu`/`pff` out) at 1 and 2 ranks, PERSIST 0 and 2, layers with 2 and
+4 protected experts and the head's; every pass of 1, 4, 12 and 32 rows (with the head's history pass and
+rounds), a 33-row mixed step, a prompt chunk and a mixed step issues the same ops with the same operands as
+PROT=1 alone, the launch's two buffer operands aside, which name the small buffers at the same rows and
+reach exactly the last row at 32; the lint's span check passes; the guard fails a shrunken buffer by
+name; the sizing declares at 256 and 1024 line up; unknown value and no PROT declare nothing.

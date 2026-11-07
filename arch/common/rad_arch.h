@@ -737,6 +737,19 @@ inline int moe_prot_mode() {
     return -1;
 }
 
+/* MAINLOBE RADIANCE_MOE_PROT_SMALL (mainlobe/MOEDEC.md, section 10): with RADIANCE_MOE_PROT=1,
+ * `moe_prot_one` writes its own decode-sized buffers (the fused rows x top_k, not the pass's
+ * whole-program rows x top_k), and the protected experts' three-launch buffers stay in the
+ * planner's sharing pool, as with the switch off. `1`: on. Unset, empty or `0`: 0, the layout
+ * before this switch. Anything else -1, which the architecture reports and treats as 0. Read at
+ * declare. Memory layout only: the same kernels over the same bytes. */
+inline int moe_prot_small_mode() {
+    const char* e = std::getenv("RADIANCE_MOE_PROT_SMALL");
+    if (!e || !*e || !std::strcmp(e, "0")) return 0;
+    if (!std::strcmp(e, "1")) return 1;
+    return -1;
+}
+
 /* One read: a `prefetch` of up to kPrefetchWeights weights, in the order the kernels after it
  * stream them, `bytes` in all (each weight gives at most what it holds), and where it goes
  * (prefetch_lane). `op` 0 is no read. */
