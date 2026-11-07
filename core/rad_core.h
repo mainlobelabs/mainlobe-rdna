@@ -769,6 +769,11 @@ struct Config {
      * the chunk at N tokens on such a step. See Scheduler::step, docs/GUIDE.md. */
     int64_t busy_prefill_chunk = -1;
     int64_t prefill_interleave = 0;    /* --prefill-interleave: decode-only steps between chunks */
+    /* MAINLOBE --mixed-step-target-ms: soft duration target, in ms, for a step that carries a
+     * prefill chunk beside decoding sequences. The scheduler learns how many prefill rows such a
+     * step may carry from the steps it has timed (MixedStepTarget). 0 is off: no code path of the
+     * policy runs and the schedule is the one without the flag. See Scheduler::step. */
+    int64_t mixed_step_target_ms = 0;
     /* MAINLOBE, live context ($ML_RESULTS/livekv/RESULTS.md: on 2x R9700 the routed
      * experts lose VRAM to live KV, and past ~1M live tokens a step goes link-bound).
      * --live-kv-admit N: a waiting sequence is admitted only while the tokens of every running

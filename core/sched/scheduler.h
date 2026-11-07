@@ -295,6 +295,9 @@ public:
      * so the draft rounds are charged to the step (see the definition). Without it the counters
      * stay correct but there is no timing. */
     void            step_finished();
+    /* Feed the open step's wall time, in ns, to --mixed-step-target-ms as step_finished does.
+     * Visible for tests, which have no clock to bracket a step with. */
+    void            note_mixed_step_cost(int64_t ns);
 
     /* ---------------------------------------------------- the serial drafter (spec §10)
      *
@@ -396,6 +399,8 @@ public:
      * --busy-prefill-chunk is off, or when auto has nothing to reserve. */
     int64_t busy_cap(int64_t n_computed, int64_t n_target, int64_t budget, int64_t reserve,
                      bool shared = false, bool rows_only = false) const;
+    /* Visible for tests: the learned aggregate prefill rows of a mixed step, 0 with the flag off. */
+    int64_t mixed_target_cap() const;
 
 private:
     Program*      prog_ = nullptr;
@@ -616,6 +621,21 @@ private:
      * the hold is spent, or the chunk would wait as long as the decoders keep stepping ahead. */
     int64_t interleave_left_ = 0;
     int64_t held_prefill_ = 0;
+    /* --mixed-step-target-ms (MixedStepTarget): the learned cap, whether this step() is a mixed one
+     * (the flag is on and a sequence decodes), the prefill rows already planned in it, and the
+     * time of a decode-only step (the fixed cost of a mixed one). All inert with the flag off. */
+    MixedStepTarget mixed_;
+    bool            mixed_active_ = false;
+    int64_t         mixed_planned_ = 0;
+    int64_t         ema_decode_ns_ = 0;
+    /* The stager's smallest pass on the quantum: what the learned cap never goes under. */
+    int64_t mixed_floor() const;
+    /* `cap` (busy_cap's answer) held to this prefill's share of the learned allowance; `others` is
+     * the prefills still to be planned in the step. Never leaves a runt before a checkpoint
+     * boundary under the stager's floor. `cap` itself with the flag off or no decoder. */
+    int64_t mixed_clamp(int64_t n_computed, int64_t n_target, int64_t cap, int64_t others) const;
+    int64_t mixed_unrunt(int64_t n_computed, int64_t n_target, int64_t held, int64_t ceil) const;
+    void    mixed_observe_locked(int64_t ns);
     /* The throughput window (step_finished): each kind's tokens and the wall time the steps
      * covered, both decayed with the same time constant, so their ratio is tokens over time. */
     double  tps_win_prefill_ = 0.0, tps_win_decode_ = 0.0, tps_win_time_ = 0.0;
@@ -668,7 +688,7 @@ private:
     /* RAD_OK, or a negative status when the request cannot be admitted now, nor anything behind
      * it. `reserve`: tokens of the step to leave for the requests queued behind this one
      * (--busy-prefill-chunk; busy_cap); 0 plans the chunk on the whole budget. */
-    int  admit_one(SchedReq& s, int64_t budget, int64_t reserve = 0);
+    int  admit_one(SchedReq& s, int64_t budget, int64_t reserve = 0, int64_t mixed_others = 0);
     /* The queue positions one step's admission took, kept to reuse the allocation. */
     std::vector<size_t> took_;
     /* A step's prefill entries while step() moves its decode entries first; reserved at init,

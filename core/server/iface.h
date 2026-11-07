@@ -123,6 +123,9 @@ struct SchedMetrics {
     int64_t steps_ahead = 0;          /* issued behind the step before, ahead of its commit */
     int64_t prefill_chunks_capped = 0; /* held back for other work in the step (--busy-prefill-chunk) */
     int64_t steps_held = 0;           /* decode-only steps --prefill-interleave inserted */
+    int64_t mixed_target_steps = 0;   /* mixed steps timed for --mixed-step-target-ms, and those over it */
+    int64_t mixed_target_misses = 0;
+    int64_t mixed_target_cap = 0;     /* the learned prefill rows of a mixed step (0: flag off) */
     int64_t live_kv_held = 0;         /* admission walks --live-kv-admit stopped */
     int64_t draft_off_steps = 0;      /* steps --draft-live-kv kept from drafting */
     int64_t decode_rows_unspeculated = 0;

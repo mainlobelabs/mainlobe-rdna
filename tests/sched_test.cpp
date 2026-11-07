@@ -5138,3 +5138,198 @@ TEST(without_a_span_the_scheduler_plans_and_stages_the_pinned_steps) {
         CHECK_EQ(h, c.want);
     }
 }
+
+/* ================================================================== mixed step target (MAINLOBE) */
+/* --mixed-step-target-ms: the controller is arithmetic on numbers handed in, so these drive it
+ * without a clock. 200 ms target, quantum 64, step budget 4096. */
+static constexpr int64_t kMs = 1000000;
+
+TEST(mixed_target_a_miss_scales_the_rows_by_the_time_after_the_decode_step) {
+    MixedStepTarget t;
+    t.seed(1024, 64, 64, 4096);
+    CHECK_EQ(t.cap(), 1024);
+    /* 1024 rows took 400 ms against 200: with no decode baseline the whole step scales */
+    t.observe(1024, 400 * kMs, 0, 200 * kMs, 64, 64, 4096, true);
+    CHECK_EQ(t.cap(), 512);
+    /* a 100 ms decode step is a fixed cost: 300 ms of prefill in 1024 rows, 100 ms to spend */
+    MixedStepTarget b;
+    b.seed(1024, 64, 64, 4096);
+    b.observe(1024, 400 * kMs, 100 * kMs, 200 * kMs, 64, 64, 4096, true);
+    CHECK_EQ(b.cap(), 320);
+    /* a decode step as long as the target leaves no room: the floor */
+    MixedStepTarget c;
+    c.seed(1024, 64, 192, 4096);
+    c.observe(1024, 400 * kMs, 250 * kMs, 200 * kMs, 64, 192, 4096, true);
+    CHECK_EQ(c.cap(), 192);
+}
+
+TEST(mixed_target_never_goes_under_the_stagers_floor) {
+    MixedStepTarget t;
+    t.seed(2048, 64, 1024, 4096);
+    for (int k = 0; k < 6; ++k) t.observe(t.cap(), 900 * kMs, 0, 200 * kMs, 64, 1024, 4096, true);
+    CHECK_EQ(t.cap(), 1024);
+}
+
+TEST(mixed_target_a_prompts_tail_does_not_shrink_it_and_growth_takes_three_full_fast_steps) {
+    MixedStepTarget t;
+    t.seed(1024, 64, 64, 4096);
+    t.observe(100, 900 * kMs, 0, 200 * kMs, 64, 64, 4096, /*representative=*/false);
+    CHECK_EQ(t.cap(), 1024);
+    /* fast steps that did not carry the cap earn nothing, nor do ones near the target */
+    for (int k = 0; k < 5; ++k) t.observe(256, 40 * kMs, 0, 200 * kMs, 64, 64, 4096, true);
+    for (int k = 0; k < 5; ++k) t.observe(1024, 195 * kMs, 0, 200 * kMs, 64, 64, 4096, true);
+    CHECK_EQ(t.cap(), 1024);
+    /* three full-cap steps well under the target: a quarter of the way to what they allow */
+    for (int k = 0; k < 2; ++k) t.observe(1024, 100 * kMs, 0, 200 * kMs, 64, 64, 4096, true);
+    CHECK_EQ(t.cap(), 1024);
+    t.observe(1024, 100 * kMs, 0, 200 * kMs, 64, 64, 4096, true);
+    CHECK_EQ(t.cap(), 1280);
+    /* and a miss in between starts the count again */
+    t.observe(1280, 100 * kMs, 0, 200 * kMs, 64, 64, 4096, true);
+    t.observe(1280, 300 * kMs, 0, 200 * kMs, 64, 64, 4096, true);
+    CHECK(t.cap() < 1280);
+}
+
+/* The shape in production: a 6144 budget with --prefill-span 2 and a 2048 interval, so a step
+ * that carries a decoder is planned at the shared budget, 4096. */
+static void mixed_fixture(Fixture& f, int64_t target_ms) {
+    f.build(/*blocks=*/8192, /*states=*/64, /*max_tok=*/6144, /*max_ctx=*/32768);
+    f.cfg.checkpoint_interval = 2048;
+    f.cfg.prefill_span = 2;
+    f.cfg.mixed_step_target_ms = target_ms;
+}
+
+static int64_t prefill_tokens_of(const Fixture& f, uint64_t seq) {
+    int64_t n = 0;
+    for (const StepEntry& e : f.sch.plan().e) if (e.seq == seq && e.is_prefill) n += e.n_tokens;
+    return n;
+}
+
+/* Upstream #411 (--decode-headroom) exists because a checkpoint interval as large as the step
+ * budget leaves a chunk short by the decode rows and costs a remainder step every interval. At
+ * this shape the shared budget is two intervals, so a chunk beside decoders already fills its
+ * interval in one step and there is no remainder to save. Reported in the worklog. */
+TEST(mixed_a_chunk_beside_decoders_fills_its_interval_in_one_step_at_6144_span_2) {
+    Fixture f;
+    mixed_fixture(f, 0);
+    CHECK_OK(f.start());
+    f.sch.set_stage_rows(1025);
+    for (int k = 0; k < 3; ++k) {
+        f.submit(100, 512);
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain(11);
+    }
+    const uint64_t p = f.submit(20000, 4);
+    for (int k = 0; k < 6; ++k) {
+        CHECK(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().phase, RAD_PHASE_MIXED);
+        CHECK_EQ(prefill_tokens_of(f, p), 2048);
+        f.commit_plain(12);
+    }
+    CHECK_EQ(f.sch.mixed_target_cap(), 0);
+    CHECK_EQ(f.sch.metrics().mixed_target_steps, 0);
+}
+
+/* With the flag on and nothing decoding, a prefill is planned as it is without the flag. */
+TEST(mixed_target_leaves_a_prefill_with_no_decoder_alone) {
+    std::vector<int32_t> plans[2];
+    for (int m = 0; m < 2; ++m) {
+        Fixture f;
+        mixed_fixture(f, m == 0 ? 0 : 200);
+        CHECK_OK(f.start());
+        f.sch.set_stage_rows(1025);
+        f.submit(30000, 4);
+        for (int k = 0; k < 6; ++k) {
+            CHECK(f.sch.step() != nullptr);
+            plans[m].push_back(f.sch.plan().e[0].n_tokens);
+            f.commit_plain();
+        }
+    }
+    CHECK(plans[0] == plans[1]);
+    CHECK_EQ(plans[0][1], 4096);     /* the span, from the second interval on */
+}
+
+/* A chunk beside a decoder is held to the allowance, which starts at a quarter of the shared
+ * budget and moves with the timed steps. */
+TEST(mixed_target_holds_a_chunk_beside_a_decoder_to_the_learned_allowance) {
+    Fixture f;
+    mixed_fixture(f, 200);
+    CHECK_OK(f.start());
+    CHECK_EQ(f.sch.mixed_target_cap(), 1024);
+    f.submit(100, 512);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain(11);
+    const uint64_t p = f.submit(20000, 4);
+    CHECK(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().phase, RAD_PHASE_MIXED);
+    CHECK_EQ(prefill_tokens_of(f, p), 1024);
+    f.sch.note_mixed_step_cost(400 * kMs);               /* over: halve it */
+    f.commit_plain(12);
+    CHECK_EQ(f.sch.mixed_target_cap(), 512);
+    CHECK_EQ(f.sch.metrics().mixed_target_steps, 1);
+    CHECK_EQ(f.sch.metrics().mixed_target_misses, 1);
+    CHECK_EQ(f.sch.metrics().mixed_target_cap, 512);
+    CHECK(f.sch.step() != nullptr);
+    CHECK_EQ(prefill_tokens_of(f, p), 512);
+    f.sch.note_mixed_step_cost(60 * kMs);
+    f.commit_plain(12);
+    /* the decoder's own rows are never held: it decodes in every one of these steps */
+    CHECK(f.sch.find(1)->output.size() >= 3);
+}
+
+/* Under a stager that arms at 1025 rows the allowance never goes under 1024, however far over the
+ * target the steps run, and no chunk before a checkpoint is left as a runt under it. */
+TEST(mixed_target_keeps_the_stager_floor_and_leaves_no_runt) {
+    Fixture f;
+    mixed_fixture(f, 200);
+    CHECK_OK(f.start());
+    f.sch.set_stage_rows(1025);
+    f.submit(100, 512);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain(11);
+    const uint64_t p = f.submit(20000, 4);
+    int64_t seen_min = 1 << 30, cap_max = 0;
+    for (int k = 0; k < 12; ++k) {
+        CHECK(f.sch.step() != nullptr);
+        const int64_t n = prefill_tokens_of(f, p);
+        seen_min = std::min(seen_min, n);
+        /* alternate a miss and fast steps so the allowance moves both ways */
+        f.sch.note_mixed_step_cost((k % 4 == 0 ? 900 : 60) * kMs);
+        f.commit_plain(12);
+        CHECK(f.sch.mixed_target_cap() >= 1024);
+        cap_max = std::max(cap_max, f.sch.mixed_target_cap());
+    }
+    CHECK(seen_min >= 1024);
+    CHECK(cap_max > 1024);           /* the allowance did move; the chunks still met the floor */
+}
+
+/* Two prompts share the allowance: queue order does not let the first take all of it. */
+TEST(mixed_target_shares_the_allowance_among_the_prefills_of_a_step) {
+    Fixture f;
+    mixed_fixture(f, 200);
+    CHECK_OK(f.start());
+    f.submit(100, 512);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain(11);
+    const uint64_t a = f.submit(20000, 4);
+    const uint64_t b = f.submit(20000, 4);
+    CHECK(f.sch.step() != nullptr);
+    CHECK_EQ(prefill_tokens_of(f, a), 512);
+    CHECK_EQ(prefill_tokens_of(f, b), 512);
+}
+
+/* Allowance nobody uses goes back to the chunk that made room: a second prompt that cannot start
+ * (its picture is not encoded) does not cost the first its half. */
+TEST(mixed_target_gives_back_what_a_waiting_request_does_not_take) {
+    Fixture f;
+    mixed_fixture(f, 200);
+    CHECK_OK(f.start());
+    f.submit(100, 512);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain(11);
+    const uint64_t a = f.submit(20000, 4);
+    std::shared_ptr<mm::Item> ib;
+    REQUIRE(f.submit_unencoded(100, 4, &ib) != 0);
+    CHECK(f.sch.step() != nullptr);
+    CHECK_EQ(prefill_tokens_of(f, a), 1024);
+}

@@ -6,6 +6,8 @@
 #pragma once
 #include "rad_core.h"
 
+#include <algorithm>
+
 namespace rad {
 
 enum { RAD_SCHED_MAX_KV_GROUPS = 16 };
@@ -47,6 +49,11 @@ struct SchedMetrics {
     /* Prefill chunks capped to leave room for decode rows or a waiting admission in the same
      * step (--busy-prefill-chunk). Zero under `off`. */
     int64_t prefill_chunks_capped = 0;
+    /* --mixed-step-target-ms: mixed steps timed, those over the target, and the aggregate prefill
+     * rows a mixed step may carry now (0 while the flag is off). */
+    int64_t mixed_target_steps = 0;
+    int64_t mixed_target_misses = 0;
+    int64_t mixed_target_cap = 0;
 
     /* Cumulative nanoseconds spent inside steps, total and for decode steps only. Wall time over
      * a step count is not a step time: it charges idle gaps between requests to steps and mixes
@@ -197,6 +204,81 @@ private:
     bool    warmed_   = false;  /* one window has completed */
     int64_t seen_     = 0;      /* samples seen, rejected ones included */
     double  mean_     = 0.0;    /* the rejection reference */
+};
+
+/* The learned side of --mixed-step-target-ms (MAINLOBE; after upstream #413, whose controller this
+ * follows in shape). A step that carries a prefill chunk beside decoding sequences takes as long
+ * as the chunk does, and every decoder waits that long for its next token. This keeps the
+ * aggregate prefill rows of such a step (`cap`) near the number that holds the step to a target
+ * time.
+ *
+ * Differences from upstream: (1) the decode part of a mixed step is a fixed cost, so the rows are
+ * scaled by the time left after it, (target - base) / (observed - base), where `base` is a
+ * decode-only step's time; linear scaling of the whole step would shrink the cap further than the
+ * prefill part warrants. (2) The cap never goes under `floor`, the prefill stager's smallest pass:
+ * below it every routed layer reads its pooled experts synchronously and the prefill costs far
+ * more than the sharing saves. A target the floor cannot meet stays a soft miss. (3) Growth is
+ * earned only by steps that carried the cap's worth of rows.
+ *
+ * A miss corrects at once; growth takes three clearly fast steps and moves a quarter of the way.
+ * Pure arithmetic on numbers handed in, so a test drives it without a clock. */
+struct MixedStepTarget {
+    void reset() { cap_ = 0; good_ = 0; }
+
+    /* A new server has no timing yet: begin at `rows` (a conservative fraction of the mixed
+     * budget) rather than allow one unbounded calibration miss. */
+    void seed(int64_t rows, int64_t quantum, int64_t floor, int64_t max_rows) {
+        if (rows <= 0 || max_rows <= 0) return;
+        cap_ = clamp_(rows, quantum, floor, max_rows);
+        good_ = 0;
+    }
+
+    /* One timed mixed step: `rows` prefill rows in `ns`, decode-only steps costing `base_ns`
+     * (0 unknown). `representative`: the chunk was cut by a limit, not the prompt's tail. */
+    void observe(int64_t rows, int64_t ns, int64_t base_ns, int64_t target_ns, int64_t quantum,
+                 int64_t floor, int64_t max_rows, bool representative) {
+        if (rows <= 0 || ns <= 0 || target_ns <= 0 || max_rows <= 0) return;
+        const int64_t q = quantum > 0 ? quantum : 1;
+        /* The prefill part, never under a quarter of the step: a decode time that nearly equals
+         * the step's would otherwise claim an unmeasurably cheap row. */
+        int64_t base = base_ns > 0 ? std::min(base_ns, ns) : 0;
+        const int64_t var = std::max(ns - base, ns / 4);
+        const int64_t room = target_ns - base;
+        long double scaled = room > 0 ? (long double)rows * (long double)room / (long double)var
+                                      : 0.0L;
+        const int64_t want = clamp_(scaled >= (long double)max_rows ? max_rows : (int64_t)scaled,
+                                    q, floor, max_rows);
+        if (cap_ == 0) { cap_ = want; good_ = 0; return; }
+        if (ns > target_ns) {
+            good_ = 0;
+            if (representative && want < cap_) cap_ = want;
+            return;
+        }
+        /* Near the target, or a step that did not carry the cap: nothing to learn upward. */
+        if (!representative || ns * 20 >= target_ns * 19 || cap_ >= max_rows || rows + q < cap_) {
+            good_ = 0;
+            return;
+        }
+        if (++good_ < 3) return;
+        good_ = 0;
+        const int64_t goal = std::max<int64_t>(want, std::min(max_rows, cap_ + q));
+        int64_t grow = (goal - cap_) / 4;
+        if (grow < q) grow = q;
+        cap_ = clamp_(std::min(cap_ + grow, goal), q, floor, max_rows);
+    }
+
+    int64_t cap() const { return cap_; }
+
+private:
+    static int64_t clamp_(int64_t rows, int64_t quantum, int64_t floor, int64_t max_rows) {
+        const int64_t q = quantum > 0 ? quantum : 1;
+        int64_t hi = std::max<int64_t>(q, max_rows / q * q);
+        int64_t lo = std::min(hi, std::max<int64_t>(q, floor / q * q));
+        rows = rows / q * q;
+        return std::min(hi, std::max(lo, rows));
+    }
+    int64_t cap_ = 0;
+    int     good_ = 0;
 };
 
 }  /* namespace rad */
