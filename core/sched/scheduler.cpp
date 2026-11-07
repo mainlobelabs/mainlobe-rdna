@@ -107,6 +107,22 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                  (long long)cfg.prefill_interleave);
     interleave_left_ = 0;
     held_prefill_ = 0;
+    mixed_.reset();
+    mixed_active_ = false;
+    mixed_planned_ = 0;
+    ema_decode_ns_ = 0;
+    m_.mixed_target_cap = 0;
+    if (cfg.mixed_step_target_ms > 0) {
+        const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
+        const int64_t mx = geo_.shared_tok > 0 ? geo_.shared_tok : cfg.max_tok;
+        mixed_.seed(mx / 4, Q, mixed_floor(), mx);
+        m_.mixed_target_cap = mixed_.cap();
+        RAD_INFO("scheduler: --mixed-step-target-ms %lld: while a sequence decodes, the prefill rows "
+                 "of a step are held to a learned allowance (starting at %lld of at most %lld) "
+                 "that aims the step at that time; a soft target, never under the prefill "
+                 "stager's smallest pass", (long long)cfg.mixed_step_target_ms,
+                 (long long)mixed_.cap(), (long long)mx);
+    }
     draft_refill_ = 0;
     if (cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_BLOCK && prog.drafter.window > 0 &&
         hit_holes_draft_) {
@@ -897,6 +913,79 @@ int64_t Scheduler::busy_cap(int64_t n_computed, int64_t n_target, int64_t budget
     return std::min(std::max(cap, Q), budget);
 }
 
+/* ------------------------------------------------------------------ mixed-step target */
+int64_t Scheduler::mixed_target_cap() const { return mixed_.cap(); }
+
+int64_t Scheduler::mixed_floor() const {
+    const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
+    return std::max(Q, stage_rows_ / Q * Q);
+}
+
+int64_t Scheduler::mixed_clamp(int64_t n_computed, int64_t n_target, int64_t cap,
+                               int64_t others) const {
+    if (!mixed_active_ || mixed_.cap() <= 0) return cap;
+    const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
+    const int64_t floor = mixed_floor();
+    others = std::max<int64_t>(others, 0);
+    /* The aggregate allowance, shared evenly among this prefill and those still to be planned, so
+     * queue order cannot let the first take it all. Each gets at least a quantum: an allowance
+     * too small for that grows just enough to make progress, a soft miss, never starvation. */
+    const int64_t allow = std::max(std::max(mixed_.cap(), floor), mixed_planned_ + (others + 1) * Q);
+    const int64_t fair = std::max<int64_t>(Q, (allow - mixed_planned_) / (others + 1) / Q * Q);
+    const int64_t held = std::min(cap, fair);
+    return std::max(mixed_unrunt(n_computed, n_target, held, cap), std::min(cap, Q));
+}
+
+/* Chunks end on the checkpoint interval (plan_chunk): holding one short must not leave a remainder
+ * under the stager's floor, which would run as a step of its own. The interval is split so both
+ * parts reach the floor, or taken whole where it cannot be; never past `ceil`. */
+int64_t Scheduler::mixed_unrunt(int64_t n_computed, int64_t n_target, int64_t held,
+                                int64_t ceil) const {
+    if (held >= ceil || !geo_.checkpoints() || geo_.window_ckpt) return std::min(held, ceil);
+    const int64_t floor = mixed_floor();
+    const int64_t I = geo_.checkpoint_interval;
+    const int64_t span = std::min(n_target - n_computed, ((n_computed / I) + 1) * I - n_computed);
+    if (held < span && span - held < floor)
+        held = span - floor >= floor ? span - floor : std::min(ceil, span);
+    return std::min(held, ceil);
+}
+
+void Scheduler::note_mixed_step_cost(int64_t ns) {
+    std::lock_guard<std::mutex> lk(mu_);
+    mixed_observe_locked(ns);
+}
+
+/* One completed step's wall time (the same bracket the adaptive draft window uses). A decode-only
+ * step teaches the fixed cost; a mixed one teaches the allowance. */
+void Scheduler::mixed_observe_locked(int64_t ns) {
+    if (cfg_.mixed_step_target_ms <= 0 || ns <= 0) return;
+    if (plan_.phase == RAD_PHASE_DECODE) {
+        ema_decode_ns_ = ema_decode_ns_ == 0 ? ns : (ema_decode_ns_ * 3 + ns) / 4;
+        return;
+    }
+    if (plan_.phase != RAD_PHASE_MIXED || plan_.n_seq_decode <= 0) return;
+    int64_t rows = 0;
+    bool continues = false;
+    for (const StepEntry& e : plan_.e) {
+        if (!e.is_prefill) continue;
+        rows += e.n_tokens;
+        if (!e.produces_token) continues = true;
+    }
+    if (rows <= 0) return;
+    const int64_t target_ns = cfg_.mixed_step_target_ms * 1000000ll;
+    ++m_.mixed_target_steps;
+    if (ns > target_ns) ++m_.mixed_target_misses;
+    const int64_t before = mixed_.cap();
+    mixed_.observe(rows, ns, ema_decode_ns_, target_ns, std::max<int64_t>(geo_.quantum, 1),
+                   mixed_floor(), geo_.shared_tok > 0 ? geo_.shared_tok : cfg_.max_tok, continues);
+    m_.mixed_target_cap = mixed_.cap();
+    if (mixed_.cap() != before)
+        RAD_DEBUG("scheduler: mixed step %.1f ms over %lld prefill rows (decode step %.1f ms): "
+                  "allowance %lld -> %lld for a %lld ms target", (double)ns / 1e6, (long long)rows,
+                  (double)ema_decode_ns_ / 1e6, (long long)before, (long long)mixed_.cap(),
+                  (long long)cfg_.mixed_step_target_ms);
+}
+
 /* ------------------------------------------------------------------ preemption */
 void Scheduler::preempt_back() {
     int32_t slot = running_.back();
@@ -928,7 +1017,7 @@ void Scheduler::preempt_back() {
 /* ------------------------------------------------------------------ admission */
 /* Admission checks the KV budget before a request enters running; a request admitted without the
  * blocks to run would be preempted on its first step, a full recompute for nothing. */
-int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve) {
+int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t mixed_others) {
     Request& r = *s.req;
 
     if (!kv_->has_sequence(r.id)) RAD_TRY(kv_->add_sequence(r.id));
@@ -1083,7 +1172,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve) {
         /* An admission shares the step the same way: otherwise a cold prompt with requests
          * queued behind it takes every token left. The hit is known by now, so the cap applies
          * to what really has to run. */
-        const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty());
+        const int64_t cap = mixed_clamp(r.n_computed, target,
+            busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty()), mixed_others);
         want = plan_chunk(r.n_computed, target, cap, &ckpt, r.checkpoint_at);
         if (cap < budget && want > 0)
             admit_full_ = plan_chunk(r.n_computed, target, budget, nullptr, r.checkpoint_at);
@@ -1181,7 +1271,7 @@ const RadBatch* Scheduler::step() {
     bool any_decoding = false;
     bool hold_prefill = false;
     held_prefill_ = 0;
-    if (cfg_.prefill_interleave > 0) {
+    if (cfg_.prefill_interleave > 0 || cfg_.mixed_step_target_ms > 0) {
         for (int32_t slot : running_) {
             const SchedReq& s = *reqs_[(size_t)slot];
             if (!s.req || !s.running) continue;
@@ -1191,8 +1281,11 @@ const RadBatch* Scheduler::step() {
             break;
         }
         if (!any_decoding) interleave_left_ = 0;
-        hold_prefill = interleave_left_ > 0;
+        hold_prefill = cfg_.prefill_interleave > 0 && interleave_left_ > 0;
     }
+    /* --mixed-step-target-ms: a step that carries a prefill beside a decoding sequence. */
+    mixed_active_ = cfg_.mixed_step_target_ms > 0 && any_decoding;
+    mixed_planned_ = 0;
 
     /* A span is for a prefill alone in its step (ChunkGeometry::span). A spanned step takes as
      * long as the intervals it carries, so a decode row riding along would wait that long for its
@@ -1242,7 +1335,7 @@ const RadBatch* Scheduler::step() {
     const int64_t share_tok = std::max<int64_t>(Q, budget / 8 / Q * Q);
     const int64_t dec_row_tok = 1 + std::max<int64_t>(depth, draft_.step_window());
     int64_t behind_dec = 0, behind_pf = 0;
-    if (share_step) {
+    if (share_step || mixed_active_) {
         for (int32_t slot : running_) {
             const Request& rr = *reqs_[(size_t)slot]->req;
             const int64_t tg = reqs_[(size_t)slot]->seq_len();
@@ -1252,6 +1345,13 @@ const RadBatch* Scheduler::step() {
     }
     const bool admit_waits = share_step && !waiting_.empty() && !free_cards_.empty() &&
                              (int64_t)running_.size() < cfg_.max_seqs;
+    /* Prefills the learned allowance is shared with beyond the one being planned: those behind it
+     * and the requests that can still be admitted into this step. */
+    const int64_t mixed_waits = mixed_active_
+        ? std::min<int64_t>((int64_t)waiting_.size(),
+              std::max<int64_t>(0, std::min<int64_t>((int64_t)free_cards_.size(),
+                                                     cfg_.max_seqs - (int64_t)running_.size())))
+        : 0;
     /* The first prefill chunk held back this step (its index in plan_.e before the sort) and what
      * it would have taken: whatever the work it made room for did not use goes back to it. */
     int32_t capped_at = -1;
@@ -1270,7 +1370,7 @@ const RadBatch* Scheduler::step() {
         const int64_t target = s.seq_len();
         const bool prefill = (r.n_computed < (int64_t)r.prompt.size()) ||
                              (r.n_computed + 1 < target);
-        if (share_step) {
+        if (share_step || mixed_active_) {
             if (prefill) behind_pf = std::max<int64_t>(0, behind_pf - 1);
             else         behind_dec = std::max<int64_t>(0, behind_dec - dec_row_tok);
         }
@@ -1281,8 +1381,9 @@ const RadBatch* Scheduler::step() {
         if (prefill) {
             const int64_t shares = share_step ? behind_pf + (admit_waits ? 1 : 0) : 0;
             const int64_t reserve = share_step ? behind_dec + share_tok * shares : 0;
-            const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty(),
-                                         /*rows_only=*/shares == 0);
+            const int64_t cap = mixed_clamp(r.n_computed, target,
+                busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty(),
+                         /*rows_only=*/shares == 0), behind_pf + mixed_waits);
             want = plan_chunk(r.n_computed, target, cap, &ckpt, r.checkpoint_at);
             if (cap < budget && want > 0 && capped_at < 0) {
                 const int64_t full = plan_chunk(r.n_computed, target, budget, nullptr,
@@ -1400,6 +1501,7 @@ const RadBatch* Scheduler::step() {
         s.sched_tokens = (int32_t)want;
         plan_.e.push_back(e);
         plan_.n_tok += want;
+        if (prefill) mixed_planned_ += want;
         if (!prefill && s.n_draft > plan_.n_spec) plan_.n_spec = s.n_draft;
         budget -= want;
         ++i;
@@ -1454,7 +1556,14 @@ const RadBatch* Scheduler::step() {
                 break;                             /* head of line, as a refused admission */
             }
             admit_full_ = 0;
-            const int as = admit_one(s, budget, areserve);
+            /* The prefills still to come after this one: the requests behind it that fit. */
+            const int64_t mixed_others = mixed_active_
+                ? std::max<int64_t>(0, std::min<int64_t>(
+                      {(int64_t)waiting_.size() - (int64_t)at - 1,
+                       cfg_.max_seqs - (int64_t)plan_.e.size() - 1,
+                       (int64_t)free_cards_.size() - 1}))
+                : 0;
+            const int as = admit_one(s, budget, areserve, mixed_others);
             if (as < 0) break;                     /* head of line: do not admit behind it */
             if (admit_full_ > s.sched_tokens && capped_at < 0) {
                 capped_at = (int32_t)plan_.e.size();
@@ -1488,6 +1597,7 @@ const RadBatch* Scheduler::step() {
             s.entry = (int32_t)plan_.e.size();
             plan_.e.push_back(e);
             plan_.n_tok += s.sched_tokens;
+            mixed_planned_ += s.sched_tokens;
             budget -= s.sched_tokens;
             admit_live += s.seq_len();
             took_.push_back(at);
@@ -1518,6 +1628,13 @@ const RadBatch* Scheduler::step() {
          * to it at most. */
         int64_t limit = std::min(capped_full, had + budget);
         if (cfg_.busy_prefill_chunk > 0) limit = std::min(limit, std::max(had, cfg_.busy_prefill_chunk));
+        /* And the learned allowance less what the others in the step took. */
+        if (mixed_active_ && mixed_.cap() > 0) {
+            const int64_t other = mixed_planned_ - had;
+            const int64_t left = std::max(mixed_.cap(), mixed_floor()) - other;
+            limit = mixed_unrunt(r.n_computed, s.seq_len(), std::min(limit, std::max(had, left)),
+                                 limit);
+        }
         int64_t ckpt = -1;
         const int64_t grown = e.ckpt_slot < 0 && limit > had
             ? plan_chunk(r.n_computed, s.seq_len(), limit, &ckpt, r.checkpoint_at) : had;
@@ -1527,6 +1644,7 @@ const RadBatch* Scheduler::step() {
             if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(grown - 1));
             s.sched_tokens = (int32_t)grown;
             plan_.n_tok += grown - had;
+            mixed_planned_ += grown - had;
             budget -= grown - had;
         }
         if (e.n_tokens < capped_full) ++m_.prefill_chunks_capped;
@@ -2106,6 +2224,7 @@ void Scheduler::step_finished() {
         if (m_.prefill_tps < 0.05f) m_.prefill_tps = 0.0f;
         if (m_.decode_tps  < 0.05f) m_.decode_tps  = 0.0f;
     }
+    if (cfg_.mixed_step_target_ms > 0 && wall > 0) mixed_observe_locked((int64_t)(wall * 1e9));
     /* The step's cost at its depth, for the adaptive window (draft.h): the same wall time,
      * including the draft rounds after it, with a step issued ahead counted once. Decode steps
      * only. Keyed by the deepest window the step verified, which is the head depth it ran at

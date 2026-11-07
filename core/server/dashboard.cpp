@@ -183,6 +183,9 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
         o["prefill_chunks_capped"] = m.prefill_chunks_capped;
         o["steps_decode"]    = m.steps_decode;
         o["steps_held"]      = m.steps_held;
+        o["mixed_target_steps"]  = m.mixed_target_steps;
+        o["mixed_target_misses"] = m.mixed_target_misses;
+        o["mixed_target_cap"]    = m.mixed_target_cap;
         o["live_kv_held"]    = m.live_kv_held;
         o["draft_off_steps"] = m.draft_off_steps;
         /* Time inside steps. The one rate the page cannot derive: wall clock between polls also

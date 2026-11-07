@@ -936,6 +936,20 @@ decoders keep their cadence. A lone prefill is not held, nor is the step after a
 chunk. `0` (the default) schedules as before. `/stats` counts the decode-only steps the hold
 inserted as `steps_held`, `/metrics` as `radiance:engine_steps_held_total`.
 
+**Decoders beside a chunk, by time: `--mixed-step-target-ms N` (MAINLOBE).** A step that carries a
+chunk beside decoding sequences takes as long as the chunk does. With a target, the scheduler holds
+the prefill rows of such a step (summed over the prompts in it, shared evenly) to an allowance it
+learns from the steps it has timed: scaled by the time left after a decode-only step's cost, down at
+once on a step over the target, up by a quarter of the way after three clearly faster steps that
+carried the whole allowance. The allowance never goes under the prefill stager's smallest pass (below
+it every routed layer reads its experts synchronously) and a chunk held short of a checkpoint is
+split so no remainder falls under it, so on a tiered placement a target the floor cannot meet stays a
+soft miss. Only steps with a decoder beside the prefill are held; a lone prefill, and the decoders'
+own rows, are planned as before. It composes with `--prefill-interleave` (the target shortens the
+chunk, the interleave adds decode-only steps after it) and with `--busy-prefill-chunk` (the smaller
+cap wins). `0` (the default) schedules as before. `/stats` reports `mixed_target_steps`,
+`mixed_target_misses` and `mixed_target_cap`.
+
 **A prefill alone in its step can carry several intervals** (`--prefill-span N`, default 1). A
 chunk ends on every checkpoint interval, so a prompt is otherwise prefilled one interval a step.
 With
@@ -1466,6 +1480,7 @@ radiance --model krea-2-turbo-fp8.rad --lora-dir /loras --lora film=/loras/film-
 |---|---|---|
 | `--max-num-batched-tokens N` | 2048 | largest token count one step may carry |
 | `--prefill-interleave N` | 0 (off) | decode-only steps after each prefill chunk while other sequences decode (§4.5), at most 64 |
+| `--mixed-step-target-ms N` | 0 (off) | MAINLOBE: soft time target in ms for a step that carries a chunk beside decoding sequences; the scheduler learns the prefill rows such a step may carry (§4.5), at most 60000 |
 | `--live-kv-admit N` | 0 (off) | MAINLOBE: admit a waiting sequence only while the running sequences' tokens plus its own stay within N; with nothing running it is admitted anyway (§4.5) |
 | `--draft-live-kv N` | 0 (off) | MAINLOBE: past N live tokens a step drafts nothing; the drafter's history pass still runs, so drafting resumes when the load falls (§4.5) |
 | `--busy-prefill-chunk MODE` | auto | a prefill chunk's share of a step that has other work: `auto` leaves decode rows and waiting requests their room (§4.5), `off` takes the whole step, `N` holds it to N tokens |

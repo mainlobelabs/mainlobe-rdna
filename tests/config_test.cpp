@@ -384,6 +384,18 @@ TEST(prefill_interleave_takes_a_step_count_up_to_64) {
     CHECK_EQ(parse({ "--prefill-interleave", "-1" }, &c), RAD_E_INVAL);
 }
 
+/* MAINLOBE --mixed-step-target-ms is a duration in ms, off (0) by default, at most a minute. */
+TEST(mixed_step_target_ms_takes_a_duration_off_by_default) {
+    Config d;
+    REQUIRE_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.mixed_step_target_ms, 0);
+    Config c;
+    CHECK_EQ(parse({ "--mixed-step-target-ms", "200" }, &c), RAD_OK);
+    CHECK_EQ(c.mixed_step_target_ms, 200);
+    CHECK_EQ(parse({ "--mixed-step-target-ms", "60001" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--mixed-step-target-ms", "-1" }, &c), RAD_E_INVAL);
+}
+
 /* MAINLOBE --live-kv-admit / --draft-live-kv are token counts, off (0) by default. */
 TEST(live_kv_admit_and_draft_live_kv_take_token_counts_off_by_default) {
     Config d;
@@ -438,6 +450,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--tp", { "2" } }, { "--tp-wire", { "wht6" } }, { "--tp-wire-min-kb", { "64" } },
         { "--p2p", { "off" } }, { "--max-num-batched-tokens", { "512" } },
         { "--busy-prefill-chunk", { "256" } }, { "--prefill-interleave", { "2" } },
+        { "--mixed-step-target-ms", { "200" } },
         { "--live-kv-admit", { "1000000" } }, { "--draft-live-kv", { "1500000" } },
         { "--max-num-seqs", { "4" } },
         { "--max-model-len", { "4096" } }, { "--rope-scaling", { "yarn:4" } },

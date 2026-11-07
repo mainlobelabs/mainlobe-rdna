@@ -138,6 +138,9 @@ inline SchedMetrics bridge_metrics(const rad::SchedMetrics& m) {
     o.steps_ahead = m.steps_ahead;
     o.prefill_chunks_capped = m.prefill_chunks_capped;
     o.steps_held = m.steps_held;
+    o.mixed_target_steps = m.mixed_target_steps;
+    o.mixed_target_misses = m.mixed_target_misses;
+    o.mixed_target_cap = m.mixed_target_cap;
     o.live_kv_held = m.live_kv_held;
     o.draft_off_steps = m.draft_off_steps;
     o.decode_rows_unspeculated = m.decode_rows_unspeculated;

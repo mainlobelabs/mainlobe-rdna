@@ -66,6 +66,10 @@ static const Flag g_flags[] = {
     { "--prefill-interleave", "N",      "decode-only steps after each prefill chunk while other\n"
                                         "sequences decode, at most 64; 0 (default) lets every step\n"
                                         "carry a chunk" },
+    { "--mixed-step-target-ms", "N",    "soft duration target in ms for a step that carries a prefill\n"
+                                        "chunk beside decoding sequences: the scheduler learns from\n"
+                                        "timed steps how many prefill rows such a step may carry (never\n"
+                                        "under the prefill stager's smallest pass); 0 (default) is off" },
     { "--live-kv-admit",      "N",      "admit a waiting sequence only while the running sequences'\n"
                                         "tokens plus its own stay within N (it is admitted anyway\n"
                                         "when nothing runs); 0 (default) is off" },
@@ -468,6 +472,7 @@ int config_parse(int argc, char** argv, Config* c) {
             else if (!parse_int(a.c_str(), v, 1, INT64_MAX, &c->busy_prefill_chunk)) return RAD_E_INVAL;
         }
         else if (S("--prefill-interleave"))    { if (!num(0, 64, &c->prefill_interleave)) return RAD_E_INVAL; }
+        else if (S("--mixed-step-target-ms"))  { if (!num(0, 60000, &c->mixed_step_target_ms)) return RAD_E_INVAL; }
         else if (S("--live-kv-admit"))         { if (!num(0, INT64_MAX, &c->live_kv_admit)) return RAD_E_INVAL; }
         else if (S("--draft-live-kv"))         { if (!num(0, INT64_MAX, &c->draft_live_kv)) return RAD_E_INVAL; }
         else if (S("--max-num-seqs"))          { if (!num(1, INT64_MAX, &c->max_seqs)) return RAD_E_INVAL; }
@@ -1062,6 +1067,8 @@ const ShowRow kShow[] = {
                : c.busy_prefill_chunk == 0 ? std::string("off") : num(c.busy_prefill_chunk); } },
     { "--prefill-interleave", [](const Config& c) {
           return c.prefill_interleave > 0 ? num(c.prefill_interleave) : std::string("off"); } },
+    { "--mixed-step-target-ms", [](const Config& c) {
+          return c.mixed_step_target_ms > 0 ? num(c.mixed_step_target_ms) : std::string("off"); } },
     { "--live-kv-admit",      [](const Config& c) {
           return c.live_kv_admit > 0 ? num(c.live_kv_admit) : std::string("off"); } },
     { "--draft-live-kv",      [](const Config& c) {
