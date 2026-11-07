@@ -705,6 +705,54 @@ TEST(heat_does_not_thrash_on_an_alternating_pattern) {
     CHECK(unguarded > 100);
 }
 
+/* The shipped guards already are a second-chance admission, so there is no separate switch for one
+ * (cf. a "promote only an expert seen again soon" filter, as in saber-engine's xtier). A pooled
+ * expert is promoted against a cold victim only at heat >= min_gain (1.5), and one token credits
+ * 1.0: a lone touch never admits. A second single-token touch k steps later admits it while
+ * 0.95^k + 1 >= 1.5, i.e. k <= 13, so the window is 13 steps, and a touch that comes later finds the
+ * first one decayed away. The one place this differs from a strict "seen on an earlier step" rule
+ * is a dispatch that routes two tokens to the expert at once, which admits it at once (the credit is
+ * the count); the last case pins that, so a change to it is a decision and not a surprise. */
+TEST(heat_admits_a_pooled_expert_only_on_a_second_touch_inside_its_window) {
+    const HeatParams shipped;
+    CHECK_EQ(shipped.min_gain, 1.5f);
+
+    /* Expert 7 routed by `first` tokens, then `gap` idle dispatches (every dispatch decays the
+     * layer), then `second` tokens. Returns whether any step() proposed promoting it. */
+    auto admitted = [&](int first, int gap, int second) {
+        HeatFixture hf;
+        HeatEngine h;
+        h.init(hf.plan, shipped);
+        const int32_t hot = hf.unit_of_expert(7);
+        CHECK(h.tier(hot) != Tier::VRAM);
+        const int32_t ids[1] = {7};
+        bool got = false;
+        auto dispatch = [&](int n) {
+            const int32_t c[1] = {n};
+            h.observe_ids(0, ids, c, n > 0 ? 1 : 0);
+            std::vector<Swap> sw;
+            h.step(&sw);
+            for (const Swap& s : sw) {
+                got |= s.promote == hot;
+                h.abandon(s);
+            }
+        };
+        if (first) dispatch(first);
+        CHECK(!got || first >= 2);                  /* a lone token never admits on its own */
+        for (int i = 0; i < gap; ++i) dispatch(0);
+        if (second) dispatch(second);
+        return got;
+    };
+
+    CHECK(!admitted(1, 0, 0));                      /* one touch, ever */
+    CHECK(admitted(1, 0, 1));                       /* seen again on the next step */
+    CHECK(admitted(1, 12, 1));                      /* 13 steps apart: 0.95^13 + 1 = 1.51 */
+    CHECK(!admitted(1, 13, 1));                     /* 14 apart: 0.95^14 + 1 = 1.49 */
+    CHECK(!admitted(1, 100, 1));                    /* long since decayed: a first touch again */
+    /* The difference from a strict rule: two tokens in one dispatch admit at once. */
+    CHECK(admitted(2, 0, 0));
+}
+
 /* A prefill chunk is credited as one capped histogram. Ten times the cap's selections credits a
  * tenth of each count, keeping the experts' order while one chunk cannot outweigh the decode steps
  * around it; a histogram under the cap is credited in full. */
