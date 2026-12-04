@@ -60,9 +60,15 @@ using std::max;
 #ifndef R4D_ATTN_V4
 #define R4D_ATTN_V4 0
 #endif
-#define GQ_JOIN_(a, b, c) a##b##c
-#define GQ_JOIN(a, b, c)  GQ_JOIN_(a, b, c)
-#define GQ_SYM(pre, suf)  GQ_JOIN(pre, R4D_ATTN_GQA, suf)
+/* MAINLOBE: a tag pasted after the ratio, for a second unit at a ratio that already has one (the
+ * gqa8 4-token-page unit, r4d_attn_paged_h256_gqa8_bs4.hip, names its entry points `..._gqa8_bs4_...`
+ * beside this file's `..._gqa8_...`). Empty by default, so every existing name is unchanged. */
+#ifndef R4D_ATTN_SYMTAG
+#define R4D_ATTN_SYMTAG
+#endif
+#define GQ_JOIN_(a, b, c, d) a##b##c##d
+#define GQ_JOIN(a, b, c, d)  GQ_JOIN_(a, b, c, d)
+#define GQ_SYM(pre, suf)  GQ_JOIN(pre, R4D_ATTN_GQA, R4D_ATTN_SYMTAG, suf)
 
 #define G8_GQA         R4D_ATTN_GQA
 /* KV page size in tokens; the kernel body is generic in it, so an including unit may override.

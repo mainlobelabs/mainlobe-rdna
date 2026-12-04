@@ -57,6 +57,9 @@ set(R4D_UNITS
   # gqa6, head_dim 256, 4-token page: the same QSA layers at four ranks, each KV head replicated
   # across a rank pair.
   "r4d_attn_paged_h256_gqa6_bs4|"
+  # MAINLOBE: gqa8, head_dim 256, 4-token page: Qwen4-35B-A3B's QSA layers at two ranks (16 query heads
+  # over 2). The gqa8 body again; entry points tagged _bs4 beside r4d_attn_paged_gqa8's.
+  "r4d_attn_paged_h256_gqa8_bs4|"
   # head_dim 256 and 512 at 1, 2, 4 or 8 queries per KV head with any window: Gemma 4's sliding
   # (h256/gqa2, window 1024) and full (h512, gqa 8 at TP1/TP2) layers. One kernel per geometry
   # covers every q_len and reads q at any row pitch (attn_paged_qrow).
