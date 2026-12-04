@@ -230,6 +230,10 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
         /* LFM2-VL names the wrapper, not the text model; one plugin serves LFM2 with or without
          * its tower. `model_type` stays in the free-form keys. */
         if (out->arch == "lfm2vl") out->arch = "lfm2";
+        /* MAINLOBE: Qwen4-35B-A3B (`qwen4_moe`) is Qwen4-Exp's architecture at other sizes: the
+         * same tensor names, gated residual, PLE n-gram layer, QSA and MTP head, every size read
+         * from the config. One plugin serves both. */
+        if (out->arch == "qwen4moe") out->arch = "qwen4exp";
     }
     if (const char* nm = gs("_name_or_path")) out->name = nm;
 
