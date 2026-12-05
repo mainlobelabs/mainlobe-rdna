@@ -3713,11 +3713,14 @@ static void rowtopk_shard_case(const Plugin& pl) {
  * `i8` runs both at int8 codes (the operand an int8 out projection reads), with the same claim.
  * `kvq` 1 or 2 runs them over an fp8_v4 or k6_v4 cache instead of the E4M3 one: random codes with
  * finite f16 group scales. */
+/* gqa 12 (Flash-Next's QSA layers) or 8 at the 4-token page (Qwen4-35B-A3B at two ranks, the
+ * `_bs4` rows of r4d_attn_paged_h256_gqa8_bs4.hip). */
 static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = false,
-                              int kvq = 0) {
+                              int kvq = 0, int64_t gqa = 12) {
     const std::string kvs = bf16 ? "bf16kv" : kvq == 1 ? "fp8v4" : kvq == 2 ? "k6v4" : "fp8kv";
-    const std::string fold = "attn_decode_gq_h256_gqa12_" + kvs;
-    const std::string pair = "attn_decode_h256_gqa12_" + kvs;
+    const std::string geo = gqa == 12 ? "h256_gqa12_" : "h256_gqa" + std::to_string((long long)gqa) + "_bs4_";
+    const std::string fold = "attn_decode_gq_" + geo + kvs;
+    const std::string pair = "attn_decode_" + geo + kvs;
     if (!sel(fold.c_str())) return;
     const std::string name = fold + " is byte-identical to the pair at " +
                              std::to_string((long long)S) + " rows" + (i8 ? ", int8 codes" : "");
@@ -3727,7 +3730,7 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     const RadKernelInfo* rg = find(pl, "gate_quant_fp8");
     if (!rk || !ra || !rg) { ok(name.c_str(), false, "row absent"); return; }
 
-    const int64_t nq = 12, nkv = 1, hd = 256, bs = 4, nb = 96, maxb = 40;
+    const int64_t nq = gqa, nkv = 1, hd = 256, bs = 4, nb = 96, maxb = 40;
     uint32_t st = 0x2545f491u ^ (uint32_t)S;
     auto rnd = [&](float span) {
         st = st * 1664525u + 1013904223u;
@@ -26311,6 +26314,19 @@ static void device_phase(const Plugin& pl) {
         attn_numeric_case(pl, d6.c_str(),  256, 6,  1,  kv, 0, 1000, 4);
         attn_numeric_case(pl, d6.c_str(),  256, 6,  10, kv, 0, 2048, 4);
     }
+    /* Qwen4-35B-A3B's QSA layers at two ranks (30fd645f): eight queries per KV head over 4-token
+     * pages, fp8 and bf16 caches. Prefill (a long history, a ragged last tile), and decode at
+     * q_len 1 (the MTP draft rounds' row, the trunk's sparse rows past the budget) over a partial and
+     * a whole last page, 4 (the verify) and 8 (the widest the row admits). */
+    for (const char* kv : { "fp8_e4m3", "bf16" }) {
+        const std::string t = kv[0] == 'f' ? "fp8kv" : "bf16kv";
+        const std::string p8 = "attn_prefill_h256_gqa8_bs4_" + t, d8 = "attn_decode_h256_gqa8_bs4_" + t;
+        attn_numeric_case(pl, p8.c_str(), 256, 8, 64, kv, 0, 1000, 4);
+        attn_numeric_case(pl, d8.c_str(), 256, 8, 1,  kv, 0, 1001, 4);
+        attn_numeric_case(pl, d8.c_str(), 256, 8, 1,  kv, 0, 2048, 4);
+        attn_numeric_case(pl, d8.c_str(), 256, 8, 4,  kv, 0, 1000, 4);
+        attn_numeric_case(pl, d8.c_str(), 256, 8, 8,  kv, 0, 2048, 4);
+    }
     /* A ctx past a whole block (a partial last tile), and q_len 7: three waves, where the V
      * staging's unit count is not a multiple of the threads. */
     for (const char* kv : { "fp8_v4", "k6_v4" }) {
@@ -26345,6 +26361,13 @@ static void device_phase(const Plugin& pl) {
     }
     attn_gq_fold_case(pl, 3, true);
     attn_gq_fold_case(pl, 24, true);
+    /* The same fold at gqa 8 (Qwen4-35B-A3B's draft rounds take it): fp8 and bf16 caches, E4M3 and
+     * int8 codes (the int8 trunk's out projection). */
+    for (const bool bf16 : { false, true })
+        for (const bool i8 : { false, true }) {
+            attn_gq_fold_case(pl, 3, bf16, i8, 0, 8);
+            attn_gq_fold_case(pl, 24, bf16, i8, 0, 8);
+        }
     for (const bool bf16 : { false, true }) {
         attn_gq_fold_case(pl, 3, bf16, true);
         attn_gq_fold_case(pl, 24, bf16, true);

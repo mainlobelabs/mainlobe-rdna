@@ -21,6 +21,7 @@
 
 #include "rad_fp8.h"
 
+#include <cstdlib>
 #include <cstring>
 
 namespace rad {
@@ -543,8 +544,18 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * `q_len` (rows = max_seqs * q_len_max * heads); more rows are refused as RAD_E_SCRATCH at
      * issue. Rows of q_len 1 up to the declared max_seqs always fit. */
     const int64_t reach  = (int64_t)batch->max_ctx_len + batch->max_q_len;
+    /* MAINLOBE diagnosis (Qwen4-35B-A3B draft-round decay, 2026-12-05): RADIANCE_ML_DRAFT_DENSE=1 lets
+     * draft rounds 2+ (one row a sequence, draft_pass > 1) take the dense path below qsa_exact_to, as
+     * the history pass and the verify already do, instead of always the sparse one. Below the budget
+     * the two give the same attention, so a change in acceptance with it on points at the sparse
+     * plumbing, none at the model's own head. Off by default: production's paths are unchanged. */
+    static const bool draft_dense = [] {
+        const char* e = std::getenv("RADIANCE_ML_DRAFT_DENSE");
+        return e && *e && *e != '0';
+    }();
+    const bool    one_row = T == batch->n_seq && !(draft_dense && batch->draft_pass > 1);
     const bool    sparse = qsa_sel && qsa_sequ &&
-                           (T == batch->n_seq || qsa_exact_to <= 0 || reach > qsa_exact_to);
+                           (one_row || qsa_exact_to <= 0 || reach > qsa_exact_to);
     const bool gated = sparse && op_attn_gq;
     /* A piece at a time where the caller takes the all-reduce that way (ArPieces). On the gated
      * sparse path every query row is its own (q_len 1) and the gate rides in the merge, so the
