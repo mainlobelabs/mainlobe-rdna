@@ -180,7 +180,7 @@ Only which workgroup computes an element, the order items run in and when a load
 | `r4d_isa_spin_moe_one` (new ctest) | PASS: 13 spin loops in moe_dec_one, none repeating a cache invalidate or a clock read |
 | HIP tree, `ctest -LE 'gpu\|oot'` | as the base: ops_doc (moe_dec_one documented), runtime_test, arch_test, r4d_isa_spin*, every r4d_emu test (r4d_emu_hcread once over its 120 s budget at -j8, a load artefact); images/videos need FFmpeg (built without) |
 | `r4d_selftest` without a card | 0 failures, 446 skipped |
-| The image's test stage (capped builder, no load or tag) | at b37517d 113 of 113 host suites (`ctest -LE 'gpu\|oot'`); at e866306 r4d_emu_hcread had run over its 120 s budget beside the threaded moe2 entries and a second build, so the three threaded emulator entries now hold one RESOURCE_LOCK and r4d_emu_hcread 300 s |
+| The image's test stage (capped builder, no load or tag) | at c9650bf 113 of 113 host suites (`ctest -LE 'gpu\|oot'`); at 0efb273 r4d_emu_hcread had run over its 120 s budget beside the threaded moe2 entries and a second build, so the three threaded emulator entries now hold one RESOURCE_LOCK and r4d_emu_hcread 300 s |
 | `gpu-tests.sh moe2`, dry | docker and curl stubbed: every phase's shell path, the gate's counts (104 / 104), the arms' switches, the summary; m2-tl through the real `timeline.py` on a copied timeline; no container |
 
 On a card (`mainlobe/gpu-tests.sh m2-selftest`): `r4d_selftest --case moe_dec_up_w4nl64` holds moe_dec's
@@ -366,7 +366,7 @@ trunk passes):
 | gfx1201 | 97 of 97 existing libr4d code objects byte-identical to hcnorm2-build's; moe_prot_one 148 VGPRs, no scratch; `r4d_isa_spin_moe_prot` (new): 2 spin loops, clean |
 | HIP tree | ops_doc (moe_prot_one documented), runtime_test, the r4d_isa and r4d_emu tests; `r4d_selftest` without a card 0 failures, 447 skipped |
 | `gpu-tests.sh moe3`, dry | docker and curl stubbed: every phase's shell path, the gates (144; 104 / 104), the arms' switches, the summary, moeblock.py on a copied timeline |
-| The image's test stage (capped builder, no load or tag) | at d28b4da 115 of 115 host suites |
+| The image's test stage (capped builder, no load or tag) | at 086fe63 115 of 115 host suites |
 
 ### 9.5 The window (`mainlobe/gpu-tests.sh moe3`)
 

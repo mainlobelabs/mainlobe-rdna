@@ -7,8 +7,8 @@ Serving Qwen3.8-Flash-Next (125B-A6B MoE) as the OrcaRouter "Uncensored" fine-tu
 Names used throughout:
 - **Radiance ORCA**: stock Radiance 1.10.0 + StillDeadcode's Orca `.rad` + our production flags. The baseline.
 - **Radiance MAINLOBE**: this fork (sampled drafts + the history-pass mask fix) + our own Orca-calibrated container, **R0**.
-- **RefEngine**: W4A8 RDNA4 build of the original (censored) Qwen weights on its closed native worker, in a 262K +
-  MTP config we derived from its own JSON configs.
+- **RefEngine**: a closed-source W4A8 RDNA4 engine serving the original (censored) Qwen weights, in its 262K +
+  MTP configuration.
 
 ## Where it ended up
 

@@ -774,7 +774,7 @@ struct Config {
      * step may carry from the steps it has timed (MixedStepTarget). 0 is off: no code path of the
      * policy runs and the schedule is the one without the flag. See Scheduler::step. */
     int64_t mixed_step_target_ms = 0;
-    /* MAINLOBE, live context ($ML_RESULTS/livekv/RESULTS.md: on 2x R9700 the routed
+    /* MAINLOBE, live context (mainlobe/LEARNINGS.md: on 2x R9700 the routed
      * experts lose VRAM to live KV, and past ~1M live tokens a step goes link-bound).
      * --live-kv-admit N: a waiting sequence is admitted only while the tokens of every running
      * sequence plus its own stay within N; with nothing running it is admitted anyway. 0 = off.

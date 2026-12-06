@@ -76,3 +76,18 @@ LiquidAI/d1-3B repository): the prompt it renders, its question blocks, the opti
 fallback codebook and the answer spellings, unchanged, in code rewritten in C++. That text is Liquid
 AI, Inc.'s, under the LFM Open License v1.0, whose terms -- including its limit on commercial use --
 apply to it; the license is in core/server/LICENSE.lfm.
+
+----------------------------------------------------------------------------------------------------
+
+mainlobe-rdna
+Copyright 2026 Jeremiah Mannings
+
+This product is mainlobe-rdna, an unofficial fork of radiance 1.10.0
+(https://codeberg.org/StillDeadcode/radiance), distributed under the same Apache License 2.0. It is not affiliated with or endorsed by the radiance
+project. The changes from radiance 1.10.0 are listed in MODIFICATIONS.md; modified source files carry
+MAINLOBE markers where the change is local, and the design notes are in mainlobe/.
+
+It includes work by radiance contributors backported from later upstream releases: Constantin
+(snapshot-backed prefix KV across recomputes), Ashlyn (two first-launch races, upstream #155 and #172),
+Nunze and mici81 (backported fixes under their own authorship), Adam Zhang (upstream #326), and the
+upstream #323 host-mailbox and 1.11.0 / 1.14.0 fixes.

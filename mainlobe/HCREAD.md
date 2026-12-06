@@ -217,7 +217,7 @@ First build `radiance-mainlobe:hc` and `radiance-mainlobe:hc-build`:
 
 Branch `mainlobe/hcfix`, on `mainlobe/kern1` (5eef13f).
 
-**Fault.** In kern1's window (`radiance-mainlobe:kern1-build`, 34fe975),
+**Fault.** In kern1's window (`radiance-mainlobe:kern1-build`, c265535),
 `r4d_selftest --case hc_read_e4m3` passed every per-row case (1-7 rows). Then the first tiled case
 stopped with `HSA_STATUS_ERROR_EXCEPTION` (0x1016) in `hc_one_tile_kernel<32, true>`: 8 rows, int8
 codes, the attention-side read. The context was poisoned for the rest of the run. ROCr returns 0x1016
@@ -303,7 +303,7 @@ mount: the wave's PC names the wait, and the counter block holds the counts.
 
 ## 9. hcfast: the fast per-row form (branch `mainlobe/hcfast`)
 
-Branch `mainlobe/hcfast` on `mainlobe/kern4` (85d3e58). A decode or verify read of **1-7 rows** as
+Branch `mainlobe/hcfast` on `mainlobe/kern4` (2304288). A decode or verify read of **1-7 rows** as
 one kernel built around the weight stream, byte-identical to the split launches. Opt-in:
 - **`RADIANCE_HC_AUTO=1`** (the window's switch): 1-7 rows the fast form, 8-64 the one launch's tiles
   (§2), wider reads unchanged. `RADIANCE_HC_AUTO=SPEC` sets another rule, `ROWS:FORM[/UPW],...` with
@@ -415,7 +415,7 @@ floor (2.14 µs) against the engine's ~0.7 µs.
   the split launches; RADIANCE_HC_AUTO's choices (built-in rule at 1, 4, 7, 8, 32, 65 rows, a rule
   of the caller's, a malformed one) each byte-identical in the form it names.
 - gfx1201 (ROCm 10.1 clang, `-O3 -ffp-contract=off`, VOPD off), per-function assembly against
-  85d3e58 with block labels renumbered: **108 of 108 existing functions instruction-identical** with
+  2304288 with block labels renumbered: **108 of 108 existing functions instruction-identical** with
   identical resources; 7 new kernels, no scratch, no VGPR spills, 1 SGPR spill (17 at 7 rows, at
   role entries and the poll).
 - `r4d_isa_spin` PASS: the new kernels' polls (D on SG, U on the gate and on D) are relaxed
@@ -517,7 +517,7 @@ two at 3-7.
 
 ## 10. hcnorm: the norm off the critical path (branch `mainlobe/hcnorm`)
 
-Branch `mainlobe/hcnorm` on `mainlobe/hcfast` (310089a). **Switch:** `RADIANCE_HC_LATE_NORM=1` (every
+Branch `mainlobe/hcnorm` on `mainlobe/hcfast` (3b54bfe). **Switch:** `RADIANCE_HC_LATE_NORM=1` (every
 decode-band read), or `=A-B` (reads of A to B rows only, 1 <= A <= B <= 64; §10.8), read once a
 process, logged at the first read (`[r4d] RADIANCE_HC_LATE_NORM=1-7: ... in decode reads of 1-7
 rows ...`); unset, empty or 0 off, anything else off with one warning. Test hooks
@@ -528,7 +528,7 @@ byte-identical**, so it is a switch and not a tunable axis (`rad-tune` must not 
 
 | Form | Before the first `mix_down` byte is asked for |
 |---|---|
-| kernel A (split launches, 1-7 rows; AUTO 3-7) and role A of the one launch (AUTO 1-2) | the norm prologue, a loop over the 4 streams: the sums of squares (a batch of 8 loads, then the tail one at a time), barrier, scales, barrier, then N (a batch of 8 `h` + 8 norm-weight loads, then the tail), barrier. In base 310089a's gfx1201 code that is ~24 dependent load waits a workgroup and three barriers (§9.1's "~16 round trips, 6.7 of 18.7 µs") |
+| kernel A (split launches, 1-7 rows; AUTO 3-7) and role A of the one launch (AUTO 1-2) | the norm prologue, a loop over the 4 streams: the sums of squares (a batch of 8 loads, then the tail one at a time), barrier, scales, barrier, then N (a batch of 8 `h` + 8 norm-weight loads, then the tail), barrier. In base 3b54bfe's gfx1201 code that is ~24 dependent load waits a workgroup and three barriers (§9.1's "~16 round trips, 6.7 of 18.7 µs") |
 | split tiles (8-64 rows) | `hc_norm_scale` is a launch of its own, one workgroup a (row, stream), each thread 10 dependent loads; `hc_down_tiled` follows it |
 | one-launch tiles (AUTO 8-64) | D asks for its first 4 of 7 k steps of `mix_down`, then waits for S (one workgroup a row: ~3 dependent batches, its count, D's poll and acquire) |
 
@@ -563,7 +563,7 @@ late forms are byte-identical to one another (split and one launch, every `upw`,
 RADIANCE_HC_AUTO=1), as the default forms are.
 
 **Machine code.** gfx1201 (ROCm 10.1 clang, `-O3 -ffp-contract=off`, VOPD off), per-function assembly
-against 310089a: all 115 existing functions instruction-identical, same resources; 14 new kernels,
+against 3b54bfe: all 115 existing functions instruction-identical, same resources; 14 new kernels,
 no scratch, no spills. The one launch's ticket/done/wait/finish helpers and its roles B, S and U carry
 a copy tag (`template <int C = 0>`): the late kernels take them at C = 1. Without it, sharing them
 changed the register allocation of the existing one-launch kernels (10 functions: equivalent code,
@@ -645,12 +645,12 @@ the default within the bound, the numbers printed under each line).
 
 | Test | Result |
 |---|---|
-| `r4d_emu_hcread` (ROCm image's clang, BuildKit) | 634 cases PASS (487 at da081b4, 253 before hcnorm): §10.3, the AUTO table (§9.7), the row ranges and malformed values (§10.8). The 23 late cases' outputs hash the same before and after the late reduce's fix |
+| `r4d_emu_hcread` (ROCm image's clang, BuildKit) | 634 cases PASS (487 at 427c67b, 253 before hcnorm): §10.3, the AUTO table (§9.7), the row ranges and malformed values (§10.8). The 23 late cases' outputs hash the same before and after the late reduce's fix |
 | gfx1201 compile of `r4d_hc_bf16.hip` | clean; 115 of 115 existing functions instruction-identical (VOPD off), 14 new, no scratch or spills (§10.2; the late kernels' sizes after the fix in §10.8) |
 | `libr4d/isa/spin.sh` (`r4d_isa_spin`) | PASS, VOPD on and off: 27 `hc_one_` kernels (10 new), 150 spin loops (36 new; 158 / 44 before R's two waits became one), none with a cache invalidate or clock read |
 | `r4d_selftest.cpp` with HIP (`-Wall -Wextra`) | compiles; its 10 warnings are the existing ones (missing-field initializers and an unused capture in other ops' checks) |
 | host build (gcc 15, HIP off), `ctest -LE 'gpu\|oot\|slow'` | 83 of 86, as the base (images, videos: no FFmpeg; ops_doc: mawk); arch_test PASS (pinned graph and step hashes) |
-| the image's test stage (`build-image.sh`'s command with `--target test`, no load or tag) | 112 of 112 at da081b4 and again at 6c6be7e (`ctest -LE 'gpu\|oot'` on the patched LLVM's build; arch_test, `r4d_emu_hcread` and `r4d_isa_spin` among them) |
+| the image's test stage (`build-image.sh`'s command with `--target test`, no load or tag) | 112 of 112 at 427c67b and again at e877205 (`ctest -LE 'gpu\|oot'` on the patched LLVM's build; arch_test, `r4d_emu_hcread` and `r4d_isa_spin` among them) |
 
 ### 10.6 The GPU window (`mainlobe/gpu-tests.sh hcnorm`)
 
@@ -745,7 +745,7 @@ A passthrough for gates.sh, for its owner (not applied here: `$ML_DATA/` is not 
 
 ### 10.8 Window combo (2026-10-25): what it measured, the late tiles, the row range
 
-Images hcnorm / hcnorm-build @da081b4, `$ML_RESULTS/combo/RESULTS.md`
+Images hcnorm / hcnorm-build @427c67b, `$ML_RESULTS/combo/RESULTS.md`
 (`gt/` R0 two passes, `gt-i6g/` R0-I6G one pass; production's flags and switches in every arm).
 
 - **On the card:** 33 / 33 / 33 ok. `--perfhc1`, µs a read, warm: the late split launches 22.9, 24.5,
@@ -824,7 +824,7 @@ bytes. `r4d_selftest` `hc_read_one`: the same mixed table on the card (`r4d_hc_r
 
 Build off-GPU from the branch's head: `mainlobe/build-image.sh -r mainlobe/hcnorm -T hcnorm2` and
 `mainlobe/build-image.sh -r mainlobe/hcnorm -T hcnorm2-build --target build` (hcnorm and hcnorm-build,
-da081b4, stay as the before-the-fix reference). Then, production stopped:
+427c67b, stay as the before-the-fix reference). Then, production stopped:
 
     OUT=~/hcnorm2-window mainlobe/gpu-tests.sh hcnorm   # hn-selftest hn-ab hn-tl, HCNORM-FINISHED (~2 h)
     mainlobe/gpu-tests.sh hn-selftest   # --case hc_read_e4m3 (stops on a FAIL or fault), --perfhc1 at
